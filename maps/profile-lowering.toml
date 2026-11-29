@@ -1,3 +1,4 @@
+# Find why lowering misses the fast path, then fix rules.
 [task.profile-lowering]
 steps = [
   { do = "run", pkg = "tessera-cli", mode = "bin", args = ["--model", "<dir>", "serve", "--explain-lowering", "--require-fast-path", "--layers", "<n>"] },

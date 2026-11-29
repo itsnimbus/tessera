@@ -1,3 +1,4 @@
+# Add a model family with presets, bundle names and parity tests.
 [task.add-model]
 steps = [
   { do = "implement", with = "tessera_trace::Weights", like = "engine/models/src/nanogpt.rs" },

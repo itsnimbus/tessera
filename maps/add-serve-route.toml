@@ -1,3 +1,4 @@
+# Add an HTTP route to the serve frontend.
 [task.add-serve-route]
 steps = [
   { do = "list", at = "frontend/serve/src/lib.rs", like = "frontend/serve/src/decide.rs" },

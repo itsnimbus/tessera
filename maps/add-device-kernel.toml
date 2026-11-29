@@ -1,3 +1,4 @@
+# Add a CUDA or HIP kernel file and its lowering rule.
 [task.add-device-kernel]
 steps = [
   { do = "place", at = "engine/rules/device-rules/src/*/*.cu", like = "engine/rules/device-rules/src/attend/mod.rs" },

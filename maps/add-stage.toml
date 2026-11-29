@@ -1,3 +1,4 @@
+# Add a row stage to the graph, interpreter and kernels.
 [task.add-stage]
 steps = [
   { do = "define", with = "tessera_graph::stages!", like = "engine/ir/graph/src/stages.rs" },

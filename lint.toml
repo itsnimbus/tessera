@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.7"
+stickler.version = "0.4.8"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -62,6 +62,11 @@ style.tags = "stickler/style/tags.txt"
 maps_dir = "maps/"
 max_map_id_chars = 24
 max_map_steps = 12
+# Words a task id may begin with.
+map_leads = ["add", "profile"]
+# Step verbs, each with the relation stickler checks: mentions,
+# registers, implements, declares, places, tests or runs.
+map_verbs = { define = "mentions", register = "registers", implement = "implements", list = "declares", place = "places", test = "tests", run = "runs" }
 
 # File types the rules read.
 extensions = ["rs", "metal", "cu", "cuh", "h", "hpp", "c", "cc", "cpp", "wgsl", "hip", "kernel"]

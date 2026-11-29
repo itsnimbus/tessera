@@ -1,3 +1,4 @@
+# Add a model as a recipe guest module.
 [task.add-recipe-model]
 steps = [
   { do = "implement", with = "tessera_trace::Weights", like = "examples/recipes/qwen3-graph/model/src/lib.rs" },

@@ -1,3 +1,4 @@
+# Add a checkpoint format that bundles can load weights from.
 [task.add-weight-loader]
 steps = [
   { do = "implement", with = "tessera_checkpoint::Offer", like = "frontend/checkpoint/src/gguf.rs" },

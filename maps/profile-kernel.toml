@@ -1,3 +1,4 @@
+# Measure kernel times and dump kernel sources for one model.
 [task.profile-kernel]
 steps = [
   { do = "define", with = "tessera_run::marks::ON", like = "engine/plan/run/src/marks.rs" },

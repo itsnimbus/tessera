@@ -1,3 +1,4 @@
+# Add a GPU backend with its device and launch code.
 [task.add-backend]
 steps = [
   { do = "define", with = "tessera_engine_settings::Backend", like = "tessera_gpukit::backend::dispatch" },
