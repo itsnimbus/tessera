@@ -140,6 +140,10 @@ fn rocm_epi_selection() {
         (2304, 201024, 8, "rocm_mm_bf16_r16", 3141),
         (3072, 2304, 32, "rocm_mm_bf16_r32", 36),
         (2304, 201024, 32, "rocm_mm_bf16_r32", 3141),
+        (2304, 3072, 64, "rocm_mm_bf16_r64", 48),
+        (2304, 3072, 256, "rocm_mm_bf16_r64x128", 24),
+        (3072, 2304, 916, "rocm_mm_bf16_r64x128", 18),
+        (2304, 3072, 2048, "rocm_mm_bf16_r128", 24),
     ] {
         let g = linear(&rows, k, n);
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
@@ -291,6 +295,8 @@ fn rocm_bf16_wmma_parity() {
         (256, 512, 128, 1.0e5, false),
         (256, 512, 64, 1.0, true),
         (256, 512, 192, 1.0, true),
+        (144, 1024, 300, 1.0, false),
+        (144, 3072, 1536, 1.0, true),
     ] {
         let g = if gated {
             epi_graph(k as u64, n as u64, Act::Sigmoid, true)

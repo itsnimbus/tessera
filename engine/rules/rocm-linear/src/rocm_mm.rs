@@ -324,28 +324,30 @@ enum RocmMmForm {
 }
 
 impl RocmMmForm {
-    fn entry(self, bm: usize, split: bool) -> &'static str {
-        match (self, bm, split) {
-            (RocmMmForm::Bf16, 16, false) => "rocm_mm_bf16_r16",
-            (RocmMmForm::Bf16, 16, true) => "rocm_mm_bf16_r16_sk",
-            (RocmMmForm::Bf16, 32, false) => "rocm_mm_bf16_r32",
-            (RocmMmForm::Bf16, 32, true) => "rocm_mm_bf16_r32_sk",
-            (RocmMmForm::Bf16, 64, false) => "rocm_mm_bf16_r64",
-            (RocmMmForm::Bf16, 64, true) => "rocm_mm_bf16_r64_sk",
-            (RocmMmForm::Bf16, _, false) => "rocm_mm_bf16_r128",
-            (RocmMmForm::Bf16, _, true) => "rocm_mm_bf16_r128_sk",
-            (RocmMmForm::Int4, 16, false) => "rocm_mm_int4_r16",
-            (RocmMmForm::Int4, 16, true) => "rocm_mm_int4_r16_sk",
-            (RocmMmForm::Int4, 64, false) => "rocm_mm_int4_r64",
-            (RocmMmForm::Int4, 64, true) => "rocm_mm_int4_r64_sk",
-            (RocmMmForm::Int4, _, false) => "rocm_mm_int4_r128",
-            (RocmMmForm::Int4, _, true) => "rocm_mm_int4_r128_sk",
-            (RocmMmForm::Mxfp8, 16, false) => "rocm_mm_mxfp8_r16",
-            (RocmMmForm::Mxfp8, 16, true) => "rocm_mm_mxfp8_r16_sk",
-            (RocmMmForm::Mxfp8, 64, false) => "rocm_mm_mxfp8_r64",
-            (RocmMmForm::Mxfp8, 64, true) => "rocm_mm_mxfp8_r64_sk",
-            (RocmMmForm::Mxfp8, _, false) => "rocm_mm_mxfp8_r128",
-            (RocmMmForm::Mxfp8, _, true) => "rocm_mm_mxfp8_r128_sk",
+    fn entry(self, bm: usize, bn: usize, split: bool) -> &'static str {
+        match (self, bm, bn, split) {
+            (RocmMmForm::Bf16, 16, _, false) => "rocm_mm_bf16_r16",
+            (RocmMmForm::Bf16, 16, _, true) => "rocm_mm_bf16_r16_sk",
+            (RocmMmForm::Bf16, 32, _, false) => "rocm_mm_bf16_r32",
+            (RocmMmForm::Bf16, 32, _, true) => "rocm_mm_bf16_r32_sk",
+            (RocmMmForm::Bf16, 64, 64, false) => "rocm_mm_bf16_r64",
+            (RocmMmForm::Bf16, 64, 64, true) => "rocm_mm_bf16_r64_sk",
+            (RocmMmForm::Bf16, 64, _, false) => "rocm_mm_bf16_r64x128",
+            (RocmMmForm::Bf16, 64, _, true) => "rocm_mm_bf16_r64x128_sk",
+            (RocmMmForm::Bf16, _, _, false) => "rocm_mm_bf16_r128",
+            (RocmMmForm::Bf16, _, _, true) => "rocm_mm_bf16_r128_sk",
+            (RocmMmForm::Int4, 16, _, false) => "rocm_mm_int4_r16",
+            (RocmMmForm::Int4, 16, _, true) => "rocm_mm_int4_r16_sk",
+            (RocmMmForm::Int4, 64, _, false) => "rocm_mm_int4_r64",
+            (RocmMmForm::Int4, 64, _, true) => "rocm_mm_int4_r64_sk",
+            (RocmMmForm::Int4, _, _, false) => "rocm_mm_int4_r128",
+            (RocmMmForm::Int4, _, _, true) => "rocm_mm_int4_r128_sk",
+            (RocmMmForm::Mxfp8, 16, _, false) => "rocm_mm_mxfp8_r16",
+            (RocmMmForm::Mxfp8, 16, _, true) => "rocm_mm_mxfp8_r16_sk",
+            (RocmMmForm::Mxfp8, 64, _, false) => "rocm_mm_mxfp8_r64",
+            (RocmMmForm::Mxfp8, 64, _, true) => "rocm_mm_mxfp8_r64_sk",
+            (RocmMmForm::Mxfp8, _, _, false) => "rocm_mm_mxfp8_r128",
+            (RocmMmForm::Mxfp8, _, _, true) => "rocm_mm_mxfp8_r128_sk",
         }
     }
 
@@ -360,15 +362,16 @@ impl RocmMmForm {
         }
     }
 
-    fn smem(self, bm: usize) -> usize {
-        match (self, bm) {
-            (RocmMmForm::Bf16, 16) => 40 * 1024,
-            (RocmMmForm::Bf16, 32) => 48 * 1024,
-            (RocmMmForm::Bf16, 64) => 16 * 1024,
-            (RocmMmForm::Bf16, _) => 32 * 1024,
-            (_, 16) => 10 * 1024,
-            (_, 64) => 12 * 1024,
-            (_, _) => 22 * 1024,
+    fn smem(self, bm: usize, bn: usize) -> usize {
+        match (self, bm, bn) {
+            (RocmMmForm::Bf16, 16, _) => 40 * 1024,
+            (RocmMmForm::Bf16, 32, _) => 48 * 1024,
+            (RocmMmForm::Bf16, 64, 64) => 16 * 1024,
+            (RocmMmForm::Bf16, 64, _) => 24 * 1024,
+            (RocmMmForm::Bf16, _, _) => 32 * 1024,
+            (_, 16, _) => 10 * 1024,
+            (_, 64, _) => 12 * 1024,
+            (_, _, _) => 22 * 1024,
         }
     }
 }
@@ -415,7 +418,8 @@ fn is_bf16_mv(kind: RocmMmForm, m: usize) -> bool {
 
 fn mm_entry(kind: RocmMmForm, m: usize, n: usize, split: bool) -> &'static str {
     if !is_bf16_mv(kind, m) {
-        return kind.entry(mm_bm(kind, m, n), split);
+        let (bm, bn) = mm_tile(kind, m, n);
+        return kind.entry(bm, bn, split);
     }
     match (m, split) {
         (2, false) => "rocm_mm_bf16_mv2",
@@ -439,42 +443,49 @@ fn mm_smem(kind: RocmMmForm, m: usize, n: usize) -> usize {
     if is_bf16_mv(kind, m) {
         0
     } else {
-        kind.smem(mm_bm(kind, m, n))
+        let (bm, bn) = mm_tile(kind, m, n);
+        kind.smem(bm, bn)
     }
 }
 
-fn mm_bm(kind: RocmMmForm, m: usize, n: usize) -> usize {
+fn mm_tile(kind: RocmMmForm, m: usize, n: usize) -> (usize, usize) {
     if m <= 16 {
-        16
+        (16, 64)
     } else if matches!(kind, RocmMmForm::Bf16) && m <= 32 {
-        32
+        (32, 64)
+    } else if matches!(kind, RocmMmForm::Bf16) {
+        if m >= 1536 && n >= 3072 {
+            (128, 128)
+        } else if m > 64 && n >= 128 && m.div_ceil(64) * n.div_ceil(128) >= 32 {
+            (64, 128)
+        } else {
+            (64, 64)
+        }
     } else if !matches!(kind, RocmMmForm::Mxfp8)
         && m >= 128
         && n >= 128
         && m.div_ceil(128) * n.div_ceil(128) >= 32
     {
-        128
+        (128, 128)
     } else {
-        64
+        (64, 64)
     }
 }
 
 fn mm_bk(kind: RocmMmForm, bm: usize) -> usize {
     if matches!(kind, RocmMmForm::Bf16) && bm <= 32 {
         128
+    } else if matches!(kind, RocmMmForm::Bf16) {
+        64
     } else {
         32
     }
 }
 
-fn mm_bn(kind: RocmMmForm, m: usize, n: usize) -> usize {
-    if mm_bm(kind, m, n) == 128 { 128 } else { 64 }
-}
-
 fn mm_threads(kind: RocmMmForm, m: usize, n: usize) -> usize {
     if is_bf16_mv(kind, m) {
         64
-    } else if mm_bm(kind, m, n) == 128 {
+    } else if mm_tile(kind, m, n).1 == 128 {
         THREADS
     } else {
         MM_THREADS
@@ -491,10 +502,8 @@ fn mm_grid(kind: RocmMmForm, m: usize, n: usize, ks: usize) -> (usize, usize) {
     if is_bf16_mv(kind, m) {
         return (n.div_ceil(mv_cols(n)) * ks, 1);
     }
-    (
-        n.div_ceil(mm_bn(kind, m, n)) * ks,
-        m.div_ceil(mm_bm(kind, m, n)),
-    )
+    let (bm, bn) = mm_tile(kind, m, n);
+    (n.div_ceil(bn) * ks, m.div_ceil(bm))
 }
 
 fn mm_accepts(k: &RocmMm, input: usize, form: &dyn Stored) -> bool {
@@ -514,7 +523,7 @@ fn mm_load(k: &RocmMm, _: usize) -> Option<Load> {
     let step_k = if is_bf16_mv(k.kind, k.m) {
         256
     } else {
-        mm_bk(k.kind, mm_bm(k.kind, k.m, k.n))
+        mm_bk(k.kind, mm_tile(k.kind, k.m, k.n).0)
     };
     let mut load = Load {
         threads: across * down * threads,
@@ -611,10 +620,10 @@ fn rocm_mm_ks(kind: RocmMmForm, m: usize, n: usize, k: usize) -> usize {
     if is_bf16_mv(kind, m) {
         return rocm_mv_ks(m, n, k);
     }
-    let bm = mm_bm(kind, m, n);
+    let (bm, bn) = mm_tile(kind, m, n);
     let bk = mm_bk(kind, bm);
     let chunks = k.div_ceil(bk);
-    let base = n.div_ceil(mm_bn(kind, m, n)) * m.div_ceil(bm);
+    let base = n.div_ceil(bn) * m.div_ceil(bm);
     if bk == 128 {
         if chunks < 8 || base >= 16 {
             return 1;
@@ -623,10 +632,12 @@ fn rocm_mm_ks(kind: RocmMmForm, m: usize, n: usize, k: usize) -> usize {
         let want = 48usize.div_ceil(base).clamp(1, cap);
         return pick_divisor(chunks, want, cap);
     }
-    if chunks < 32 || base >= 32 {
+    let min_chunks = if bk == 64 { 16 } else { 32 };
+    if chunks < min_chunks || base >= 32 {
         return 1;
     }
-    let cap = if base >= 16 { 4 } else { 8 }.min(chunks / 4);
+    let div = if bk == 64 { 2 } else { 4 };
+    let cap = if base >= 16 { 4 } else { 8 }.min(chunks / div);
     let want = 48usize.div_ceil(base).clamp(1, cap);
     pick_divisor(chunks, want, cap)
 }
