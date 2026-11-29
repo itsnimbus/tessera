@@ -22,12 +22,16 @@ pub fn rocm_sunk_source() -> &'static str {
     ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_sunk.kernel", KERNEL))
 }
 
-fn sunk_entry(width: usize, kv_form: &str) -> Option<&'static str> {
-    match (width, kv_form) {
-        (64, "f32") => Some("rocm_flash_sunk_64_f32"),
-        (64, "bf16") => Some("rocm_flash_sunk_64_bf16"),
-        (128, "f32") => Some("rocm_flash_sunk_128_f32"),
-        (128, "bf16") => Some("rocm_flash_sunk_128_bf16"),
+fn sunk_entry(width: usize, kv_form: &str, has_rel: bool) -> Option<&'static str> {
+    match (width, kv_form, has_rel) {
+        (64, "f32", false) => Some("rocm_flash_sunk_64_f32"),
+        (64, "bf16", false) => Some("rocm_flash_sunk_64_bf16"),
+        (128, "f32", false) => Some("rocm_flash_sunk_128_f32"),
+        (128, "bf16", false) => Some("rocm_flash_sunk_128_bf16"),
+        (64, "f32", true) => Some("rocm_flash_sunk_64_f32_rel"),
+        (64, "bf16", true) => Some("rocm_flash_sunk_64_bf16_rel"),
+        (128, "f32", true) => Some("rocm_flash_sunk_128_f32_rel"),
+        (128, "bf16", true) => Some("rocm_flash_sunk_128_bf16_rel"),
         _ => None,
     }
 }
@@ -40,13 +44,12 @@ struct SunkSpec {
 
 impl SunkSpec {
     fn smem(&self) -> usize {
-        let q = BQ * (self.m.width + 8) * 2;
-        let k_stage = (BK * (self.m.width + 8) + (BQ + BK) * 16) * 2;
-        let rb_stage = (WARPS * 16 * 48) * 4;
-        let v_stage = self.m.width * BK * 2;
-        let stage = k_stage.max(rb_stage).max(v_stage);
+        let q = BQ * self.m.width * 2;
+        let kv_stage = (BK * self.m.width + self.m.width * BK) * 2;
+        let rel_lo = (BK * self.m.width * 2).max((WARPS * 16 * 48) * 4);
+        let rel_stage = rel_lo + (BQ + BK) * 16 * 2;
         let meta = (BQ * 4) * 4;
-        q + stage + meta
+        q + kv_stage.max(rel_stage).max(meta)
     }
 }
 
@@ -146,7 +149,7 @@ fn check_sunk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if rows_n < MIN_ROWS || (rows_n <= VERIFY_MAX_ROWS && m.seen() > LONG_VERIFY_SEEN) {
         return Some(Err(format!("rows {rows_n} outside prefill range")));
     }
-    let Some(entry) = sunk_entry(m.width, m.kv_form.name()) else {
+    let Some(entry) = sunk_entry(m.width, m.kv_form.name(), m.rel_win > 0) else {
         return Some(Err(format!(
             "unsupported width {} or kv form {}",
             m.width,
