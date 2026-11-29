@@ -32,6 +32,14 @@ impl Repack {
         })
     }
 
+    /// Repack into INT4_G32 with cross-backend tile alignment.
+    pub(crate) fn int4_g32() -> Option<Self> {
+        Some(Self {
+            form: named("int4_g32")?,
+            align: [16, 256],
+        })
+    }
+
     /// Whether a 2D `[rows, cols]` matrix satisfies this policy.
     pub(crate) fn fits(self, [rows, cols]: [usize; 2]) -> bool {
         self.form.packs()

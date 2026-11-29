@@ -176,4 +176,31 @@ fn repacks_mxfp8_edges() {
         scalar.extend_from_slice(&dst);
     }
     assert_eq!(scalar, expected);
+    // INT4_G32 head alignment and >99% top-1 agreement.
+    let q4 = Repack::int4_g32().unwrap();
+    assert!(q4.fits([201_024, 2304]) && !q4.fits([256, 128]));
+    let (v, h, mut st) = (256usize, 256usize, 0x1234_5678_9abc_def0u64);
+    let mut rng = || {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((st >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let wf: Vec<f32> = (0..v * h)
+        .map(|_| f32::from(Bf16::from(rng() * 0.2)))
+        .collect();
+    let (qb, mut agree) = (q4.form.pack(&wf), 0usize);
+    for q in 0..128 {
+        let tr = (q * 7) % v;
+        let x: Vec<f32> = (0..h).map(|c| wf[tr * h + c] + 0.15 * rng()).collect();
+        let (mut m0, mut m1, mut b0, mut b1) = (f32::NEG_INFINITY, f32::NEG_INFINITY, 0, 0);
+        for (r, row) in wf.chunks_exact(h).enumerate() {
+            let (mut d0, d1) = (0.0f32, q4.form.dot(&x, &qb, r * h));
+            for c in 0..h {
+                d0 += x[c] * row[c];
+            }
+            (m0, b0) = if d0 > m0 { (d0, r) } else { (m0, b0) };
+            (m1, b1) = if d1 > m1 { (d1, r) } else { (m1, b1) };
+        }
+        agree += usize::from(b0 == b1);
+    }
+    assert!(agree * 100 >= 128 * 99, "top-1 {agree}/128");
 }

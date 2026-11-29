@@ -63,7 +63,7 @@ fn keep_bf16(path: &[PathSeg], quant: DraftQuant) -> bool {
     false
 }
 
-/// Pins eligible float linear weights to MXFP8 when `quant` asks.
+/// Pins eligible float linear weights to the requested `quant` form.
 pub(crate) fn draft_pins(
     graph: &Graph,
     offer: &dyn Offer,
@@ -71,9 +71,14 @@ pub(crate) fn draft_pins(
     rules: &[&[Rule]],
     quant: DraftQuant,
 ) -> Result<Pins> {
-    let target = (quant != DraftQuant::Bf16).then(Repack::mxfp8).flatten();
-    repack::pins(graph, offer, layers, rules, target, |path| {
-        !keep_bf16(path, quant)
+    let target = match quant {
+        DraftQuant::Bf16 => None,
+        DraftQuant::MxFp8 | DraftQuant::MxFp8All => Repack::mxfp8(),
+        DraftQuant::Int4Head => Repack::int4_g32(),
+    };
+    repack::pins(graph, offer, layers, rules, target, |path| match quant {
+        DraftQuant::Int4Head => matches!(path, [PathSeg::Field(f)] if f == "head"),
+        _ => !keep_bf16(path, quant),
     })
 }
 
@@ -817,7 +822,7 @@ pub(crate) fn melded_config_json(
             "selector_softcap_mode": "after_correction",
             "valid_vocab": valid_vocab,
             "embed_norm": has_embed_norm,
-            "quant": "bf16",
+            "quant": "int4_head",
         }
     }))
 }

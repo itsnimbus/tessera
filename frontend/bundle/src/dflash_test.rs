@@ -236,6 +236,12 @@ fn mxfp8_quant() {
     );
     let all_mx = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8All).unwrap();
     assert_eq!(all_mx.form(&g.weights[1].path).name(), "mxfp8");
+    let head_q4 = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::Int4Head).unwrap();
+    for w in &g.weights {
+        let dot = PathSeg::dotted(&w.path);
+        let want = if dot == "head" { "int4_g32" } else { "bf16" };
+        assert_eq!(head_q4.form(&w.path).name(), want, "weight {dot}");
+    }
 }
 
 fn rotated_slices() -> Vec<Slice> {
