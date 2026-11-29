@@ -603,11 +603,16 @@ TESSERA_FN void rocm_mm_bf16_mv_run(const float* x, const u16* w, const float* o
                     x0[mi] = *reinterpret_cast<const float4*>(xp);
                     x1[mi] = *reinterpret_cast<const float4*>(xp + 4u);
                 }
+                uint4 wv[RN];
+#pragma unroll
+                for (u32 r = 0u; r < RN; r++) {
+                    if (r < cnt) wv[r] = *reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk);
+                }
 #pragma unroll
                 for (u32 r = 0u; r < RN; r++) {
                     if (r < cnt) {
                         float wf[8];
-                        unpack8_bf16(*reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk), wf);
+                        unpack8_bf16(wv[r], wf);
 #pragma unroll
                         for (u32 mi = 0u; mi < M_TILE; mi++) {
                             acc[mi][r] = fma8(acc[mi][r], wf, x0[mi], x1[mi]);
@@ -659,36 +664,68 @@ TESSERA_FN void rocm_mm_bf16_mv_run(const float* x, const u16* w, const float* o
     }
 }
 
-}  // namespace
-
-extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
-    const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
-    float b) {
+template <u32 RN>
+TESSERA_FN void gemv_bf16_run(const float* x, const u16* w, const float* other, float* y, u32 n,
+                              u32 k, u32 mode, float a, float b) {
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
-    for (u32 r0 = blockIdx.x * 8u + warp * 4u; r0 < n; r0 += gridDim.x * 8u) {
-        u32 cnt = (n - r0 > 4u) ? 4u : (n - r0);
-        float s[4] = {};
-        for (u32 kk = lane * 8u; kk < k; kk += 256u) {
-            const float* xp = x + kk;
-            float4 x0 = *reinterpret_cast<const float4*>(xp);
-            float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
+    constexpr u32 WG_ROWS = 2u * RN;
+    for (u32 r0 = blockIdx.x * WG_ROWS + warp * RN; r0 < n; r0 += gridDim.x * WG_ROWS) {
+        u32 cnt = (n - r0 > RN) ? RN : (n - r0);
+        float s[RN] = {};
+        if constexpr (RN == 1u) {
+            const u16* wr = w + u64(r0) * k;
+            u32 kk = lane * 8u;
+            for (; kk + 256u < k; kk += 512u) {
+                uint4 w0 = *reinterpret_cast<const uint4*>(wr + kk);
+                uint4 w1 = *reinterpret_cast<const uint4*>(wr + kk + 256u);
+                s[0] += dot8_bf16(w0, x + kk) + dot8_bf16(w1, x + kk + 256u);
+            }
+            if (kk < k) {
+                uint4 w0 = *reinterpret_cast<const uint4*>(wr + kk);
+                s[0] += dot8_bf16(w0, x + kk);
+            }
+        } else {
+            for (u32 kk = lane * 8u; kk < k; kk += 256u) {
+                const float* xp = x + kk;
+                float4 x0 = *reinterpret_cast<const float4*>(xp);
+                float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
+                uint4 wv[RN];
 #pragma unroll
-            for (u32 r = 0u; r < 4u; r++) {
-                if (r < cnt) {
-                    float wf[8];
-                    unpack8_bf16(*reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk), wf);
-                    s[r] = fma8(s[r], wf, x0, x1);
+                for (u32 r = 0u; r < RN; r++) {
+                    if (r < cnt) wv[r] = *reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk);
+                }
+#pragma unroll
+                for (u32 r = 0u; r < RN; r++) {
+                    if (r < cnt) {
+                        float wf[8];
+                        unpack8_bf16(wv[r], wf);
+                        s[r] = fma8(s[r], wf, x0, x1);
+                    }
                 }
             }
         }
 #pragma unroll
-        for (u32 r = 0u; r < 4u; r++) {
+        for (u32 r = 0u; r < RN; r++) {
             float v = wave_sum(s[r]);
             if (lane == 0u && r < cnt) y[r0 + r] = apply_gemv_act(v, mode, a, b, other, r0 + r);
         }
     }
 }
+
+}  // namespace
+
+#define ROCM_GEMV_BF16_DEF(NAME, RN)                                                      \
+    extern "C" __global__ __launch_bounds__(64) void NAME(                                \
+        const float* x, const u16* w, const float* other, float* y, u32 n, u32 k,         \
+        u32 mode, float a, float b) {                                                     \
+        gemv_bf16_run<RN>(x, w, other, y, n, k, mode, a, b);                              \
+    }
+
+ROCM_GEMV_BF16_DEF(rocm_gemv_bf16, 4u)
+ROCM_GEMV_BF16_DEF(rocm_gemv_bf16_r4, 2u)
+ROCM_GEMV_BF16_DEF(rocm_gemv_bf16_r2, 1u)
+#undef ROCM_GEMV_BF16_DEF
 
 extern "C" __global__ __launch_bounds__(256) void rocm_gemv_bf16_narrow(
     const float* x, const u16* w, const float* other, float* y, u32 n, u32 k, u32 mode, float a,
@@ -751,9 +788,9 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_mxfp8(
         rocm_mm_bf16_mv_run<MT, RN, true>(x, w, other, bias_p, y, m, n, k, mode, ks);        \
     }
 
-ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv2, rocm_mm_bf16_mv2_sk, 2u, 4u)
-ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv3, rocm_mm_bf16_mv3_sk, 3u, 4u)
-ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv4, rocm_mm_bf16_mv4_sk, 4u, 4u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv2, rocm_mm_bf16_mv2_sk, 2u, 2u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv3, rocm_mm_bf16_mv3_sk, 3u, 2u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv4, rocm_mm_bf16_mv4_sk, 4u, 2u)
 ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv8, rocm_mm_bf16_mv8_sk, 8u, 2u)
 #undef ROCM_MM_BF16_MV_PAIR
 

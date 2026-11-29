@@ -8,7 +8,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, Settings, Weight, lower};
+use tessera_lower::{Device, Limits, Pins, Settings, Shape, Source, Weight, lower};
 use tessera_rocm_linear as _;
 use tessera_run::open;
 use tessera_run::testing::runs;
@@ -123,6 +123,32 @@ fn rocm_epi_selection() {
     check_select(&dev, 64, 2304, 1, Act::Tanh, false, "rocm_gemv_bf16");
     check_select(&dev, 64, 2304, 4, Act::Tanh, false, "rocm_mm_bf16_mv");
     check_select(&dev, 64, 2304, 64, Act::Tanh, false, "rocm_mm_bf16");
+
+    // Verify high-occupancy grid sizing on Inkling-2 decode shapes.
+    let rows = [Dim::bounded(Rows, 2048)];
+    for (k, n, m, want_entry, want_across) in [
+        (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r2", 512usize),
+        (3072, 2304, 1, "rocm_gemv_bf16_r4", 576),
+        (2304, 3072, 1, "rocm_gemv_bf16_r4", 768),
+        (2304, 201024, 1, "rocm_gemv_bf16", 12564),
+        (2304, 128, 1, "rocm_gemv_bf16_narrow", 128),
+        (3072, 2304, 4, "rocm_mm_bf16_mv4", 576),
+        (2304, 3072, 4, "rocm_mm_bf16_mv4", 768),
+        (2304, 1024, 4, "rocm_mm_bf16_mv4", 256),
+        (2304, 201024, 4, "rocm_mm_bf16_mv4", 12564),
+    ] {
+        let g = linear(&rows, k, n);
+        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let step = &plan.steps[0];
+        let Source::Fixed { entry, .. } = step.kernel.source() else {
+            panic!("expected fixed source for {k}x{n} m={m}");
+        };
+        assert_eq!(entry, want_entry, "k={k} n={n} m={m}");
+        let Shape::Grid { across, .. } = step.kernel.shape().unwrap() else {
+            panic!("expected grid for {k}x{n} m={m}");
+        };
+        assert_eq!(across, want_across, "k={k} n={n} m={m}");
+    }
 }
 
 fn rocm_gpu_dev() -> Option<(Settings, Device)> {
@@ -197,6 +223,8 @@ fn rocm_epi_gpu_parity() {
         ),
         (1024, 128, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (1024, 64, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
+        (264, 1025, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
+        (512, 2305, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
         (2304, 3072, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv"),
         (2304, 128, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv_sk"),
         (256, 512, 64, Act::Sigmoid, true, "rocm_mm_bf16"),

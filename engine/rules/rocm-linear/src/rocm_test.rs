@@ -153,14 +153,10 @@ fn rocm_sources_list_entries() {
         assert!(tr.contains(entry), "missing {entry}");
     }
     let lin = rocm_linear_source();
-    for entry in [
-        "rocm_gemv_bf16",
-        "rocm_gemv_bf16_narrow",
-        "rocm_gemv_bf16_narrow4",
-        "rocm_gemv_int4",
-        "rocm_gemv_mxfp8",
-        "rocm_mm_reduce",
-    ] {
+    for s in ["", "_r4", "_r2", "_narrow", "_narrow4"] {
+        assert!(lin.contains(&format!("rocm_gemv_bf16{s}")));
+    }
+    for entry in ["rocm_gemv_int4", "rocm_gemv_mxfp8", "rocm_mm_reduce"] {
         assert!(lin.contains(entry), "missing {entry}");
     }
     for m in [2, 3, 4, 8] {
@@ -338,9 +334,10 @@ fn rocm_rdna3_selection() {
         assert!(!r.has_fallbacks(), "m={m}: {}", r.format(10));
     }
 
-    // BF16 shapes under discrete and APU sim specs.
+    // BF16 shapes under discrete and Strix Halo APU sim specs.
     let mut rdna_apu = rdna.clone();
     rdna_apu.arch = "gfx11_5".into();
+    rdna_apu.name = "Radeon 8060S Graphics".into();
     rdna_apu.units = 20;
     rdna_apu.bandwidth = 64e9;
     let dev_bf = Device::guess(&Settings::default())

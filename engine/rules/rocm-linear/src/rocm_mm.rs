@@ -23,6 +23,8 @@ pub(crate) fn rocm_linear_source() -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RocmGemvKind {
     Bf16,
+    Bf16R4,
+    Bf16R2,
     Bf16Narrow,
     Bf16Narrow4,
     Int4,
@@ -33,6 +35,8 @@ impl RocmGemvKind {
     fn entry(self) -> &'static str {
         match self {
             RocmGemvKind::Bf16 => "rocm_gemv_bf16",
+            RocmGemvKind::Bf16R4 => "rocm_gemv_bf16_r4",
+            RocmGemvKind::Bf16R2 => "rocm_gemv_bf16_r2",
             RocmGemvKind::Bf16Narrow => "rocm_gemv_bf16_narrow",
             RocmGemvKind::Bf16Narrow4 => "rocm_gemv_bf16_narrow4",
             RocmGemvKind::Int4 => "rocm_gemv_int4",
@@ -42,9 +46,11 @@ impl RocmGemvKind {
 
     fn name(self) -> &'static str {
         match self {
-            RocmGemvKind::Bf16 | RocmGemvKind::Bf16Narrow | RocmGemvKind::Bf16Narrow4 => {
-                "rocm_gemv_bf16"
-            }
+            RocmGemvKind::Bf16
+            | RocmGemvKind::Bf16R4
+            | RocmGemvKind::Bf16R2
+            | RocmGemvKind::Bf16Narrow
+            | RocmGemvKind::Bf16Narrow4 => "rocm_gemv_bf16",
             RocmGemvKind::Int4 => "rocm_gemv_int4_g32",
             RocmGemvKind::Mxfp8 => "rocm_gemv_mxfp8",
         }
@@ -52,7 +58,7 @@ impl RocmGemvKind {
 
     fn smem(self) -> usize {
         match self {
-            RocmGemvKind::Bf16 => 0,
+            RocmGemvKind::Bf16 | RocmGemvKind::Bf16R4 | RocmGemvKind::Bf16R2 => 0,
             RocmGemvKind::Bf16Narrow => WARPS * 4,
             RocmGemvKind::Bf16Narrow4 => 4 * 4,
             RocmGemvKind::Int4 => 2 * 144 * 4,
@@ -71,8 +77,21 @@ impl RocmGemvKind {
     fn groups(self, n: usize) -> usize {
         match self {
             RocmGemvKind::Bf16Narrow | RocmGemvKind::Bf16Narrow4 => n,
+            RocmGemvKind::Bf16R2 => n.div_ceil(2),
+            RocmGemvKind::Bf16R4 => n.div_ceil(4),
             _ => n.div_ceil(16),
         }
+    }
+
+    fn is_bf16(self) -> bool {
+        matches!(
+            self,
+            RocmGemvKind::Bf16
+                | RocmGemvKind::Bf16R4
+                | RocmGemvKind::Bf16R2
+                | RocmGemvKind::Bf16Narrow
+                | RocmGemvKind::Bf16Narrow4
+        )
     }
 
     fn trip(self) -> Ops {
@@ -83,7 +102,7 @@ impl RocmGemvKind {
             ..Ops::default()
         };
         match self {
-            RocmGemvKind::Bf16 | RocmGemvKind::Bf16Narrow | RocmGemvKind::Bf16Narrow4 => Ops {
+            k if k.is_bf16() => Ops {
                 float: 8.0,
                 int: 4.0,
                 ..base
@@ -101,6 +120,7 @@ impl RocmGemvKind {
                 e4m3: 32.0,
                 ..base
             },
+            _ => unreachable!(),
         }
     }
 }
@@ -144,7 +164,7 @@ fn gemv_accepts(k: &RocmGemv, input: usize, form: &dyn Stored) -> bool {
 
 fn gemv_load(k: &RocmGemv, _: usize) -> Option<Load> {
     let step = match k.kind {
-        RocmGemvKind::Bf16 => 256.0,
+        RocmGemvKind::Bf16 | RocmGemvKind::Bf16R4 | RocmGemvKind::Bf16R2 => 256.0,
         RocmGemvKind::Bf16Narrow => 2048.0,
         RocmGemvKind::Bf16Narrow4 | RocmGemvKind::Int4 | RocmGemvKind::Mxfp8 => 1024.0,
     };
@@ -164,10 +184,7 @@ fn gemv_load(k: &RocmGemv, _: usize) -> Option<Load> {
 
 fn gemv_launches(k: &RocmGemv, step: &Step) -> Vec<Launch> {
     let shape = k.shape().expect("a grid");
-    if !matches!(
-        k.kind,
-        RocmGemvKind::Bf16 | RocmGemvKind::Bf16Narrow | RocmGemvKind::Bf16Narrow4
-    ) {
+    if !k.kind.is_bf16() {
         return gemv_launch(shape, k.n, k.k, None, step);
     }
     let other = if gemv_has_other(k.mode) {
@@ -256,8 +273,10 @@ fn check_gemv(
     }
     let form = tree.node(w).form;
     let kind = match form.name() {
-        "bf16" if k.is_multiple_of(8) && n <= 64 && k >= 1024 => RocmGemvKind::Bf16Narrow,
+        "bf16" if k.is_multiple_of(8) && n <= 128 && k >= 1024 => RocmGemvKind::Bf16Narrow,
         "bf16" if k.is_multiple_of(8) && n <= 512 && k >= 1024 => RocmGemvKind::Bf16Narrow4,
+        "bf16" if k.is_multiple_of(8) && k >= 256 && n <= 2048 => RocmGemvKind::Bf16R2,
+        "bf16" if k.is_multiple_of(8) && k >= 256 && n <= 8192 => RocmGemvKind::Bf16R4,
         "bf16" if k.is_multiple_of(8) => RocmGemvKind::Bf16,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "int4_g32" if mode == 0 && k.is_multiple_of(32) => RocmGemvKind::Int4,
@@ -391,10 +410,6 @@ fn is_bf16_mv(kind: RocmMmForm, m: usize) -> bool {
     matches!(kind, RocmMmForm::Bf16) && m <= 8
 }
 
-fn mv_bn(m: usize) -> usize {
-    if m <= 4 { 8 } else { 4 }
-}
-
 fn mm_entry(kind: RocmMmForm, m: usize, n: usize, split: bool) -> &'static str {
     if !is_bf16_mv(kind, m) {
         return kind.entry(mm_bm(kind, m, n), split);
@@ -455,14 +470,15 @@ fn mm_threads(kind: RocmMmForm, m: usize, n: usize) -> usize {
     }
 }
 
-fn mv_cols(m: usize, n: usize) -> usize {
-    let base = mv_bn(m);
-    if n >= 2048 { base * 4 } else { base }
+const MV_BN: usize = 4;
+
+fn mv_cols(n: usize) -> usize {
+    if n > 8192 { MV_BN * 4 } else { MV_BN }
 }
 
 fn mm_grid(kind: RocmMmForm, m: usize, n: usize, ks: usize) -> (usize, usize) {
     if is_bf16_mv(kind, m) {
-        return (n.div_ceil(mv_cols(m, n)) * ks, 1);
+        return (n.div_ceil(mv_cols(n)) * ks, 1);
     }
     (
         n.div_ceil(mm_bn(kind, m, n)) * ks,
@@ -565,14 +581,14 @@ impl RocmSite {
     }
 }
 
-fn rocm_mv_ks(m: usize, n: usize, k: usize) -> usize {
+fn rocm_mv_ks(_m: usize, n: usize, k: usize) -> usize {
     let k8 = k / 8;
-    let base = n.div_ceil(mv_bn(m));
-    if k8 < 128 || base >= 96 {
+    let base = n.div_ceil(MV_BN);
+    if k8 < 128 || base >= 192 {
         return 1;
     }
-    let cap = if base >= 32 { 4 } else { 12 }.min(k8 / 32);
-    let want = 96usize.div_ceil(base).clamp(1, cap);
+    let cap = if base >= 64 { 4 } else { 12 }.min(k8 / 32);
+    let want = 192usize.div_ceil(base).clamp(1, cap);
     pick_divisor(k8, want, cap)
 }
 
