@@ -85,6 +85,7 @@ fn grid_reaches_rules() {
         "rocm_gate",
         "rocm_route",
         "attn_res_rocm",
+        "rocm_conv1d",
     ];
     // The grid reaches picked trellis on CUDA and Metal.
     let cuda = device.platform.backend == "cuda";
