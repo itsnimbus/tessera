@@ -58,13 +58,24 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
             __builtin_amdgcn_perm(q3p, u3, sel0), __builtin_amdgcn_perm(q3p, u3, sel1),
         };
         flash_f16x16 pf = __builtin_bit_cast(flash_f16x16, pw);
-        flash_f16x16 vf0 = Soft::load_v(src, 0u, nt, col16);
+        if constexpr (Soft::V_PREFETCH) {
+            flash_f16x16 vf0 = Soft::load_v(src, 0u, nt, col16);
 #pragma unroll
-        for (u32 dt = 0u; dt < DT; dt++) {
-            flash_f16x16 vf_next;
-            if (dt + 1u < DT) vf_next = Soft::load_v(src, dt + 1u, nt, col16);
-            o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf0, pf, o_acc[dt]);
-            vf0 = vf_next;
+            for (u32 dt = 0u; dt < DT; dt++) {
+                flash_f16x16 vf_next;
+                if (dt + 1u < DT) vf_next = Soft::load_v(src, dt + 1u, nt, col16);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf0, pf, o_acc[dt]);
+                vf0 = vf_next;
+            }
+        } else {
+            // Compiler barriers stop the scheduler from hoisting all V loads.
+            asm volatile("" ::: "memory");
+#pragma unroll
+            for (u32 dt = 0u; dt < DT; dt++) {
+                flash_f16x16 vf = Soft::load_v(src, dt, nt, col16);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, o_acc[dt]);
+                if ((dt & 1u) == 1u) asm volatile("" ::: "memory");
+            }
         }
     }
     rsum += __shfl_xor(rsum, 16);

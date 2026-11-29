@@ -550,6 +550,7 @@ template <u32 HPAD, u32 BK>
 struct Fa2Soft {
     static constexpr float FLOOR = FA2_NEG_INF;
     static constexpr float CUT = FA2_MASK_CUT;
+    static constexpr bool V_PREFETCH = true;
     static TESSERA_FN float max2(float a, float b) { return fmax_fast(a, b); }
     static TESSERA_FN float alpha(float m_max, float m_safe) { return exp2_fast(m_max - m_safe); }
     static TESSERA_FN float prob(float s, float m_safe) { return exp2_fast(s - m_safe); }
