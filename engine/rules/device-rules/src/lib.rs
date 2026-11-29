@@ -5,11 +5,13 @@ pub mod calib;
 #[cfg(test)]
 mod calib_test;
 mod packed;
+mod rocm_decode;
 mod topk;
 #[cfg(test)]
 mod topk_test;
 
 pub use packed::{packed_cuda_source, packed_rocm_source};
+pub use rocm_decode::rocm_decode_source;
 
 use tessera_device::{Backend, flatten_for};
 

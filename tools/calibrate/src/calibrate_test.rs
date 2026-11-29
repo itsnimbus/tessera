@@ -77,6 +77,7 @@ fn grid_reaches_rules() {
         "rocm_picked_trellis",
         "flash_packed_cuda",
         "flash_packed_rocm",
+        "rocm_decode_sunk",
     ];
     // The grid reaches picked trellis on CUDA and Metal.
     let cuda = device.platform.backend == "cuda";
