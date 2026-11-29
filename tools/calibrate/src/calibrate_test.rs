@@ -74,6 +74,7 @@ fn grid_reaches_rules() {
         "rocm_gemv",
         "rocm_mm",
         "rocm_trellis_mma",
+        "rocm_picked_trellis",
         "flash_packed_cuda",
         "flash_packed_rocm",
     ];

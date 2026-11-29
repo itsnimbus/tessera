@@ -266,49 +266,11 @@ static __device__ __forceinline__ void ptr_body(
         trellis::blk_stream<K, BOOK, 1u>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned, wm, nw,
                                          sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
     }
-    u32 col = (j << 4u) + (lane >> 2u);
-    u32 c = lane & 3u;
-    if constexpr (!TURNED) {
-        if (c == 0u) {
-            u64 base = u64(r) * n + (ob << 7u) + col;
-            trellis::store_y(out, base, acc[0][0]);
-            trellis::store_y(out, base + 8u, acc[0][2]);
-        }
-    } else {
-        prim::block_sync();
-        if (c == 0u) {
-            sm.out[col] = acc[0][0];
-            sm.out[col + 8u] = acc[0][2];
-        }
-        prim::block_sync();
-        if (j == 0u) {
-            u32 base = (ob << 7u) + (lane << 2u);
-            float v[4], sc[4];
-            trellis::load4(sm.out + (lane << 2u), v);
-            trellis::wht128(v, trellis::INV_SQRT128);
-            trellis::load4(sv + u64(e) * n + base, sc);
-            v[0] *= sc[0];
-            v[1] *= sc[1];
-            v[2] *= sc[2];
-            v[3] *= sc[3];
-            if (post == 1u) {
-                float ex[4];
-                trellis::load_o4(extra + base, ex);
-                v[0] *= ex[0];
-                v[1] *= ex[1];
-                v[2] *= ex[2];
-                v[3] *= ex[3];
-            } else if (post == 2u) {
-                float ex[4];
-                trellis::load_o4(extra + u64(r) * n + base, ex);
-                v[0] = (v[0] / (1.0f + expf(-v[0]))) * ex[0];
-                v[1] = (v[1] / (1.0f + expf(-v[1]))) * ex[1];
-                v[2] = (v[2] / (1.0f + expf(-v[2]))) * ex[2];
-                v[3] = (v[3] / (1.0f + expf(-v[3]))) * ex[3];
-            }
-            trellis::store_y4(out + u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
-        }
-    }
+    trellis::picked_epilogue<TURNED>(
+        sm.out, acc[0][0], acc[0][2], sv, n, post, e, ob, r, j, lane,
+        [&](u64 off, float ex[4]) { trellis::load_o4(extra + off, ex); },
+        [&](u64 at, float val) { trellis::store_y(out, at, val); },
+        [&](u64 at, float4 val) { trellis::store_y4(out + at, val); });
 }
 
 template <u32 K, u32 BOOK>

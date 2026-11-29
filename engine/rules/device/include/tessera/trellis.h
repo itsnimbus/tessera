@@ -15,6 +15,8 @@ constexpr u32 INPUT_SIDE = 2u;
 constexpr u32 SIDE_MASK = 0xFFFFu;
 constexpr u32 PAGED = 0x80000000u;
 constexpr u32 TABLE = 24u;
+constexpr u32 MIX_TABLE = 24u;
+constexpr u32 MIX_ROW = 16u;
 constexpr u32 MCG = 0xCBAC1FEDu;
 constexpr u32 MUL1 = 0x83DCD12Du;
 constexpr u32 PMCG2 = 0xBCA14C51u;
@@ -269,7 +271,12 @@ TESSERA_FN u32 f32x2_to_f16x2(float lo, float hi) {
 }
 
 TESSERA_FN u32 shf_l(u32 lo, u32 hi, u32 shift) {
-    return (shift == 0u) ? hi : ((hi << shift) | (lo >> (32u - shift)));
+    return (shift == 0u) ? hi : __builtin_amdgcn_alignbit(hi, lo, 32u - shift);
+}
+
+// Full-rate 24-bit multiply for 16- and 20-bit states.
+TESSERA_FN u32 mul_u24_const(u32 w, u32 c) {
+    return __umul24(w, c & 0x00FFFFFFu) + (__umul24(w, c >> 24u) << 24u);
 }
 
 TESSERA_FN u32 shfl_u32(u32 v, u32 src) {
@@ -293,17 +300,16 @@ TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
     dst[3] = v.w;
 }
 
-// Branchless packed f16x2-to-E4M3 RNE for bounded codebook pairs.
+// Branchless SWAR packed f16x2-to-E4M3 RNE for bounded codebook pairs.
 TESSERA_FN u32 narrow_f16x2_e4m3_fast(u32 h) {
     u32 sign = h & 0x80008000u, mag = h & 0x7FFF7FFFu;
     f16x2 av = __builtin_bit_cast(f16x2, mag);
     const f16x2 two = {static_cast<_Float16>(2.0f), static_cast<_Float16>(2.0f)};
     u32 sub = __builtin_bit_cast(u32, (av + two) - two);
-    u32 m0 = mag & 0xFFFFu, m1 = mag >> 16u;
-    u32 n0 = (m0 + 0x3Fu + ((m0 >> 7u) & 1u)) & ~0x7Fu;
-    u32 n1 = (m1 + 0x3Fu + ((m1 >> 7u) & 1u)) & ~0x7Fu;
-    return sign | (m0 < 0x2400u ? (sub & 0xFFFFu) : n0) |
-           ((m1 < 0x2400u ? (sub >> 16u) : n1) << 16u);
+    u32 norm = (mag + 0x003F003Fu + ((mag >> 7u) & 0x00010001u)) & 0xFF80FF80u;
+    u32 ge = (mag + 0x5C005C00u) & 0x80008000u;
+    u32 mask = ge - (ge >> 15u);
+    return sign | ((norm & mask) | (sub & ~mask));
 }
 
 TESSERA_FN u32 narrow_pair_e4m3(u32 h) {
@@ -323,14 +329,14 @@ TESSERA_FN float narrow_f32(float v) {
 template <u32 BOOK>
 TESSERA_FN u32 decode_pair_f16x2(u32 a, u32 b) {
     if constexpr (BOOK == BOOK_MUL1) {
-        u32 za = a * MUL1, zb = b * MUL1;
+        u32 za = mul_u24_const(a, MUL1), zb = mul_u24_const(b, MUL1);
         u32 sa = (za & 255u) + ((za >> 8u) & 255u) + ((za >> 16u) & 255u) + (za >> 24u);
         u32 sb = (zb & 255u) + ((zb >> 8u) & 255u) + ((zb >> 16u) & 255u) + (zb >> 24u);
         return f32x2_to_f16x2(float(1024u + sa) * MUL1_SCALE + MUL1_OFFSET,
                               float(1024u + sb) * MUL1_SCALE + MUL1_OFFSET);
     } else {
-        u32 x = ((a * MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-        u32 y = ((b * MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        u32 x = (mul_u24_const(a, MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        u32 y = (mul_u24_const(b, MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
         f16x2 sum = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(y, x, 0x05040100u)) +
                     __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(y, x, 0x07060302u));
         return __builtin_bit_cast(u32, sum);
@@ -338,8 +344,8 @@ TESSERA_FN u32 decode_pair_f16x2(u32 a, u32 b) {
 }
 
 TESSERA_FN u32 decode_pmcgx_f16x2(u32 w) {
-    u32 x = ((w * MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    u32 y = ((w * PMCG2) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    u32 x = (mul_u24_const(w, MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    u32 y = (mul_u24_const(w, PMCG2) & 0x8FFF8FFFu) ^ 0x3B603B60u;
     f16x2 sum = __builtin_bit_cast(f16x2, x) +
                 __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(y, y, 0x01000302u));
     return __builtin_bit_cast(u32, sum);
@@ -419,6 +425,33 @@ TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
     u32 b = (K == 4u) ? raw : shfl_u32(raw, wm.i1);
     u32 s0 = (K == 4u) ? 20u : wm.sh;
     if constexpr (BOOK == BOOK_PMCGX) {
+#if defined(TESSERA_HIP)
+        u32 e0, e1, e2, e3;
+        if constexpr (K == 4u) {
+            e0 = __builtin_amdgcn_alignbit(a, b, 24u) & 0xFFFFFu;
+            e1 = __builtin_amdgcn_alignbit(a, b, 16u) & 0xFFFFFu;
+            e2 = __builtin_amdgcn_ubfe(b, 8u, 20u);
+            e3 = b & 0xFFFFFu;
+        } else if constexpr (K == 3u) {
+            u32 sp = s0 - 1u;
+            u32 hi = __builtin_amdgcn_alignbit(a, b, 32u - sp);
+            e0 = hi >> 12u;
+            e1 = __builtin_amdgcn_ubfe(hi, 6u, 20u);
+            e2 = hi & 0xFFFFFu;
+            e3 = __builtin_amdgcn_alignbit(a, b, 26u - sp) & 0xFFFFFu;
+        } else {
+            u32 sp = s0 - 2u;
+            u32 hi = (sp == 0u) ? a : __builtin_amdgcn_alignbit(a, b, 16u);
+            e0 = hi >> 12u;
+            e1 = __builtin_amdgcn_ubfe(hi, 8u, 20u);
+            e2 = __builtin_amdgcn_ubfe(hi, 4u, 20u);
+            e3 = hi & 0xFFFFFu;
+        }
+        frag[0] = decode_pmcgx(e0);
+        frag[2] = decode_pmcgx(e1);
+        frag[1] = decode_pmcgx(e2);
+        frag[3] = decode_pmcgx(e3);
+#else
         u32 sp = s0 - (4u - K);
         u32 hi = shf_l(b, a, sp);
         u32 lo = b << sp;
@@ -426,6 +459,7 @@ TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
         frag[2] = decode_pmcgx(shf_l(lo, hi, 2u * K) >> 12u);
         frag[1] = decode_pmcgx(shf_l(lo, hi, 4u * K) >> 12u);
         frag[3] = decode_pmcgx(shf_l(lo, hi, 6u * K) >> 12u);
+#endif
     } else {
         u32 hi = shf_l(b, a, s0);
         u32 lo = b << s0;
@@ -441,6 +475,56 @@ TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
 
 TESSERA_FN float half_to_f32(u32 h) {
     return f16_to_f32(h);
+}
+
+// Applies rotated picked epilogue with WHT128, `sv`, and `post`.
+template <typename LoadEx>
+TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u32 base, u32 post,
+                            LoadEx load_ex) {
+    float sc[4], ex[4];
+    wht128(v, INV_SQRT128);
+    load4(sv + u64(e) * n + base, sc);
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
+    if (post == 1u) {
+        load_ex(u64(base), ex);
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[i] *= ex[i];
+    } else if (post == 2u) {
+        load_ex(u64(r) * n + base, ex);
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[i] = (v[i] / (1.0f + expf(-v[i]))) * ex[i];
+    }
+}
+
+// Stages one picked row and runs optional rotated epilogue.
+template <bool TURNED, typename LoadEx, typename Store1, typename Store4>
+TESSERA_FN void picked_epilogue(float sm_out[128], float a0, float a1, const float* sv, u32 n,
+                                u32 post, u32 e, u32 ob, u32 r, u32 j, u32 lane, LoadEx load_ex,
+                                Store1 store1, Store4 store4) {
+    u32 col = (j << 4u) + (lane >> 2u);
+    u32 c = lane & 3u;
+    if constexpr (!TURNED) {
+        if (c == 0u) {
+            u64 at = u64(r) * n + (ob << 7u) + col;
+            store1(at, a0);
+            store1(at + 8u, a1);
+        }
+        return;
+    }
+    prim::block_sync();
+    if (c == 0u) {
+        sm_out[col] = a0;
+        sm_out[col + 8u] = a1;
+    }
+    prim::block_sync();
+    if (j == 0u) {
+        u32 base = (ob << 7u) + (lane << 2u);
+        float v[4];
+        load4(sm_out + (lane << 2u), v);
+        picked_post(v, sv, n, e, r, base, post, load_ex);
+        store4(u64(r) * n + base, make_float4(v[0], v[1], v[2], v[3]));
+    }
 }
 
 #endif

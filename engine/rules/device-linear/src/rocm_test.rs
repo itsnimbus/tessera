@@ -1,10 +1,14 @@
 use crate::device_test::{push_node, with_stage};
+use crate::moe::rocm_moe_source;
 use crate::rocm_mm::rocm_linear_source;
 use crate::rocm_trellis::rocm_trellis_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, DType, Dim, F16, Graph, Op, PathSeg, Row, Stage, TensorType};
+use tessera_graph::{
+    Act, DType, Dim, DimExpr, Entry, EntryKind, F16, Graph, Op, Output, PathSeg, Port, Role, Row,
+    Select, Shape, Stage, TensorType, View,
+};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -144,6 +148,169 @@ fn rocm_sources_list_entries() {
     ] {
         assert!(lin.contains(entry), "missing {entry}");
     }
+    let moe = rocm_moe_source();
+    for entry in ["rocm_pick_pmcgx_t", "rocm_pick_gen"] {
+        assert!(moe.contains(entry), "missing {entry}");
+    }
+}
+
+fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -> Graph {
+    let [experts, top_k, inp, out] = dims;
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
+    let row = DimExpr::from(Rows);
+    let tk = DimExpr::Const(top_k);
+    let k_d = DimExpr::Const(inp);
+    let n_d = DimExpr::Const(out);
+    let x_ty = if repeat {
+        TensorType::new(vec![row.clone(), k_d.clone()], DType::F32)
+    } else {
+        TensorType::new(vec![row.clone(), tk.clone(), k_d.clone()], DType::F32)
+    };
+    let ids_ty = TensorType::new(vec![row.clone(), tk.clone()], DType::U32);
+    let mut inputs = vec![
+        Port {
+            role: Role::Logits,
+            ty: x_ty.clone(),
+        },
+        Port {
+            role: Role::Tokens,
+            ty: ids_ty.clone(),
+        },
+    ];
+    let x_in = push_node(&mut g, Op::Input { entry: 0, port: 0 }, Vec::new(), x_ty);
+    let ids_in = push_node(&mut g, Op::Input { entry: 0, port: 1 }, Vec::new(), ids_ty);
+    let x_exp = if repeat && turned {
+        let rsh = push_node(
+            &mut g,
+            Op::View(View::Reshape(Shape(vec![
+                row.clone(),
+                DimExpr::Const(1),
+                k_d.clone(),
+            ]))),
+            vec![x_in],
+            TensorType::new(
+                vec![row.clone(), DimExpr::Const(1), k_d.clone()],
+                DType::F32,
+            ),
+        );
+        push_node(
+            &mut g,
+            Op::View(View::Expand {
+                axis: 1,
+                to: tk.clone(),
+            }),
+            vec![rsh],
+            TensorType::new(vec![row.clone(), tk.clone(), k_d.clone()], DType::F32),
+        )
+    } else {
+        x_in
+    };
+    let add_w = |g: &mut Graph, name: &str, shape: Vec<DimExpr>| {
+        let id = g.weights.len() as u32;
+        let ty = TensorType::new(shape, DType::F32);
+        g.weights.push(tessera_graph::Weight {
+            path: vec![PathSeg::Field(name.into())],
+            ty: ty.clone(),
+        });
+        push_node(g, Op::Weight(id), Vec::new(), ty)
+    };
+    let ex = DimExpr::Const(experts);
+    let w = add_w(&mut g, "w", vec![ex.clone(), n_d.clone(), k_d.clone()]);
+    let w_pick = push_node(
+        &mut g,
+        Op::Select(Select::Gather),
+        vec![w, ids_in],
+        TensorType::new(
+            vec![row.clone(), tk.clone(), n_d.clone(), k_d.clone()],
+            DType::F32,
+        ),
+    );
+    let out_ty = TensorType::new(vec![row.clone(), tk.clone(), n_d.clone()], DType::F32);
+    let mut cur = if turned {
+        let su = add_w(&mut g, "su", vec![ex.clone(), k_d.clone()]);
+        let sv = add_w(&mut g, "sv", vec![ex, n_d.clone()]);
+        let su_ty = TensorType::new(vec![row.clone(), tk.clone(), k_d], DType::F32);
+        let su_p = push_node(
+            &mut g,
+            Op::Select(Select::Gather),
+            vec![su, ids_in],
+            su_ty.clone(),
+        );
+        let xs = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Mul])),
+            vec![x_exp, su_p],
+            su_ty.clone(),
+        );
+        let xr = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
+            vec![xs],
+            su_ty,
+        );
+        let mm = push_node(&mut g, Op::Matmul, vec![xr, w_pick], out_ty.clone());
+        let yr = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
+            vec![mm],
+            out_ty.clone(),
+        );
+        let sv_p = push_node(
+            &mut g,
+            Op::Select(Select::Gather),
+            vec![sv, ids_in],
+            out_ty.clone(),
+        );
+        push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Mul])),
+            vec![yr, sv_p],
+            out_ty.clone(),
+        )
+    } else {
+        push_node(&mut g, Op::Matmul, vec![x_exp, w_pick], out_ty.clone())
+    };
+    if post == 1 {
+        let s_out = add_w(&mut g, "signs_out", vec![n_d]);
+        cur = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Mul])),
+            vec![cur, s_out],
+            out_ty,
+        );
+    } else if post == 2 {
+        inputs.push(Port {
+            role: Role::Logits,
+            ty: out_ty.clone(),
+        });
+        let extra = push_node(
+            &mut g,
+            Op::Input { entry: 0, port: 2 },
+            Vec::new(),
+            out_ty.clone(),
+        );
+        let act = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+            vec![cur],
+            out_ty.clone(),
+        );
+        cur = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Mul])),
+            vec![act, extra],
+            out_ty,
+        );
+    }
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs,
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: cur,
+        }],
+    });
+    g
 }
 
 #[test]
@@ -261,6 +428,40 @@ fn rocm_rdna3_selection() {
         assert!(p64.steps[0].kernel.name().starts_with(mm_prefix));
     }
 
+    // Picked trellis MoE (uniform k2/k3/k4 and mixed pmcgx, signs_out).
+    for (fname, dims, turned, repeat, post) in [
+        (
+            "trellis_mix_pmcgx",
+            [128u64, 8, 2304, 1152],
+            true,
+            true,
+            0u32,
+        ),
+        ("trellis_mix_pmcgx", [128, 8, 1152, 2304], true, false, 1),
+        ("trellis_k3_pmcgx", [16, 4, 256, 256], true, true, 0),
+        ("trellis_k4_pmcgx", [16, 4, 256, 256], true, false, 2),
+        ("trellis_k3_pmcgx", [16, 4, 256, 256], false, true, 0),
+    ] {
+        let g = picked_trellis_graph(dims, turned, repeat, post);
+        let dev = Device::default()
+            .on(rdna.clone())
+            .pinned(Pins::default().pin("w", named(fname).unwrap()));
+        for m in [1u64, 4] {
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert!(
+                names.iter().any(|n| n.starts_with("rocm_picked_trellis")),
+                "{fname} m={m} got {names:?}"
+            );
+            assert!(
+                !names.iter().any(|n| n.starts_with("picked")),
+                "{fname} m={m} fell back: {names:?}"
+            );
+            let r = explain(&g, 0, &[(Rows, m)], &dev).unwrap();
+            assert!(!r.has_fallbacks(), "{fname} m={m}: {}", r.format(10));
+        }
+    }
+
     // CDNA wave64 skips wave32 ROCm rules cleanly.
     let cdna = Platform::new(Asked {
         backend: "rocm",
@@ -279,6 +480,17 @@ fn rocm_rdna3_selection() {
     let dev_cdna = Device::default().on(cdna).pinned(Pins::all(BF16_FORM));
     let p_cdna = lower(&linear(&rows, 1152, 4304), 0, &[(Rows, 1)], &dev_cdna).unwrap();
     assert!(!p_cdna.steps[0].kernel.name().starts_with("rocm_"));
+    let dev_cdna_mix = Device::default()
+        .on(dev_cdna.platform.clone())
+        .pinned(Pins::default().pin("w", named("trellis_mix_pmcgx").unwrap()));
+    let g_mix = picked_trellis_graph([8, 2, 256, 256], false, false, 0);
+    let p_cmix = lower(&g_mix, 0, &[(Rows, 1)], &dev_cdna_mix).unwrap();
+    assert!(
+        !p_cmix
+            .steps
+            .iter()
+            .any(|s| s.kernel.name().starts_with("rocm_"))
+    );
 }
 
 struct GpuEnv<'a> {
@@ -568,4 +780,106 @@ fn rocm_gpu_parity() {
             check_epi_gpu(&g, tr_pins(), m, &sh, 0.9999, &mut env);
         }
     }
+
+    // Picked trellis MoE: uniform k2/k3/k4, TrellisMix, signs_out, SwiGLU.
+    let mix_w = [2u32, 3, 4, 3, 2, 4, 3, 4];
+    for (fname, widths, opts, m) in [
+        ("trellis_k2_pmcgx", None, (true, true, 0u32, 1u32), 1u64),
+        ("trellis_k3_pmcgx", None, (true, false, 1, 2), 4),
+        ("trellis_k4_pmcgx", None, (true, true, 2, 1), 1),
+        ("trellis_k3_pmcgx", None, (false, true, 0, 1), 4),
+        ("trellis_k3_mul1", None, (true, true, 0, 1), 1),
+        ("trellis_mix_pmcgx", Some(&mix_w[..]), (true, true, 0, 1), 1),
+        (
+            "trellis_mix_pmcgx",
+            Some(&mix_w[..]),
+            (true, false, 1, 2),
+            4,
+        ),
+        ("trellis_mix_pmcgx", Some(&mix_w[..]), (true, true, 2, 1), 4),
+    ] {
+        check_picked_trellis(fname, widths, [8, 4, 256, 256], opts, m, &mut env);
+    }
+}
+
+fn check_picked_trellis(
+    fname: &str,
+    widths: Option<&[u32]>,
+    dims: [usize; 4],
+    opts: (bool, bool, u32, u32),
+    m: u64,
+    env: &mut GpuEnv<'_>,
+) {
+    let [experts, top_k, inp, out] = dims;
+    let (turned, repeat, post, side) = opts;
+    let g = picked_trellis_graph(dims.map(|d| d as u64), turned, repeat, post);
+    let form = named(fname).unwrap();
+    let bytes = if let Some(ws) = widths {
+        let (mut buf, offsets) = trellis::alloc_mixed(inp, out, side, ws);
+        for (&off, &k) in offsets.iter().zip(ws) {
+            for b in &mut buf[off..off + inp * out * k as usize / 8] {
+                *b = (env.draws.word() & 0xFF) as u8;
+            }
+        }
+        buf
+    } else {
+        let (k, _) = trellis::parse_form(fname).unwrap();
+        let entries: Vec<u8> = (0..experts * out * inp * k as usize / 8)
+            .map(|_| (env.draws.word() & 0xFF) as u8)
+            .collect();
+        trellis::packed(inp, out, side, &entries)
+    };
+    let mut weights = vec![Tensor::f32(
+        vec![experts, out, inp],
+        form.unpack_all(&bytes),
+    )];
+    let mut draw_vec = |n: usize| -> Vec<f32> { (0..n).map(|_| env.draws.draw() * 0.5).collect() };
+    if turned {
+        weights.push(Tensor::f32(vec![experts, inp], draw_vec(experts * inp)));
+        weights.push(Tensor::f32(vec![experts, out], draw_vec(experts * out)));
+    }
+    if post == 1 {
+        weights.push(Tensor::f32(vec![out], draw_vec(out)));
+    }
+    let ms = m as usize;
+    let x_sh = if repeat {
+        vec![ms, inp]
+    } else {
+        vec![ms, top_k, inp]
+    };
+    let x_len: usize = x_sh.iter().product();
+    let mut inputs = vec![
+        Tensor::f32(x_sh, draw_vec(x_len)),
+        Tensor::u32(
+            vec![ms, top_k],
+            (0..ms * top_k).map(|i| (i % experts) as u32).collect(),
+        ),
+    ];
+    if post == 2 {
+        inputs.push(Tensor::f32(
+            vec![ms, top_k, out],
+            draw_vec(ms * top_k * out),
+        ));
+    }
+    let want = run(&g, &weights, 0, &inputs).unwrap();
+    let dev = Device::default()
+        .on(env.platform.clone())
+        .pinned(Pins::default().pin("w", form));
+    let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(
+        names.iter().any(|n| n.starts_with("rocm_picked_trellis")),
+        "{fname} m={m} picked {names:?}"
+    );
+    let mut runner = open(plan, env.settings).unwrap();
+    runner.load_weight(0, &Weight::Packed(form, bytes)).unwrap();
+    for (i, w) in weights.iter().enumerate().skip(1) {
+        runner.load(i as u32, w.view()).unwrap();
+    }
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap().remove(0);
+    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+    let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+    println!("{fname:18} p={post} s={side} m={m:2} {names:?} cos={cos:.6} max_abs={diff:.3e}");
+    assert!(cos >= 0.9999, "{fname} m={m}: cos={cos} (max_abs={diff})");
 }

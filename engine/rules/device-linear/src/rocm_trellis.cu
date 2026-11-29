@@ -462,49 +462,20 @@ TESSERA_FN void rocm_dtr_gen_run(dtr_smem<NT>& sm, const float* x, const u8* w, 
     }
 }
 
-// Branchless SWAR packed f16x2-to-E4M3 RNE for bounded codebook pairs.
-TESSERA_FN u32 narrow_f16x2_swar(u32 h) {
-    u32 sign = h & 0x80008000u;
-    u32 mag = h & 0x7FFF7FFFu;
-    trellis::f16x2 av = __builtin_bit_cast(trellis::f16x2, mag);
-    const trellis::f16x2 two = {static_cast<_Float16>(2.0f), static_cast<_Float16>(2.0f)};
-    u32 sub = __builtin_bit_cast(u32, (av + two) - two);
-    u32 norm = (mag + 0x003F003Fu + ((mag >> 7u) & 0x00010001u)) & 0xFF80FF80u;
-    u32 ge = (mag + 0x5C005C00u) & 0x80008000u;
-    u32 mask = ge - (ge >> 15u);
-    return sign | ((norm & mask) | (sub & ~mask));
-}
-
-// Full-rate 24-bit multiply by the MCG codebook constant.
-TESSERA_FN u32 mul_mcg_u24(u32 a) {
-    return __umul24(a, 0x00AC1FEDu) + (__umul24(a, 0xCBu) << 24u);
-}
-
-// Decodes one MCG pair into E4M3-narrowed f16x2 using 24-bit multiplies.
-TESSERA_FN u32 decode_mcg_pair(u32 a, u32 b) {
-    u32 x = (mul_mcg_u24(a) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    u32 y = (mul_mcg_u24(b) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    u32 lo_pair = __builtin_amdgcn_perm(y, x, 0x05040100u);
-    u32 hi_pair = __builtin_amdgcn_perm(y, x, 0x07060302u);
-    trellis::f16x2 sum =
-        __builtin_bit_cast(trellis::f16x2, lo_pair) + __builtin_bit_cast(trellis::f16x2, hi_pair);
-    return narrow_f16x2_swar(__builtin_bit_cast(u32, sum));
-}
-
 // Decodes one K4 MCG tile into an RDNA WMMA fragment.
 TESSERA_FN f16x16 decode_k4_mcg_hip(u32 raw, const trellis::word_map& wm, u32 lane, u32* w_lds) {
     u32 a = trellis::shfl_u32(raw, wm.i0);
     u32 hi = __builtin_amdgcn_alignbit(a, raw, 12u);
     u32 lo = raw << 20u;
     u32 mid = __builtin_amdgcn_alignbit(hi, lo, 16u);
-    u32 fa0 = decode_mcg_pair(__builtin_amdgcn_ubfe(hi, 16u, 16u),
-                              __builtin_amdgcn_ubfe(hi, 12u, 16u));
-    u32 fa2 = decode_mcg_pair(__builtin_amdgcn_ubfe(hi, 8u, 16u),
-                              __builtin_amdgcn_ubfe(hi, 4u, 16u));
-    u32 fa1 = decode_mcg_pair(__builtin_amdgcn_ubfe(hi, 0u, 16u),
-                              __builtin_amdgcn_ubfe(mid, 12u, 16u));
-    u32 fa3 = decode_mcg_pair(__builtin_amdgcn_ubfe(mid, 8u, 16u),
-                              __builtin_amdgcn_ubfe(mid, 4u, 16u));
+    u32 fa0 = trellis::decode_pair<trellis::BOOK_MCG>(__builtin_amdgcn_ubfe(hi, 16u, 16u),
+                                                      __builtin_amdgcn_ubfe(hi, 12u, 16u));
+    u32 fa2 = trellis::decode_pair<trellis::BOOK_MCG>(__builtin_amdgcn_ubfe(hi, 8u, 16u),
+                                                      __builtin_amdgcn_ubfe(hi, 4u, 16u));
+    u32 fa1 = trellis::decode_pair<trellis::BOOK_MCG>(__builtin_amdgcn_ubfe(hi, 0u, 16u),
+                                                      __builtin_amdgcn_ubfe(mid, 12u, 16u));
+    u32 fa3 = trellis::decode_pair<trellis::BOOK_MCG>(__builtin_amdgcn_ubfe(mid, 8u, 16u),
+                                                      __builtin_amdgcn_ubfe(mid, 4u, 16u));
     u32 g = lane >> 2u;
     u32 p = lane & 3u;
     w_lds[g * 10u + p] = fa0;
