@@ -266,13 +266,14 @@ TESSERA_FN trellis::f16x16 rocm_decode_wmma(u32 raw, const trellis::word_map& wm
     return rocm_load_swizzled(w_lds, r, r & 4u);
 }
 
-// Grouped-expert WMMA tile body reading pre-rotated f16 inputs.
+// Grouped-expert WMMA tile body reading packed f16 subtiles.
 template <u32 K, u32 BOOK, u32 NT, bool TURNED>
 TESSERA_FN void rocm_pf_body(rocm_pf_smem<NT>& sm, const u32* row_ids, const u16* pre, const u8* w,
                              const u8* mat, const float* sv, const float* extra, float* out, u32 n,
-                             u32 k, u32 post, float cap, u32 e, u32 ob, u32 t, u32 nr) {
+                             u32 k, u32 post, float cap, u32 e, u32 ob, u32 st, u32 total_sub,
+                             u32 nr) {
     constexpr u32 TW = 8u * K, PT = (NT > 1u) ? 2u : 1u, PR = PT * 16u;
-    constexpr u32 PASSES = (NT + PT - 1u) / PT, HALVES = NT * 2048u;
+    constexpr u32 PASSES = (NT + PT - 1u) / PT;
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
     rocm_walk wk = rocm_walk_init<K>(w, mat, n, k, ob);
     u32 nw[8];
@@ -284,8 +285,9 @@ TESSERA_FN void rocm_pf_body(rocm_pf_smem<NT>& sm, const u32* row_ids, const u16
     trellis::word_map wm = trellis::map_word<K>(lane);
     u32 rem_t = (nr + 15u) >> 4u;
     bool full_m = rem_t >= NT;
+    u64 ib_stride = u64(total_sub) * 2048u;
     const _Float16* pre_p =
-        reinterpret_cast<const _Float16*>(pre + u64(t) * wk.blk_per * HALVES) + (lane & 15u) * 16u;
+        reinterpret_cast<const _Float16*>(pre) + u64(st) * 2048u + (lane & 15u) * 16u;
     trellis::v8f acc[NT];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti] = (trellis::v8f){0, 0, 0, 0, 0, 0, 0, 0};
@@ -296,18 +298,18 @@ TESSERA_FN void rocm_pf_body(rocm_pf_smem<NT>& sm, const u32* row_ids, const u16
 #pragma clang loop unroll(disable)
         for (u32 u = 0u; u < 8u; u++) {
             u32 raw = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
-            const _Float16* xp = pre_p + u * (NT * 256u);
             trellis::f16x16 wf = rocm_decode_wmma<K, BOOK>(raw, wm, lane, w_buf);
+            const _Float16* xp = pre_p + u * 256u;
 #pragma unroll
             for (u32 ti = 0u; ti < NT; ti++) {
                 if (full_m || ti < rem_t) {
                     trellis::f16x16 xh =
-                        *reinterpret_cast<const trellis::f16x16*>(xp + ti * 256u);
+                        *reinterpret_cast<const trellis::f16x16*>(xp + u64(ti) * 2048u);
                     acc[ti] = trellis::wmma_f16(acc[ti], xh, wf);
                 }
             }
         }
-        pre_p += HALVES;
+        pre_p += ib_stride;
         if (ib + 1u < wk.blk_per) {
             wk.gb += wk.sG;
             trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
@@ -344,52 +346,6 @@ TESSERA_FN void rocm_pf_body(rocm_pf_smem<NT>& sm, const u32* row_ids, const u16
     }
 }
 
-// Pre-rotates grouped tile inputs into WMMA f16 layout.
-template <u32 NT>
-TESSERA_FN void rocm_pick_prep_body(const float* x, const u32* meta, const float* su, u16* out,
-                                    u32 rows, u32 k, u32 count, u32 repeat, u32 turned) {
-    typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
-    constexpr u32 BM = 16u * NT;
-    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
-    u32 ib = blockIdx.x, t = blockIdx.y, ibs = k >> 7u;
-    if (ib >= ibs || t >= meta[0]) return;
-    u32 e = meta[1u + 3u * t];
-    if (e == count) return;
-    u32 start = meta[2u + 3u * t], nr = meta[3u + 3u * t];
-    const u32* order = meta + 1u + 3u * rocm_max_tiles(rows, count, BM);
-    u32 k_off = (ib << 7u) + (lane << 2u);
-    float su_v[4];
-    if (turned != 0u) trellis::load4(su + u64(e) * k + k_off, su_v);
-    __shared__ alignas(16) _Float16 sh[8][BM][16];
-    u32 u = lane >> 2u, kk = (lane & 3u) << 2u;
-#pragma unroll
-    for (u32 r = j; r < BM; r += 8u) {
-        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (r < nr) {
-            trellis::load4(x + u64(order[start + r] / repeat) * k + k_off, v);
-            if (turned != 0u) {
-#pragma unroll
-                for (u32 i = 0u; i < 4u; i++) v[i] *= su_v[i];
-                trellis::wht128(v, trellis::INV_SQRT128);
-            }
-        }
-        *reinterpret_cast<f16x4*>(&sh[u][r ^ u][kk]) =
-            (f16x4){static_cast<_Float16>(v[0]), static_cast<_Float16>(v[1]),
-                    static_cast<_Float16>(v[2]), static_cast<_Float16>(v[3])};
-    }
-    prim::block_sync();
-    uint4* dst = reinterpret_cast<uint4*>(out + (u64(t) * ibs + ib) * (NT * 2048u));
-#pragma unroll
-    for (u32 v = 0u; v < NT; v++) {
-        u32 idx = v * 256u + tid;
-        u32 su_i = idx / (2u * BM);
-        u32 rem = idx - su_i * (2u * BM);
-        u32 sr = rem >> 1u;
-        u32 half = (rem & 1u) << 3u;
-        dst[idx] = *reinterpret_cast<const uint4*>(&sh[su_i][sr ^ su_i][half]);
-    }
-}
-
 // Calls FN for trellis width EK.
 #define ROCM_BY_WIDTH(EK, FN, BOOK, TURNED, ...)            \
     if (EK == 2u) FN<2u, BOOK, TURNED>(__VA_ARGS__);        \
@@ -408,10 +364,10 @@ template <u32 BOOK, u32 NT, bool TURNED>
 __device__ __attribute__((noinline)) void rocm_pf_bits(
     rocm_pf_smem<NT>& sm, const u32* row_ids, const u16* pre, const u8* w, const u8* mat,
     const float* sv, const float* extra, float* out, u32 n, u32 k, u32 post, float cap, u32 e,
-    u32 ob, u32 t, u32 nr, u32 ek) {
-    if (ek == 2u) rocm_pf_body<2u, BOOK, NT, TURNED>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, t, nr);
-    else if (ek == 3u) rocm_pf_body<3u, BOOK, NT, TURNED>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, t, nr);
-    else rocm_pf_body<4u, BOOK, NT, TURNED>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, t, nr);
+    u32 ob, u32 st, u32 total_sub, u32 nr, u32 ek) {
+    if (ek == 2u) rocm_pf_body<2u, BOOK, NT, TURNED>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, total_sub, nr);
+    else if (ek == 3u) rocm_pf_body<3u, BOOK, NT, TURNED>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, total_sub, nr);
+    else rocm_pf_body<4u, BOOK, NT, TURNED>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, total_sub, nr);
 }
 
 // Resolves expert matrix and zeros off-rank output rows.
@@ -439,15 +395,16 @@ TESSERA_FN bool rocm_pick_start(const u8* w, const u32* ids, float* out, u32 row
 template <u32 BM>
 TESSERA_FN bool rocm_pf_start(const u8* w, const u32* meta, float* out, u32 rows, u32 n, u32 k,
                               u32 count, u32 bits, u32 ks, u32* row_ids, u32& ob, u32& split,
-                              u32& e, u32& ek, u32& nr, const u8*& mat) {
+                              u32& e, u32& ek, u32& nr, u32& st, const u8*& mat) {
     u32 bx = blockIdx.x;
     ob = (ks > 1u) ? (bx / ks) : bx;
     split = (ks > 1u) ? (bx - ob * ks) : 0u;
     u32 t = blockIdx.y;
     if (ob >= (n >> 7u) || t >= meta[0]) return false;
-    u32 tid = threadIdx.x, b = meta[1u + 3u * t], start = meta[2u + 3u * t];
-    nr = meta[3u + 3u * t];
-    const u32* order = meta + 1u + 3u * rocm_max_tiles(rows, count, BM);
+    u32 tid = threadIdx.x, b = meta[2u + 4u * t], start = meta[3u + 4u * t];
+    nr = meta[4u + 4u * t];
+    st = meta[5u + 4u * t];
+    const u32* order = meta + 2u + 4u * rocm_max_tiles(rows, count, BM);
     if (b == count) {
         if (ks == 1u) {
             for (u32 i = 0u; i < nr; i++) {
@@ -509,8 +466,8 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_grp_pmcgx_t(
     const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
     u32 bits, u32, u32, u32 post, float cap, u32 ks) {
     __shared__ rocm_ptr_smem<4u> sm; __shared__ u32 row_ids[4];
-    u32 ob, split, e, ek, nr; const u8* mat;
-    if (!rocm_pf_start<4u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, mat)) return;
+    u32 ob, split, e, ek, nr, st; const u8* mat;
+    if (!rocm_pf_start<4u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
     ROCM_BY_WIDTH(ek, rocm_ptr_body, trellis::BOOK_PMCGX, true, sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split)
 }
 
@@ -520,8 +477,8 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_grp_gen(
     const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
     u32 bits, u32 book, u32 turned, u32 post, float cap, u32 ks) {
     __shared__ rocm_ptr_smem<4u> sm; __shared__ u32 row_ids[4];
-    u32 ob, split, e, ek, nr; const u8* mat;
-    if (!rocm_pf_start<4u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, mat)) return;
+    u32 ob, split, e, ek, nr, st; const u8* mat;
+    if (!rocm_pf_start<4u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
 #define CALL_GRP(B, T, P) rocm_ptr_bits<B, T>(sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, P, cap, e, ob, nr, ks, split, ek)
     ROCM_DISPATCH_BOOK(CALL_GRP, book, turned != 0u)
 #undef CALL_GRP
@@ -572,21 +529,24 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_group(
     }
     prim::block_sync();
     u32 max_tiles = rocm_max_tiles(rows, count, bm);
-    u32* tiles = meta + 1u;
-    u32* order = meta + 1u + 3u * max_tiles;
+    u32* tiles = meta + 2u;
+    u32* order = meta + 2u + 4u * max_tiles;
     if (tid == 0u) {
-        u32 sum = 0u, nt = 0u;
+        u32 sum = 0u, nt = 0u, st = 0u;
         for (u32 b = 0u; b < buckets; b++) {
             u32 c = tg_counts[b];
             tg_cursor[b] = sum;
             for (u32 off = 0u; off < c; off += bm) {
-                tiles[3u * nt] = b; tiles[3u * nt + 1u] = sum + off;
-                tiles[3u * nt + 2u] = (c - off < bm) ? (c - off) : bm;
+                u32 nr = (c - off < bm) ? (c - off) : bm;
+                tiles[4u * nt] = b; tiles[4u * nt + 1u] = sum + off;
+                tiles[4u * nt + 2u] = nr; tiles[4u * nt + 3u] = st;
+                if (b < count) st += (nr + 15u) >> 4u;
                 nt++;
             }
             sum += c;
         }
         meta[0] = nt;
+        meta[1] = st;
     }
     prim::block_sync();
     for (u32 r = tid; r < rows; r += 256u) {
@@ -596,17 +556,48 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_group(
     }
 }
 
-#define ROCM_PICK_PREP_DEF(NAME, NT)                                                            \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                     \
-        const float* x, const u32* meta, const float* su, u16* out, u32 rows, u32 k, u32 count, \
-        u32 repeat, u32 turned) {                                                               \
-        rocm_pick_prep_body<NT>(x, meta, su, out, rows, k, count, repeat, turned);              \
+// Pre-rotates active 16-row subtiles into packed WMMA f16 layout.
+extern "C" __global__ __launch_bounds__(256) void rocm_pick_prep(
+    const float* x, const u32* meta, const float* su, u16* out, u32 rows, u32 k, u32 count,
+    u32 repeat, u32 bm, u32 turned) {
+    typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
+    u32 ib = blockIdx.x, t = blockIdx.y, ibs = k >> 7u;
+    if (ib >= ibs || t >= meta[0]) return;
+    u32 total_sub = meta[1], e = meta[2u + 4u * t];
+    if (e == count) return;
+    u32 start = meta[3u + 4u * t], nr = meta[4u + 4u * t], st = meta[5u + 4u * t];
+    const u32* order = meta + 2u + 4u * rocm_max_tiles(rows, count, bm);
+    u32 k_off = (ib << 7u) + (lane << 2u);
+    float su_v[4];
+    if (turned != 0u) trellis::load4(su + u64(e) * k + k_off, su_v);
+    __shared__ alignas(16) _Float16 sh[8][16][16];
+    u32 u = lane >> 2u, kk = (lane & 3u) << 2u;
+    u32 su_i = tid >> 5u, rem = tid & 31u, sr = rem >> 1u, half = (rem & 1u) << 3u;
+    u32 rem_t = (nr + 15u) >> 4u;
+    for (u32 ti = 0u; ti < rem_t; ti++) {
+        u32 r0 = ti << 4u;
+#pragma unroll
+        for (u32 r = j; r < 16u; r += 8u) {
+            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (r0 + r < nr) {
+                trellis::load4(x + u64(order[start + r0 + r] / repeat) * k + k_off, v);
+                if (turned != 0u) {
+#pragma unroll
+                    for (u32 i = 0u; i < 4u; i++) v[i] *= su_v[i];
+                    trellis::wht128(v, trellis::INV_SQRT128);
+                }
+            }
+            *reinterpret_cast<f16x4*>(&sh[u][r ^ u][kk]) =
+                (f16x4){static_cast<_Float16>(v[0]), static_cast<_Float16>(v[1]),
+                        static_cast<_Float16>(v[2]), static_cast<_Float16>(v[3])};
+        }
+        prim::block_sync();
+        uint4* dst = reinterpret_cast<uint4*>(out + (u64(ib) * total_sub + st + ti) * 2048u);
+        dst[tid] = *reinterpret_cast<const uint4*>(&sh[su_i][sr ^ su_i][half]);
+        if (ti + 1u < rem_t) prim::block_sync();
     }
-
-ROCM_PICK_PREP_DEF(rocm_pick_prep16, 1u)
-ROCM_PICK_PREP_DEF(rocm_pick_prep32, 2u)
-ROCM_PICK_PREP_DEF(rocm_pick_prep64, 4u)
-#undef ROCM_PICK_PREP_DEF
+}
 
 #define ROCM_PF_PMCGX_DEF(NAME, NT)                                                            \
     extern "C" __global__ __launch_bounds__(256) void NAME(                                    \
@@ -614,11 +605,12 @@ ROCM_PICK_PREP_DEF(rocm_pick_prep64, 4u)
         float* out, u32 rows, u32 n, u32 k, u32 count, u32 bits, u32, u32, u32 post,           \
         float cap) {                                                                           \
         __shared__ rocm_pf_smem<NT> sm; __shared__ u32 row_ids[16u * NT];                      \
-        u32 ob, split, e, ek, nr; const u8* mat;                                               \
-        if (!rocm_pf_start<16u * NT>(w, meta, out, rows, n, k, count, bits, 1u, row_ids, ob, split, e, ek, nr, mat)) return; \
-        if (ek == 2u) rocm_pf_body<2u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, blockIdx.y, nr); \
-        else if (ek == 3u) rocm_pf_body<3u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, blockIdx.y, nr); \
-        else rocm_pf_body<4u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, blockIdx.y, nr); \
+        u32 ob, split, e, ek, nr, st; const u8* mat;                                           \
+        if (!rocm_pf_start<16u * NT>(w, meta, out, rows, n, k, count, bits, 1u, row_ids, ob, split, e, ek, nr, st, mat)) return; \
+        u32 tsub = meta[1];                                                                    \
+        if (ek == 2u) rocm_pf_body<2u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
+        else if (ek == 3u) rocm_pf_body<3u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
+        else rocm_pf_body<4u, trellis::BOOK_PMCGX, NT, true>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, post, cap, e, ob, st, tsub, nr); \
     }
 
 #define ROCM_PF_GEN_DEF(NAME, NT)                                                              \
@@ -627,23 +619,28 @@ ROCM_PICK_PREP_DEF(rocm_pick_prep64, 4u)
         float* out, u32 rows, u32 n, u32 k, u32 count, u32 bits, u32 book, u32 turned,         \
         u32 post, float cap) {                                                                 \
         __shared__ rocm_pf_smem<NT> sm; __shared__ u32 row_ids[16u * NT];                      \
-        u32 ob, split, e, ek, nr; const u8* mat;                                               \
-        if (!rocm_pf_start<16u * NT>(w, meta, out, rows, n, k, count, bits, 1u, row_ids, ob, split, e, ek, nr, mat)) return; \
+        u32 ob, split, e, ek, nr, st; const u8* mat;                                           \
+        if (!rocm_pf_start<16u * NT>(w, meta, out, rows, n, k, count, bits, 1u, row_ids, ob, split, e, ek, nr, st, mat)) return; \
+        u32 tsub = meta[1];                                                                    \
         ROCM_DISPATCH_BOOK(CALL_PF_##NT, book, turned != 0u)                                   \
     }
 
-#define CALL_PF_1u(B, T, P) rocm_pf_bits<B, 1u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, blockIdx.y, nr, ek)
-#define CALL_PF_2u(B, T, P) rocm_pf_bits<B, 2u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, blockIdx.y, nr, ek)
-#define CALL_PF_4u(B, T, P) rocm_pf_bits<B, 4u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, blockIdx.y, nr, ek)
+#define CALL_PF_1u(B, T, P) rocm_pf_bits<B, 1u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, st, tsub, nr, ek)
+#define CALL_PF_2u(B, T, P) rocm_pf_bits<B, 2u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, st, tsub, nr, ek)
+#define CALL_PF_4u(B, T, P) rocm_pf_bits<B, 4u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, st, tsub, nr, ek)
+#define CALL_PF_8u(B, T, P) rocm_pf_bits<B, 8u, T>(sm, row_ids, pre, w, mat, sv, extra, out, n, k, P, cap, e, ob, st, tsub, nr, ek)
 ROCM_PF_PMCGX_DEF(rocm_pick_pf16_pmcgx, 1u)
 ROCM_PF_PMCGX_DEF(rocm_pick_pf32_pmcgx, 2u)
 ROCM_PF_PMCGX_DEF(rocm_pick_pf64_pmcgx, 4u)
+ROCM_PF_PMCGX_DEF(rocm_pick_pf128_pmcgx, 8u)
 ROCM_PF_GEN_DEF(rocm_pick_pf16_gen, 1u)
 ROCM_PF_GEN_DEF(rocm_pick_pf32_gen, 2u)
 ROCM_PF_GEN_DEF(rocm_pick_pf64_gen, 4u)
+ROCM_PF_GEN_DEF(rocm_pick_pf128_gen, 8u)
 #undef CALL_PF_1u
 #undef CALL_PF_2u
 #undef CALL_PF_4u
+#undef CALL_PF_8u
 #undef ROCM_PF_PMCGX_DEF
 #undef ROCM_PF_GEN_DEF
 #undef ROCM_DISPATCH_BOOK
