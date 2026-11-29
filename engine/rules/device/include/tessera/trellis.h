@@ -300,16 +300,16 @@ TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
     dst[3] = v.w;
 }
 
-// Branchless SWAR packed f16x2-to-E4M3 RNE for bounded codebook pairs.
+// Fast-path packed f16x2-to-E4M3 RNE for bounded codebook pairs.
 TESSERA_FN u32 narrow_f16x2_e4m3_fast(u32 h) {
-    u32 sign = h & 0x80008000u, mag = h & 0x7FFF7FFFu;
-    f16x2 av = __builtin_bit_cast(f16x2, mag);
+    u32 norm = (h + 0x003F003Fu + ((h >> 7u) & 0x00010001u)) & 0xFF80FF80u;
+    u32 mag = h & 0x7FFF7FFFu, ge = (mag + 0x5C005C00u) & 0x80008000u;
+    if (__builtin_expect(ge == 0x80008000u, 1)) return norm;
     const f16x2 two = {static_cast<_Float16>(2.0f), static_cast<_Float16>(2.0f)};
-    u32 sub = __builtin_bit_cast(u32, (av + two) - two);
-    u32 norm = (mag + 0x003F003Fu + ((mag >> 7u) & 0x00010001u)) & 0xFF80FF80u;
-    u32 ge = (mag + 0x5C005C00u) & 0x80008000u;
-    u32 mask = ge - (ge >> 15u);
-    return sign | ((norm & mask) | (sub & ~mask));
+    u32 sub = __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, mag) + two) - two) | (h & 0x80008000u);
+    u32 out;
+    asm("v_bfi_b32 %0, %1, %2, %3" : "=v"(out) : "v"(ge - (ge >> 15u)), "v"(norm), "v"(sub));
+    return out;
 }
 
 TESSERA_FN u32 narrow_pair_e4m3(u32 h) {

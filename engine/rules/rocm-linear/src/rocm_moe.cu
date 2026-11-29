@@ -15,7 +15,7 @@ constexpr u32 ROCM_GROUP_BUCKETS = 2048u;
 union alignas(16) rocm_ptr_smem {
     struct {
         u32 wtiles[2][2048];
-        float xs[2][128];
+        _Float16 xs[2][128];
     } k;
     float out[128];
 };
@@ -24,9 +24,9 @@ union alignas(16) rocm_ptr_smem {
 union alignas(16) rocm_ptr_grp_smem {
     struct {
         u32 wtiles[2][2048];
-        float xs[2][4][128];
+        _Float16 xs[2][8][128];
     } k;
-    float out[4][128];
+    float out[8][128];
 };
 
 // Tight upper bound on grouped work tiles.
@@ -109,36 +109,28 @@ TESSERA_FN void rocm_post_store(float v[4], const float sc[4], const float ex1[4
     *reinterpret_cast<float4*>(out + u64(row) * n + base) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
-// Unpacks four f16x2 weight pairs into two float4 halves.
-TESSERA_FN void rocm_unpack_tile(const u32 fa[4], float f0[4], float f1[4]) {
-    trellis::f16x2 w0 = __builtin_bit_cast(trellis::f16x2, fa[0]);
-    trellis::f16x2 w2 = __builtin_bit_cast(trellis::f16x2, fa[2]);
-    trellis::f16x2 w1 = __builtin_bit_cast(trellis::f16x2, fa[1]);
-    trellis::f16x2 w3 = __builtin_bit_cast(trellis::f16x2, fa[3]);
-    f0[0] = static_cast<float>(w0[0]); f0[1] = static_cast<float>(w0[1]);
-    f0[2] = static_cast<float>(w2[0]); f0[3] = static_cast<float>(w2[1]);
-    f1[0] = static_cast<float>(w1[0]); f1[1] = static_cast<float>(w1[1]);
-    f1[2] = static_cast<float>(w3[0]); f1[3] = static_cast<float>(w3[1]);
+// Accumulates two f16x2 weight rows against four f16 inputs.
+TESSERA_FN void rocm_dot_f16(const u32 fa[4], const _Float16* xp, float& acc0, float& acc1) {
+    trellis::f16x2 x0 = *reinterpret_cast<const trellis::f16x2*>(xp);
+    trellis::f16x2 x1 = *reinterpret_cast<const trellis::f16x2*>(xp + 2u);
+    acc0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(trellis::f16x2, fa[0]), x0, acc0, false);
+    acc0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(trellis::f16x2, fa[2]), x1, acc0, false);
+    acc1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(trellis::f16x2, fa[1]), x0, acc1, false);
+    acc1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(trellis::f16x2, fa[3]), x1, acc1, false);
 }
 
-// Accumulates two unpacked float4 weight rows against four inputs.
-TESSERA_FN void rocm_dot_f32(const float f0[4], const float f1[4], float4 xv, float& acc0,
-                             float& acc1) {
-    acc0 = fmaf(f0[0], xv.x, acc0); acc0 = fmaf(f0[1], xv.y, acc0);
-    acc0 = fmaf(f0[2], xv.z, acc0); acc0 = fmaf(f0[3], xv.w, acc0);
-    acc1 = fmaf(f1[0], xv.x, acc1); acc1 = fmaf(f1[1], xv.y, acc1);
-    acc1 = fmaf(f1[2], xv.z, acc1); acc1 = fmaf(f1[3], xv.w, acc1);
-}
-
-// Rotates four input lanes if turned and stages into LDS.
+// Rotates input lanes if turned and stages f16.
 template <bool TURNED>
-TESSERA_FN void rocm_stage_x(float v[4], const float sc[4], float* dst) {
+TESSERA_FN void rocm_stage_x(float v[4], const float sc[4], _Float16* dst) {
     if constexpr (TURNED) {
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
         trellis::wht128(v, trellis::INV_SQRT128);
     }
-    dst[0] = v[0]; dst[1] = v[1]; dst[4] = v[2]; dst[5] = v[3];
+    dst[0] = static_cast<_Float16>(v[0]);
+    dst[1] = static_cast<_Float16>(v[1]);
+    dst[4] = static_cast<_Float16>(v[2]);
+    dst[5] = static_cast<_Float16>(v[3]);
 }
 
 // Reduces lane partials and writes optional rotated epilogue.
@@ -220,11 +212,8 @@ TESSERA_FN void rocm_ptr_body(rocm_ptr_smem& sm, const float* x, const u8* w, co
         for (u32 u = 0u; u < 8u; u++) {
             u32 raw = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
             u32 fa[4];
-            float f0[4], f1[4];
             trellis::decode_word<K, BOOK>(raw, wm, fa);
-            rocm_unpack_tile(fa, f0, f1);
-            float4 xi = *reinterpret_cast<const float4*>(&sm.k.xs[cur][u * 16u + (p << 2u)]);
-            rocm_dot_f32(f0, f1, xi, acc0, acc1);
+            rocm_dot_f16(fa, &sm.k.xs[cur][u * 16u + (p << 2u)], acc0, acc1);
         }
         if (ib + 1u < b1) {
             trellis::blk_store<K>(nw, tid, sm.k.wtiles[nxt]);
@@ -236,14 +225,32 @@ TESSERA_FN void rocm_ptr_body(rocm_ptr_smem& sm, const float* x, const u8* w, co
                             split, j, lane);
 }
 
-// Up to four grouped decode rows sharing expert weights.
+// Decodes one K-block across up to `NR` grouped rows.
+template <u32 K, u32 BOOK, u32 NR>
+TESSERA_FN void rocm_grp_u_loop(const u32* wtile, const _Float16 (&xs)[8][128],
+                                const trellis::word_map& wm, u32 j, u32 lane, u32 p, u32 nr,
+                                float (&acc0)[8], float (&acc1)[8]) {
+    constexpr u32 TW = 8u * K;
+#pragma clang loop unroll(disable)
+    for (u32 u = 0u; u < 8u; u++) {
+        u32 raw = (K == 4u || lane < TW) ? wtile[(u * 8u + j) * TW + lane] : 0u;
+        u32 fa[4];
+        trellis::decode_word<K, BOOK>(raw, wm, fa);
+        u32 xoff = u * 16u + (p << 2u);
+#pragma unroll
+        for (u32 ri = 0u; ri < NR; ri++) {
+            if (NR == 1u || ri < nr) rocm_dot_f16(fa, &xs[ri][xoff], acc0[ri], acc1[ri]);
+        }
+    }
+}
+
+// Up to eight grouped decode rows sharing expert weights.
 template <u32 K, u32 BOOK, bool TURNED>
 TESSERA_FN void rocm_ptr_grp_body(rocm_ptr_grp_smem& sm, const u32* row_ids, const float* x,
                                   const u8* w, const u8* mat, const float* su, const float* sv,
                                   const float* extra, float* out, u32 rows, u32 n, u32 k,
                                   u32 repeat, u32 post, float cap, u32 e, u32 ob, u32 nr, u32 ks,
                                   u32 split) {
-    constexpr u32 TW = 8u * K;
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, p = lane & 3u;
     rocm_walk wk = rocm_walk_init<K>(w, mat, n, k, ob);
     u32 b0 = (split * wk.blk_per) / ks, b1 = ((split + 1u) * wk.blk_per) / ks;
@@ -265,8 +272,7 @@ TESSERA_FN void rocm_ptr_grp_body(rocm_ptr_grp_smem& sm, const u32* row_ids, con
         }
         prim::block_sync();
     }
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc0[8] = {}, acc1[8] = {};
     for (u32 ib = b0; ib < b1; ib++) {
         u32 cur = (ib - b0) & 1u, nxt = cur ^ 1u;
         if (ib + 1u < b1) {
@@ -278,21 +284,12 @@ TESSERA_FN void rocm_ptr_grp_body(rocm_ptr_grp_smem& sm, const u32* row_ids, con
                 if constexpr (TURNED) trellis::load4(sur + col, sc);
             }
         }
-#pragma clang loop unroll(disable)
-        for (u32 u = 0u; u < 8u; u++) {
-            u32 raw = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
-            u32 fa[4];
-            float f0[4], f1[4];
-            trellis::decode_word<K, BOOK>(raw, wm, fa);
-            rocm_unpack_tile(fa, f0, f1);
-            u32 xoff = u * 16u + (p << 2u);
-#pragma unroll
-            for (u32 ri = 0u; ri < 4u; ri++) {
-                if (ri < nr) {
-                    float4 xi = *reinterpret_cast<const float4*>(&sm.k.xs[cur][ri][xoff]);
-                    rocm_dot_f32(f0, f1, xi, acc0[ri], acc1[ri]);
-                }
-            }
+        if (nr == 1u) {
+            rocm_grp_u_loop<K, BOOK, 1u>(sm.k.wtiles[cur], sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
+        } else if (nr <= 4u) {
+            rocm_grp_u_loop<K, BOOK, 4u>(sm.k.wtiles[cur], sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
+        } else {
+            rocm_grp_u_loop<K, BOOK, 8u>(sm.k.wtiles[cur], sm.k.xs[cur], wm, j, lane, p, nr, acc0, acc1);
         }
         if (ib + 1u < b1) {
             trellis::blk_store<K>(nw, tid, sm.k.wtiles[nxt]);
@@ -301,7 +298,7 @@ TESSERA_FN void rocm_ptr_grp_body(rocm_ptr_grp_smem& sm, const u32* row_ids, con
         }
     }
 #pragma unroll
-    for (u32 ri = 0u; ri < 4u; ri++) {
+    for (u32 ri = 0u; ri < 8u; ri++) {
         if (ri < nr) {
             acc0[ri] += trellis::shfl_xor_f32(acc0[ri], 1u);
             acc0[ri] += trellis::shfl_xor_f32(acc0[ri], 2u);
@@ -313,7 +310,7 @@ TESSERA_FN void rocm_ptr_grp_body(rocm_ptr_grp_smem& sm, const u32* row_ids, con
     if (!TURNED || ks > 1u) {
         if (p == 0u) {
 #pragma unroll
-            for (u32 ri = 0u; ri < 4u; ri++) {
+            for (u32 ri = 0u; ri < 8u; ri++) {
                 if (ri < nr) {
                     float* dst = out + (u64(split) * rows + row_ids[ri]) * n + (ob << 7u);
                     dst[lcol] = acc0[ri]; dst[lcol + 8u] = acc1[ri];
@@ -325,7 +322,7 @@ TESSERA_FN void rocm_ptr_grp_body(rocm_ptr_grp_smem& sm, const u32* row_ids, con
     prim::block_sync();
     if (p == 0u) {
 #pragma unroll
-        for (u32 ri = 0u; ri < 4u; ri++) {
+        for (u32 ri = 0u; ri < 8u; ri++) {
             if (ri < nr) { sm.out[ri][lcol] = acc0[ri]; sm.out[ri][lcol + 8u] = acc1[ri]; }
         }
     }
@@ -565,27 +562,27 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_gen(
 #undef CALL_PTR
 }
 
-// Grouped rotated PMCGX decode across up to four rows.
+// Grouped rotated PMCGX decode across up to eight rows.
 extern "C" __global__ __launch_bounds__(256) void rocm_pick_grp_pmcgx_t(
     const float* x, const u8* w, const u32* meta, const float* su, const float* sv,
     const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
     u32 bits, u32, u32, u32 post, float cap, u32 ks) {
-    __shared__ rocm_ptr_grp_smem sm; __shared__ u32 row_ids[4];
+    __shared__ rocm_ptr_grp_smem sm; __shared__ u32 row_ids[8];
     u32 ob, split, e, ek, nr, st; const u8* mat;
-    if (!rocm_pf_start<4u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
+    if (!rocm_pf_start<8u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
     if (ek == 2u) rocm_ptr_grp_body<2u, trellis::BOOK_PMCGX, true>(sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split);
     else if (ek == 3u) rocm_ptr_grp_body<3u, trellis::BOOK_PMCGX, true>(sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split);
     else rocm_ptr_grp_body<4u, trellis::BOOK_PMCGX, true>(sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, post, cap, e, ob, nr, ks, split);
 }
 
-// Generic grouped decode sharing weights across up to four rows.
+// Generic grouped decode sharing weights across up to eight rows.
 extern "C" __global__ __launch_bounds__(256) void rocm_pick_grp_gen(
     const float* x, const u8* w, const u32* meta, const float* su, const float* sv,
     const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
     u32 bits, u32 book, u32 turned, u32 post, float cap, u32 ks) {
-    __shared__ rocm_ptr_grp_smem sm; __shared__ u32 row_ids[4];
+    __shared__ rocm_ptr_grp_smem sm; __shared__ u32 row_ids[8];
     u32 ob, split, e, ek, nr, st; const u8* mat;
-    if (!rocm_pf_start<4u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
+    if (!rocm_pf_start<8u>(w, meta, out, rows, n, k, count, bits, ks, row_ids, ob, split, e, ek, nr, st, mat)) return;
 #define CALL_GRP(B, T, P) rocm_ptr_grp_bits<B, T>(sm, row_ids, x, w, mat, su, sv, extra, out, rows, n, k, repeat, P, cap, e, ob, nr, ks, split, ek)
     ROCM_DISPATCH_BOOK(CALL_GRP, book, turned != 0u)
 #undef CALL_GRP

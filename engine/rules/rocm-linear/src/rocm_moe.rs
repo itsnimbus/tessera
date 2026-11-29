@@ -53,10 +53,10 @@ fn picked_name(bm: usize, ks: usize, turned: bool) -> &'static str {
         (0, false, false) => "rocm_picked_trellis",
         (0, true, true) => "rocm_picked_trellis_sk_t",
         (0, true, false) => "rocm_picked_trellis_sk",
-        (4, false, true) => "rocm_picked_trellis_grp_t",
-        (4, false, false) => "rocm_picked_trellis_grp",
-        (4, true, true) => "rocm_picked_trellis_grp_sk_t",
-        (4, true, false) => "rocm_picked_trellis_grp_sk",
+        (8, false, true) => "rocm_picked_trellis_grp_t",
+        (8, false, false) => "rocm_picked_trellis_grp",
+        (8, true, true) => "rocm_picked_trellis_grp_sk_t",
+        (8, true, false) => "rocm_picked_trellis_grp_sk",
         (_, _, true) => "rocm_picked_pf_t",
         (_, _, false) => "rocm_picked_pf",
     }
@@ -66,8 +66,8 @@ fn rocm_entry(k: &RocmPickedTrellis) -> &'static str {
     match (k.site.turned && k.book == 2, k.bm) {
         (true, 0) => "rocm_pick_pmcgx_t",
         (false, 0) => "rocm_pick_gen",
-        (true, 4) => "rocm_pick_grp_pmcgx_t",
-        (false, 4) => "rocm_pick_grp_gen",
+        (true, 8) => "rocm_pick_grp_pmcgx_t",
+        (false, 8) => "rocm_pick_grp_gen",
         (true, 16) => "rocm_pick_pf16_pmcgx",
         (true, 32) => "rocm_pick_pf32_pmcgx",
         (true, 64) => "rocm_pick_pf64_pmcgx",
@@ -129,7 +129,7 @@ fn picked_accepts(k: &RocmPickedTrellis, input: usize, form: &dyn Stored) -> boo
             _ => form.name() == "f32",
         };
     }
-    if k.bm == 4 && input == 2 {
+    if k.bm == 8 && input == 2 {
         return form.name() == "f32";
     }
     k.site.accepts(input, form)
@@ -149,8 +149,8 @@ fn load(k: &RocmPickedTrellis, _: usize) -> Option<Load> {
     }
     let tiles = max_pick_tiles(s.rows, s.count, k.bm);
     let out = s.rows * s.n;
-    let mut reads = if k.bm == 4 {
-        let active = (s.rows * s.count / (s.count + s.rows / 2).max(1)).max(s.rows.div_ceil(4));
+    let mut reads = if k.bm == 8 {
+        let active = (s.rows * s.count / (s.count + s.rows / 2).max(1)).max(s.rows.div_ceil(8));
         let mut r = vec![
             s.form.bytes(active * s.n * s.k) as f64,
             (4 * (s.rows / s.repeat) * s.k) as f64,
@@ -471,7 +471,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bm: 0,
         ks: 1,
     };
-    if site.count <= MAX_GROUP_EXPERTS && site.rows >= 64 && site.rows >= site.count * 2 {
+    if site.count <= MAX_GROUP_EXPERTS && site.rows >= 64 && site.rows >= site.count * 4 {
         let bm = if site.rows > site.count * 48 {
             128
         } else if site.rows > site.count * 24 {
@@ -526,7 +526,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Draft::new(RocmPickReduce { site, ks }, red_reads, site.rows * site.n)
     };
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= 16 {
-        let bm = 4;
+        let bm = 8;
         let ks = pick_ks(site.rows, site.n, site.k, bm);
         kernel.bm = bm;
         kernel.ks = ks;

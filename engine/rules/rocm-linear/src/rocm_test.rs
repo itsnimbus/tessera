@@ -487,7 +487,7 @@ fn rocm_rdna3_selection() {
         for (m, want) in [
             (1u64, "rocm_picked_trellis"),
             (4, "rocm_picked_trellis"),
-            (32, "rocm_picked_pf"),
+            (64, "rocm_picked_pf"),
             (256, "rocm_picked_pf"),
             (600, "rocm_picked_pf"),
         ] {
@@ -973,7 +973,7 @@ fn check_picked_trellis(
         .pinned(Pins::default().pin("w", form));
     let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    let want_prefix = if ms * top_k >= 64 && ms * top_k >= experts * 2 {
+    let want_prefix = if ms * top_k >= 64 && ms * top_k >= experts * 4 {
         "rocm_picked_pf"
     } else {
         "rocm_picked_trellis"
