@@ -20,8 +20,10 @@ pub struct Coded {
     pub first: usize,
     /// Whether per-matrix scales and rotations wrap the product.
     pub turned: bool,
-    /// `1` scales by a vector, `2` by gated rows.
+    /// `1` vector, `2` SwiGLU, `3` softcap, `4` softcapped SwiGLU.
     pub post: u32,
+    /// Softcap ceiling when `post` is `3` or `4`.
+    pub cap: f32,
     pub form: &'static dyn Stored,
     /// Whether `x` is stored as bf16.
     pub x_bf16: bool,
@@ -55,6 +57,94 @@ fn gather_of(tree: &Tree, t: T) -> Option<(T, T)> {
     Some((node.args[0], node.args[1]))
 }
 
+fn match_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
+    let Term::Stage(Stage::Scale(cap)) = tree.node(at).term else {
+        return None;
+    };
+    if !(cap > 0.0 && cap.is_finite()) {
+        return None;
+    }
+    let tanh_n = tree.node(at).args[0];
+    let &[in_scale] = tree.inner(tanh_n, &Term::Stage(Stage::Act(Act::Tanh)))? else {
+        return None;
+    };
+    if tree.root(in_scale) {
+        return None;
+    }
+    let Term::Stage(Stage::Scale(inv)) = tree.node(in_scale).term else {
+        return None;
+    };
+    if (inv * cap - 1.0).abs() > 1e-5 {
+        return None;
+    }
+    Some((tree.node(in_scale).args[0], cap))
+}
+
+fn match_half_softcap(tree: &Tree, at: T) -> Option<(T, f32)> {
+    let Term::Stage(Stage::Scale(s)) = tree.node(at).term else {
+        return None;
+    };
+    let prev = tree.node(at).args[0];
+    if (s - 0.5).abs() < 1e-6 && !tree.root(prev) {
+        return match_softcap(tree, prev);
+    }
+    if !(s > 0.0 && s.is_finite()) {
+        return None;
+    }
+    let &[in_scale] = tree.inner(prev, &Term::Stage(Stage::Act(Act::Tanh)))? else {
+        return None;
+    };
+    if tree.root(in_scale) {
+        return None;
+    }
+    let Term::Stage(Stage::Scale(inv)) = tree.node(in_scale).term else {
+        return None;
+    };
+    if (s * inv - 0.5).abs() > 1e-5 {
+        return None;
+    }
+    Some((tree.node(in_scale).args[0], s * 2.0))
+}
+
+fn match_softcap_swiglu(tree: &Tree, at: T) -> Option<(T, f32)> {
+    let node = tree.node(at);
+    if node.term != Term::Stage(Stage::Add) {
+        return None;
+    }
+    let (a, b) = (node.args[0], *node.args.get(1)?);
+    let mul = Term::Stage(Stage::Mul);
+    let tanh = Term::Stage(Stage::Act(Act::Tanh));
+    for (half, swung) in [(a, b), (b, a)] {
+        let Some(&[m0, m1]) = tree.inner(swung, &mul) else {
+            continue;
+        };
+        for (h_arg, t_arg) in [(m0, m1), (m1, m0)] {
+            if h_arg != half {
+                continue;
+            }
+            let Some(&[half_in]) = tree.inner(t_arg, &tanh) else {
+                continue;
+            };
+            if tree.root(half_in) {
+                continue;
+            }
+            let Term::Stage(Stage::Scale(s)) = tree.node(half_in).term else {
+                continue;
+            };
+            if (s - 0.5).abs() > 1e-6 {
+                continue;
+            }
+            let gate = tree.node(half_in).args[0];
+            if let Some((g2, cap)) = match_half_softcap(tree, half)
+                && g2 == gate
+            {
+                return Some((gate, cap));
+            }
+        }
+    }
+    None
+}
+
 impl Coded {
     fn pick(tree: &Tree, [x, pick]: [T; 2], turned: bool, block: usize) -> Option<(Self, [T; 2])> {
         let (codes, ids) = gather_of(tree, pick)?;
@@ -84,6 +174,7 @@ impl Coded {
             first: share.map_or(0, |s| s.first),
             turned,
             post: 0,
+            cap: 0.0,
             form: tree.node(codes).form,
             x_bf16,
             y_bf16: false,
@@ -115,18 +206,36 @@ impl Coded {
 
     /// The site at `at` and its reads, rotating `block` channels.
     pub fn find(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
+        Self::find_with(tree, at, block, false)
+    }
+
+    /// Like `find`, also fusing tanh softcaps and softcapped SwiGLU joins.
+    pub fn find_capped(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
+        Self::find_with(tree, at, block, true)
+    }
+
+    fn find_with(tree: &Tree, at: T, block: usize, softcap: bool) -> Option<(Self, Vec<T>)> {
         let y_bf16 = f32_or_bf16(tree, at)?;
-        let (mut site, reads) = Self::find_any(tree, at, block)?;
+        let (mut site, reads) = Self::find_any(tree, at, block, softcap)?;
         site.y_bf16 = y_bf16;
         Some((site, reads))
     }
 
-    fn find_any(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
+    fn find_any(tree: &Tree, at: T, block: usize, softcap: bool) -> Option<(Self, Vec<T>)> {
         let node = tree.node(at);
         if node.term == Term::Op(Op::Matmul) {
             let (site, [codes, ids]) =
                 Self::pick(tree, [node.args[0], node.args[1]], false, block)?;
             return Some((site, vec![node.args[0], codes, ids]));
+        }
+        if softcap
+            && let Some((inner, cap)) = match_softcap(tree, at)
+            && !tree.root(inner)
+            && let Some((mut site, reads)) = Self::rotated(tree, inner, block)
+        {
+            site.post = 3;
+            site.cap = cap;
+            return Some((site, reads));
         }
         if node.term != Term::Stage(Stage::Mul) {
             return None;
@@ -145,20 +254,25 @@ impl Coded {
             };
             // A gated product scales by whole rows.
             let gated = tree.inner(cand, &silu).filter(|i| !tree.root(i[0]));
-            let (inner, post) = match gated {
-                Some(&[inner]) => (inner, 2),
-                _ => (cand, 1),
+            let (inner, post, cap) = match gated {
+                Some(&[inner]) => (inner, 2, 0.0),
+                _ if softcap => match match_softcap_swiglu(tree, cand) {
+                    Some((inner, cap)) => (inner, 4, cap),
+                    None => (cand, 1, 0.0),
+                },
+                _ => (cand, 1, 0.0),
             };
             let Some((mut site, mut reads)) = Self::rotated(tree, inner, block) else {
                 continue;
             };
-            let want = if post == 2 {
+            let want = if post == 2 || post == 4 {
                 site.rows * site.n
             } else {
                 site.n
             };
             if tree.elements(other) == want {
                 site.post = post;
+                site.cap = cap;
                 site.o_bf16 = o_bf16;
                 reads.push(other);
                 return Some((site, reads));
@@ -197,7 +311,7 @@ impl Coded {
             step.read(2),
             read(self.turned, 3),
             read(self.turned, 4),
-            read(self.post != 0, 5),
+            read(matches!(self.post, 1 | 2 | 4), 5),
             step.out(),
             Arg::count(self.rows),
             Arg::count(self.n),
@@ -225,7 +339,7 @@ impl Coded {
         }
         match self.post {
             1 => reads.push((elem(self.o_bf16) * self.n) as f64),
-            2 => reads.push((elem(self.o_bf16) * out) as f64),
+            2 | 4 => reads.push((elem(self.o_bf16) * out) as f64),
             _ => {}
         }
         let mut load = Load {

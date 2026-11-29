@@ -110,7 +110,7 @@ fn load(k: &RocmPickedTrellis, _: usize) -> Option<Load> {
     }
     if s.post == 1 {
         reads.push((4 * s.n) as f64);
-    } else if s.post == 2 {
+    } else if s.post == 2 || s.post == 4 {
         reads.push((4 * out) as f64);
     }
     Some(Load {
@@ -136,7 +136,8 @@ fn launches(k: &RocmPickedTrellis, step: &Step) -> Vec<Launch> {
         down,
         threads: THREADS,
     };
-    let args = k.site.args(step, k.bits, k.book);
+    let mut args = k.site.args(step, k.bits, k.book);
+    args.push(Arg::value(&k.site.cap));
     vec![Launch { args, shape }]
 }
 
@@ -200,7 +201,7 @@ fn group_launches(g: &RocmPickGroup, step: &Step) -> Vec<Launch> {
 
 /// Matches rotated or plain picked trellis matmuls on ROCm.
 fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, reads) = Coded::find(tree, at, BLOCK)?;
+    let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     if site.any_bf16() {
         return None;
     }
