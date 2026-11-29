@@ -114,3 +114,68 @@ fn zero4_initializes() {
     }
     assert!(wgsl.contains("var o: vec4<f32> = vec4<f32>();"), "{wgsl}");
 }
+
+#[test]
+fn hip_fast_intrinsics() {
+    let exp = call(Intrinsic::Exp).text().render(Dialect::Cuda);
+    assert!(exp.contains("#define f_exp(x) __expf(x)"));
+    assert!(exp.contains("#define f_exp(x) expf(x)"));
+    let round = call(Intrinsic::RoundF16).text().render(Dialect::Cuda);
+    assert!(round.contains("(float)(_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f)"));
+    let e4m3 = call(Intrinsic::E4M3).text().render(Dialect::Cuda);
+    assert!(e4m3.contains("__builtin_bit_cast(_Float16, (u16)(s | ((m << 7) + 0x2000u)))"));
+    let e2m1 = call(Intrinsic::E2M1).text().render(Dialect::Cuda);
+    assert!(e2m1.contains("static constexpr float lut[16]"));
+    let to_e4m3 = call(Intrinsic::ToE4M3).text().render(Dialect::Cuda);
+    assert!(to_e4m3.contains("0xc407ffffu"));
+    assert!(to_e4m3.contains("fmaf(f_bits(mag), 512.0f, 8388608.0f)"));
+
+    // Verify branchless E4M3 decode across all 256 byte values.
+    for byte in 0u8..=255 {
+        let want = f32::from(tessera_graph::E4M3(byte));
+        if want.is_nan() {
+            continue;
+        }
+        let x = u32::from(byte);
+        let s = (x & 0x80) << 8;
+        let m = x & 0x7f;
+        let norm = f32::from(tessera_graph::F16((s | ((m << 7) + 0x2000)) as u16));
+        let sub = f32::from(tessera_graph::F16((s | 0x1800) as u16)) * (m as f32);
+        let got = if m < 8 { sub } else { norm };
+        assert_eq!(got.to_bits(), want.to_bits(), "e4m3 byte {byte:#x}");
+    }
+    // Verify branchless E4M3 encode across boundary values.
+    for x in [
+        0.0f32,
+        -0.0,
+        1e-6,
+        0.0009765625,
+        0.001953125,
+        0.0078125,
+        0.015625,
+        0.0156249,
+        1.0,
+        -1.5,
+        416.0,
+        432.0,
+        446.0,
+        447.9,
+        448.0,
+        448.1,
+        -500.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ] {
+        let bits = x.to_bits();
+        let sign = (bits >> 24) & 0x80;
+        let mag = bits & 0x7fff_ffff;
+        let norm = mag.wrapping_add(0xc407_ffff).wrapping_add((mag >> 20) & 1) >> 20;
+        let sub = f32::from_bits(mag).mul_add(512.0, 8_388_608.0).to_bits() - 0x4b00_0000;
+        let code = if mag < 0x3c80_0000 { sub } else { norm };
+        let over = if mag > 0x7f80_0000 { 0x7f } else { 0x7e };
+        let got = (sign | if mag >= 0x43e0_0000 { over } else { code }) as u8;
+        let want = tessera_graph::E4M3::from(x).0;
+        assert_eq!(got, want, "to_e4m3({x})");
+    }
+}

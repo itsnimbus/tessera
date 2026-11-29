@@ -80,8 +80,14 @@ macro_rules! table {
                 },
                 count: |c, _| c.tally(Ops { float: 5.0, int: 5.0, ..Ops::default() }, true),
             }
-                        Exp = fn exp(f32) -> f32 {
-                device: define("f_exp(x)", "exp(x)", "expf(x)"),
+            Exp = fn exp(f32) -> f32 {
+                device: spelled(
+                    "#define f_exp(x) exp(x)\n",
+                    &hip(
+                        "#define f_exp(x) __expf(x)\n",
+                        "#define f_exp(x) expf(x)\n",
+                    ),
+                ),
                 text: |p, args| p.spell("f_exp", args),
                 wgsl: call("f_exp(x: f32)", "f32", "exp(x)"),
                 host: |g, args, mask| g.unary(args, mask, f32::exp),
@@ -103,20 +109,17 @@ macro_rules! table {
                 count: |c, _| c.tally(special(1.0), true),
             }
             Erf = fn erf(f32) -> f32 {
-                device: {
-                    let body = |exp: &str| format!(
-                        "f_fn float f_erf_val(float x) {{
+                device: both(
+                    "f_fn float f_erf_val(float x) {
     float a = x < 0.0f ? -x : x;
     float t = 1.0f / (1.0f + 0.3275911f * a);
     float p = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
-    float m = 1.0f - p * {exp}(-(a * a));
+    float m = 1.0f - p * f_exp(-(a * a));
     return x < 0.0f ? -m : m;
-}}
+}
 #define f_erf(x) f_erf_val(x)
-"
-                    );
-                    [body("exp"), body("expf")]
-                },
+",
+                ),
                 text: |p, args| p.spell("f_erf", args),
                 wgsl: None,
                 host: |g, args, mask| g.unary(args, mask, tessera_codegen::stage::erf),
@@ -410,7 +413,7 @@ f_fn float f_e4m3(u32 w, u32 l) {{
 {soft}#endif
 "
                     );
-                    [METAL_E4M3.into(), format!("{bits}{cuda}")]
+                    [METAL_E4M3.into(), hip(HIP_E4M3, &format!("{bits}{cuda}"))]
                 },
                 text: |p, args| p.spell("f_e4m3", args),
                 wgsl: None,
@@ -684,9 +687,12 @@ f_fn float f_e4m3(u32 w, u32 l) {{
             E2M1 = method e2m1(self, u32) -> f32 {
                 device: spelled(
                     METAL_E2M1,
-                    &format!(
-                        "{}#define f_e2m1(w, l) f_e2m1_bits(f_field(w, l, 4))\n",
-                        widen("f_e2m1_bits", 2, 1)
+                    &hip(
+                        HIP_E2M1,
+                        &format!(
+                            "{}#define f_e2m1(w, l) f_e2m1_bits(f_field(w, l, 4))\n",
+                            widen("f_e2m1_bits", 2, 1)
+                        ),
                     ),
                 ),
                 text: |p, args| p.spell("f_e2m1", args),
@@ -737,11 +743,12 @@ f_fn u32 f_pair_bf16(float hi, float lo) {{
             /// `round_f16(x)`: `x` to f16, nearest even, 65504 at most.
             RoundF16 = fn round_f16(f32) -> f32 {
                 device: {
-                    let [_, cuda] = rounded(
+                    let [_, cuda] = rounded_with(
                         "f16",
                         [5, 10],
                         65504.0,
                         530,
+                        Some(HIP_ROUND_F16),
                         "f_fn float f_rounded_f16(float x) {
     unsigned short h;
     float r;

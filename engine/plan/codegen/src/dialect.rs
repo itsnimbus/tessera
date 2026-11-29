@@ -174,12 +174,34 @@ const METAL_E4M3: &str = "f_fn float f_e4m3_bits(u32 x) {
 #define f_e4m3(w, l) f_e4m3_bits(f_field(w, l, 8))
 ";
 
+/// HIP branchless E4M3 decode via native `_Float16`.
+const HIP_E4M3: &str = "f_fn float f_e4m3_bits(u32 x) {
+    u32 s = (x & 0x80u) << 8;
+    u32 m = x & 0x7fu;
+    _Float16 norm = __builtin_bit_cast(_Float16, (u16)(s | ((m << 7) + 0x2000u)));
+    _Float16 sub = __builtin_bit_cast(_Float16, (u16)(s | 0x1800u)) * (_Float16)m;
+    return (float)(m < 8u ? sub : norm);
+}
+#define f_e4m3(w, l) f_e4m3_bits(f_field(w, l, 8))
+";
+
 /// Metal 16-entry constant table for E2M1 nibbles.
 const METAL_E2M1: &str = "constant float f_e2m1_lut[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 #define f_e2m1(w, l) f_e2m1_lut[f_field(w, l, 4)]
+";
+
+/// HIP 16-entry constant table for E2M1 nibbles.
+const HIP_E2M1: &str = "f_fn float f_e2m1_bits(u32 x) {
+    static constexpr float lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    return lut[x];
+}
+#define f_e2m1(w, l) f_e2m1_bits(f_field(w, l, 4))
 ";
 
 /// Metal native `half` cast for `round_f16`.
@@ -189,8 +211,21 @@ const METAL_ROUND_F16: &str = "f_fn float f_rounded_f16(float x) {
 #define f_round_f16(x) f_rounded_f16(x)
 ";
 
-/// `f_{call}(x)` by soft rounding, or CUDA's own text from `arch`.
-fn rounded(call: &str, eb: [u32; 2], top: f32, arch: u32, cuda: &str) -> [String; 2] {
+/// HIP native `_Float16` cast for `round_f16`.
+const HIP_ROUND_F16: &str = "f_fn float f_rounded_f16(float x) {
+    return (float)(_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+";
+
+/// `f_{call}(x)` by soft rounding, or native HIP/CUDA text.
+fn rounded_with(
+    call: &str,
+    eb: [u32; 2],
+    top: f32,
+    arch: u32,
+    hip_text: Option<&str>,
+    cuda: &str,
+) -> [String; 2] {
     let name = format!("f_rounded_{call}");
     let metal = rounder(&name, eb, top, ["as_type<float>", "as_type<u32>"]);
     let soft = rounder(&name, eb, top, ["__uint_as_float", "__float_as_uint"]);
@@ -198,7 +233,13 @@ fn rounded(call: &str, eb: [u32; 2], top: f32, arch: u32, cuda: &str) -> [String
         "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= {arch}\n{cuda}#else\n{soft}#endif\n"
     );
     let alias = format!("#define f_round_{call}(x) {name}(x)\n");
-    [metal + &alias, hip(&soft, &gated) + &alias]
+    let hip_body = hip_text.unwrap_or(&soft);
+    [metal + &alias, hip(hip_body, &gated) + &alias]
+}
+
+/// `f_{call}(x)` by soft rounding, or CUDA's own text from `arch`.
+fn rounded(call: &str, eb: [u32; 2], top: f32, arch: u32, cuda: &str) -> [String; 2] {
+    rounded_with(call, eb, top, arch, None, cuda)
 }
 
 /// `f_pair_bf16` in integer steps, reading float bits with `bits`.
@@ -251,27 +292,6 @@ macro_rules! devices {
 
 crate::intrinsic::table!(devices);
 
-/// Portable float-to-e4m3 byte conversion, matching OCP e4m3.
-const SOFT_TO_E4M3: &str = "f_fn u8 f_to_e4m3(float x) {
-    u32 bits = f_asbits(x);
-    u32 sign = (bits >> 24) & 0x80u;
-    u32 mag = bits & 0x7fffffffu;
-    if (mag > 0x7f800000u) { return (u8)(sign | 0x7fu); }
-    if (mag >= 0x43e00000u) { return (u8)(sign | 0x7eu); }
-    if (mag < 0x3c800000u) {
-        float a = f_bits(mag);
-        float s = (a * 512.0f + 8388608.0f) - 8388608.0f;
-        return (u8)(sign | (u32)s);
-    }
-    u32 nudge = 0x7ffffu + ((mag >> 20) & 1u);
-    u32 r = (mag + nudge) & ~0xfffffu;
-    if (r >= 0x43e00000u) { return (u8)(sign | 0x7eu); }
-    u32 exp = (r >> 23) - 120u;
-    u32 man = (r >> 20) & 7u;
-    return (u8)(sign | (exp << 3) | man);
-}
-";
-
 /// Portable float-to-bf16 halfword conversion.
 const SOFT_TO_BF16: &str = "f_fn u16 f_to_bf16(float x) {
     u32 b = f_asbits(x);
@@ -279,19 +299,31 @@ const SOFT_TO_BF16: &str = "f_fn u16 f_to_bf16(float x) {
 }
 ";
 
-/// Metal branchless float-to-e4m3 byte conversion, matching OCP e4m3.
-const METAL_TO_E4M3: &str = "f_fn u8 f_to_e4m3(float x) {
+/// Branchless float-to-e4m3 byte conversion, matching OCP e4m3.
+fn fast_to_e4m3(metal: bool) -> String {
+    let fma = if metal { "fma" } else { "fmaf" };
+    let pick = |t: &str, f: &str, c: &str| match metal {
+        true => format!("select({f}, {t}, {c})"),
+        false => format!("({c}) ? {t} : {f}"),
+    };
+    let code = pick("sub", "norm", "mag < 0x3c800000u");
+    let over = pick("0x7fu", "0x7eu", "mag > 0x7f800000u");
+    let done = pick("over", "code", "mag >= 0x43e00000u");
+    format!(
+        "f_fn u8 f_to_e4m3(float x) {{
     u32 bits = f_asbits(x);
     u32 sign = (bits >> 24) & 0x80u;
     u32 mag = bits & 0x7fffffffu;
     u32 norm = (mag + 0xc407ffffu + ((mag >> 20) & 1u)) >> 20;
-    u32 sub = f_asbits(fma(f_bits(mag), 512.0f, 8388608.0f)) - 0x4b000000u;
-    u32 code = select(norm, sub, mag < 0x3c800000u);
-    u32 over = select(0x7eu, 0x7fu, mag > 0x7f800000u);
-    code = select(code, over, mag >= 0x43e00000u);
+    u32 sub = f_asbits({fma}(f_bits(mag), 512.0f, 8388608.0f)) - 0x4b000000u;
+    u32 code = {code};
+    u32 over = {over};
+    code = {done};
     return (u8)(sign | code);
+}}
+"
+    )
 }
-";
 
 /// Store helpers for bf16 and fp8 buffers.
 fn narrow_stores(metal: bool) -> String {
@@ -312,6 +344,7 @@ fn narrow_stores(metal: bool) -> String {
 }}
 "
     );
+    let soft_e4m3 = fast_to_e4m3(metal);
     if metal {
         let metal_bf16 = format!(
             "#if __METAL_VERSION__ >= 310
@@ -325,7 +358,7 @@ f_fn void f_store4_bf16(device u16 *p, float4 v) {{
 {SOFT_TO_BF16}{store4_bf16}#endif
 "
         );
-        return format!("{metal_bf16}{METAL_TO_E4M3}{soft_store4_e4m3}");
+        return format!("{metal_bf16}{soft_e4m3}{soft_store4_e4m3}");
     }
     let cuda_bf16 = format!(
         "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -352,11 +385,11 @@ f_fn void f_store4_e4m3(u8 *p, float4 v) {{
     *(u32 *)p = (u32)lo | ((u32)hi << 16);
 }}
 #else
-{SOFT_TO_E4M3}{soft_store4_e4m3}#endif
+{soft_e4m3}{soft_store4_e4m3}#endif
 "
     );
     let bf16 = hip(SOFT_TO_BF16, &cuda_bf16);
-    let e4m3 = hip(&format!("{SOFT_TO_E4M3}{soft_store4_e4m3}"), &cuda_e4m3);
+    let e4m3 = hip(&format!("{soft_e4m3}{soft_store4_e4m3}"), &cuda_e4m3);
     format!("{bf16}{e4m3}{store4_bf16}")
 }
 
