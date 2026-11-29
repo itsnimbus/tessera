@@ -51,49 +51,39 @@ TESSERA_FN void load_bias4(const u8* p, u32 col, bool bf16, float b[4]) {
 __device__ __attribute__((noinline)) float4 apply_epi4(const float* other, u64 off, float4 b,
                                                        float4 v, u32 mode) {
     u32 base = mode & 15u;
-    if (base == 1u || base == 3u || base == 4u || base == 8u) {
+    if (base == 1u || base == 3u || base == 4u || base == 8u || base == 9u || base == 11u) {
         float4 o = *reinterpret_cast<const float4*>(other + off);
         if (base == 1u) {
-            v.x += o.x;
-            v.y += o.y;
-            v.z += o.z;
-            v.w += o.w;
+            v.x += o.x; v.y += o.y; v.z += o.z; v.w += o.w;
         } else if (base == 8u) {
-            v.x += b.x + o.x;
-            v.y += b.y + o.y;
-            v.z += b.z + o.z;
-            v.w += b.w + o.w;
+            v.x += b.x + o.x; v.y += b.y + o.y; v.z += b.z + o.z; v.w += b.w + o.w;
         } else if (base == 3u) {
-            v.x = tr_silu(v.x) * o.x;
-            v.y = tr_silu(v.y) * o.y;
-            v.z = tr_silu(v.z) * o.z;
-            v.w = tr_silu(v.w) * o.w;
+            v.x = tr_silu(v.x) * o.x; v.y = tr_silu(v.y) * o.y;
+            v.z = tr_silu(v.z) * o.z; v.w = tr_silu(v.w) * o.w;
+        } else if (base == 9u) {
+            v.x = (1.0f / (1.0f + expf(-v.x))) * o.x; v.y = (1.0f / (1.0f + expf(-v.y))) * o.y;
+            v.z = (1.0f / (1.0f + expf(-v.z))) * o.z; v.w = (1.0f / (1.0f + expf(-v.w))) * o.w;
+        } else if (base == 11u) {
+            v.x = tanhf(v.x) * o.x; v.y = tanhf(v.y) * o.y;
+            v.z = tanhf(v.z) * o.z; v.w = tanhf(v.w) * o.w;
         } else {
-            v.x *= o.x;
-            v.y *= o.y;
-            v.z *= o.z;
-            v.w *= o.w;
+            v.x *= o.x; v.y *= o.y; v.z *= o.z; v.w *= o.w;
         }
     } else if (base == 2u) {
-        v.x += b.x;
-        v.y += b.y;
-        v.z += b.z;
-        v.w += b.w;
+        v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
     } else if (base == 5u) {
-        v.x = tr_silu(v.x);
-        v.y = tr_silu(v.y);
-        v.z = tr_silu(v.z);
-        v.w = tr_silu(v.w);
+        v.x = tr_silu(v.x); v.y = tr_silu(v.y); v.z = tr_silu(v.z); v.w = tr_silu(v.w);
     } else if (base == 6u) {
-        v.x = tr_gelu_tanh(v.x + b.x);
-        v.y = tr_gelu_tanh(v.y + b.y);
-        v.z = tr_gelu_tanh(v.z + b.z);
-        v.w = tr_gelu_tanh(v.w + b.w);
+        v.x = tr_gelu_tanh(v.x + b.x); v.y = tr_gelu_tanh(v.y + b.y);
+        v.z = tr_gelu_tanh(v.z + b.z); v.w = tr_gelu_tanh(v.w + b.w);
     } else if (base == 7u) {
-        v.x = tr_gelu(v.x + b.x);
-        v.y = tr_gelu(v.y + b.y);
-        v.z = tr_gelu(v.z + b.z);
-        v.w = tr_gelu(v.w + b.w);
+        v.x = tr_gelu(v.x + b.x); v.y = tr_gelu(v.y + b.y);
+        v.z = tr_gelu(v.z + b.z); v.w = tr_gelu(v.w + b.w);
+    } else if (base == 10u) {
+        v.x = 1.0f / (1.0f + expf(-v.x)); v.y = 1.0f / (1.0f + expf(-v.y));
+        v.z = 1.0f / (1.0f + expf(-v.z)); v.w = 1.0f / (1.0f + expf(-v.w));
+    } else if (base == 12u) {
+        v.x = tanhf(v.x); v.y = tanhf(v.y); v.z = tanhf(v.z); v.w = tanhf(v.w);
     }
     return v;
 }
