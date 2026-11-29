@@ -149,7 +149,7 @@ fn rocm_sources_list_entries() {
         }
     }
     let moe = rocm_moe_source();
-    for k in ["pmcgx_t", "gen", "grp_pmcgx_t", "grp_gen", "group"] {
+    for k in "pmcgx_t gen grp_pmcgx_t grp_gen group reduce".split(' ') {
         assert!(moe.contains(&format!("rocm_pick_{k}")));
     }
     for bm in [16, 32, 64] {

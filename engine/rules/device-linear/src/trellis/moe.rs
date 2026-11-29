@@ -1,7 +1,7 @@
-//! CUDA and ROCm picked trellis matmul for MoE experts.
+//! CUDA picked trellis matmul for MoE experts.
 
 use super::trellis_source_with;
-use crate::{Backend, RocmSource, cuda_rule, io_defs, needs, rocm_needs};
+use crate::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
@@ -12,7 +12,6 @@ const BLOCK: usize = 128;
 const THREADS: usize = 256;
 const SMEM: usize = 4096 * 4;
 const PF_SMEM: usize = SMEM + 128;
-const ROCM_SMEM: usize = 10 * 1024;
 
 tessera_lower::knob!("picked_trellis", "chunk", 1, 4);
 tessera_lower::knob!("picked_trellis", "min_blocks", 1, 16);
@@ -26,22 +25,12 @@ fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
     1 + 3 * max_tiles(rows, count, bm) + rows + 2 * (count + 1)
 }
 
-fn picked_name(rocm: bool, turned: bool, grouped: bool) -> &'static str {
-    match (rocm, grouped, turned) {
-        (true, _, true) => "rocm_picked_trellis_t",
-        (true, _, false) => "rocm_picked_trellis",
-        (false, true, true) => "picked_pf_t",
-        (false, true, false) => "picked_pf",
-        (false, false, true) => "picked_trellis_t",
-        (false, false, false) => "picked_trellis",
-    }
-}
-
-fn rocm_entry(k: &PickedTrellis) -> &'static str {
-    if k.site.turned && k.book == 2 {
-        "rocm_pick_pmcgx_t"
-    } else {
-        "rocm_pick_gen"
+fn picked_name(turned: bool, grouped: bool) -> &'static str {
+    match (grouped, turned) {
+        (true, true) => "picked_pf_t",
+        (true, false) => "picked_pf",
+        (false, true) => "picked_trellis_t",
+        (false, false) => "picked_trellis",
     }
 }
 
@@ -84,18 +73,14 @@ fn picked_source(k: &PickedTrellis) -> Source {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.site.form.suffixed(picked_name(self.rocm.is_some(), self.site.turned, self.bm.is_some())),
+    name = self.site.form.suffixed(picked_name(self.site.turned, self.bm.is_some())),
     sizes = [self.site.rows, self.site.n, self.site.k],
     work = self.site.rows * self.site.n * self.site.k,
     accepts = self.site.accepts(input, form),
     emits = self.site.emits(form),
-    needs = if self.rocm.is_some() { rocm_needs(ROCM_SMEM, THREADS, false) } else { picked_needs(self.bm.is_some()) },
+    needs = picked_needs(self.bm.is_some()),
     order = Order::PerConfig,
-    source = if let Some(src) = self.rocm.0 {
-        Source::rocm(src, rocm_entry(self))
-    } else {
-        picked_source(self)
-    },
+    source = picked_source(self),
     launches = launches,
     load = load,
     load_key = tessera_lower::load_key((
@@ -107,20 +92,19 @@ fn picked_source(k: &PickedTrellis) -> Source {
         self.site.turned,
         self.site.post,
         self.site.form.name(),
-        (self.site.x_bf16, self.site.y_bf16, self.site.o_bf16, self.rocm.is_some(), self.bm),
+        (self.site.x_bf16, self.site.y_bf16, self.site.o_bf16, self.bm),
     )),
     unproven,
 )]
 /// Picked trellis matmul over the experts each row selects.
-pub struct PickedTrellis {
-    pub site: Coded,
-    pub bits: u32,
-    pub book: u32,
-    pub rocm: RocmSource,
-    pub bm: Option<usize>,
-    pub chunk: Option<u32>,
-    pub min_blocks: Option<u32>,
-    pub gen_min_blocks: Option<u32>,
+struct PickedTrellis {
+    site: Coded,
+    bits: u32,
+    book: u32,
+    bm: Option<usize>,
+    chunk: Option<u32>,
+    min_blocks: Option<u32>,
+    gen_min_blocks: Option<u32>,
 }
 
 fn picked_needs(grouped: bool) -> Needs {
@@ -236,7 +220,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         site,
         bits,
         book,
-        rocm: RocmSource(None),
         bm,
         chunk: tree.knobs.get("picked_trellis", "chunk").map(|v| v as u32),
         min_blocks: tree

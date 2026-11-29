@@ -10,7 +10,6 @@ mod reduce;
 use crate::epi::pick_divisor;
 use crate::{BLOCK, RocmSource, cuda_needs, cuda_rule, io_defs};
 pub use mma::{TrellisMma, TrellisPreMma};
-pub use moe::PickedTrellis;
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
 pub use reduce::TrellisReduce;
 pub(crate) use reduce::{TrellisPrep, TrellisRedEpi};

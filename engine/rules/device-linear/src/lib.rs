@@ -13,9 +13,7 @@ pub use epi::{epi_accepts, pick_divisor, push_epi_reads, rocm_needs, weight_x_ac
 pub use gemv::rocm_gemv_source;
 pub use mm::mm_draft;
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
-pub use trellis::{
-    PickedTrellis, PrepCfg, TrellisMma, TrellisReduce, plan_trellis_pre, rocm_dense_pick,
-};
+pub use trellis::{PrepCfg, TrellisMma, TrellisReduce, plan_trellis_pre, rocm_dense_pick};
 
 /// Files that kernels here and in ROCm crates include.
 pub const LOCAL: &[(&str, &str)] = &[("common.cuh", include_str!("common.cuh"))];
