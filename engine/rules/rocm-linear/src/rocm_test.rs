@@ -174,8 +174,8 @@ fn rocm_sources_list_entries() {
         }
     }
     let moe = rocm_moe_source();
-    for entry in ["rocm_pick_pmcgx_t", "rocm_pick_gen", "rocm_pick_group"] {
-        assert!(moe.contains(entry), "missing {entry}");
+    for k in ["pmcgx_t", "gen", "grp_pmcgx_t", "grp_gen", "group"] {
+        assert!(moe.contains(&format!("rocm_pick_{k}")));
     }
     for bm in [16, 32, 64] {
         assert!(moe.contains(&format!("rocm_pick_prep{bm}")));

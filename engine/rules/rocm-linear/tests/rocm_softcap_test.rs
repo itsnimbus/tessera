@@ -192,7 +192,8 @@ fn rocm_softcap_selection() {
     let g = inkling_moe_graph([128, 8, 2304, 1152], 4.0, 25.0);
     for (m, want_n, want_prep, want_prefix) in [
         (1u64, 4usize, 0usize, "rocm_picked_trellis_t"),
-        (4, 4, 0, "rocm_picked_trellis_t"),
+        (2, 5, 0, "rocm_picked_trellis_grp_t"),
+        (4, 5, 0, "rocm_picked_trellis_grp_t"),
         (32, 8, 3, "rocm_picked_pf_t"),
         (256, 8, 3, "rocm_picked_pf_t"),
         (600, 8, 3, "rocm_picked_pf_t"),
@@ -268,6 +269,7 @@ fn rocm_softcap_gpu_parity() {
     for (m, gcap, ucap) in [
         (1u64, 4.0f32, 25.0f32),
         (4, 6.5, 15.0),
+        (9, 3.5, 18.0),
         (16, 4.0, 25.0),
         (32, 4.0, 25.0),
         (65, 5.0, 20.0),
