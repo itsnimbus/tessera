@@ -11,6 +11,7 @@ namespace {
 constexpr u32 GATE_THREADS = 256u;
 constexpr u32 GATE_WARPS = GATE_THREADS / 32u;
 constexpr u32 GATE_MAX_REG = 16u;
+constexpr u32 GATE_VEC_REG = 4u;
 
 TESSERA_FN float gate_sum_block(float* sm, float val) {
     u32 tid = threadIdx.x;
@@ -71,6 +72,54 @@ TESSERA_FN float gate_eval(
     return hv + scale_a * (hv * fv) + mv * gv;
 }
 
+TESSERA_FN float4 gate_weight4(const u8* w, u32 idx4, u32 w_bf16) {
+    if (w_bf16 != 0u) {
+        uint2 p = reinterpret_cast<const uint2*>(w)[idx4];
+        return make_float4(
+            prim::from_bf16(u16(p.x)),
+            prim::from_bf16(u16(p.x >> 16u)),
+            prim::from_bf16(u16(p.y)),
+            prim::from_bf16(u16(p.y >> 16u)));
+    }
+    return reinterpret_cast<const float4*>(w)[idx4];
+}
+
+TESSERA_FN float4 gate_eval4(
+    const float* h,
+    const float* a,
+    const float* b,
+    const float* fg,
+    const float* mg,
+    u64 h_base,
+    u64 m_base,
+    u64 row_base,
+    u32 idx4,
+    float scale_a,
+    u32 mode) {
+    float4 hv = reinterpret_cast<const float4*>(h + h_base)[idx4];
+    if (mode == 0u) {
+        float4 av = reinterpret_cast<const float4*>(a + row_base)[idx4];
+        float4 bv = reinterpret_cast<const float4*>(b + row_base)[idx4];
+        return make_float4(
+            hv.x + scale_a * av.x + bv.x,
+            hv.y + scale_a * av.y + bv.y,
+            hv.z + scale_a * av.z + bv.z,
+            hv.w + scale_a * av.w + bv.w);
+    }
+    float4 mv = reinterpret_cast<const float4*>(a + m_base)[idx4];
+    float4 fv = reinterpret_cast<const float4*>(fg + row_base)[idx4];
+    float4 gv = reinterpret_cast<const float4*>(mg + row_base)[idx4];
+    if (mode == 2u) {
+        fv = make_float4(tanhf(fv.x), tanhf(fv.y), tanhf(fv.z), tanhf(fv.w));
+        gv = make_float4(tanhf(gv.x), tanhf(gv.y), tanhf(gv.z), tanhf(gv.w));
+    }
+    return make_float4(
+        hv.x + scale_a * (hv.x * fv.x) + mv.x * gv.x,
+        hv.y + scale_a * (hv.y * fv.y) + mv.y * gv.y,
+        hv.z + scale_a * (hv.z * fv.z) + mv.z * gv.z,
+        hv.w + scale_a * (hv.w * fv.w) + mv.w * gv.w);
+}
+
 }  // namespace
 
 // Fuses rms(a) and rms(b) directly into concatenated output rows.
@@ -102,7 +151,29 @@ extern "C" __global__ __launch_bounds__(256) void rocm_rms_concat_k(
     u64 out_base = u64(row) * (w_a + w_b) + ((side == 0u) ? 0u : w_a);
 
     float sum = 0.0f;
-    if (w <= GATE_THREADS * GATE_MAX_REG) {
+    bool vec4 = ((w | u32(src_base) | u32(out_base)) & 3u) == 0u;
+    if (vec4 && w <= GATE_THREADS * GATE_MAX_REG) {
+        u32 w4 = w >> 2u;
+        const float4* src4 = reinterpret_cast<const float4*>(src + src_base);
+        float4* out4 = reinterpret_cast<float4*>(out + out_base);
+        float4 reg[GATE_VEC_REG];
+        #pragma unroll
+        for (u32 j = 0u; j < GATE_VEC_REG; j++) {
+            u32 idx4 = j * GATE_THREADS + tid;
+            float4 v = (idx4 < w4) ? src4[idx4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            reg[j] = v;
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        float inv = rsqrtf(gate_sum_block(sm, sum) / float(w) + eps);
+        #pragma unroll
+        for (u32 j = 0u; j < GATE_VEC_REG; j++) {
+            u32 idx4 = j * GATE_THREADS + tid;
+            if (idx4 < w4) {
+                float4 v = reg[j];
+                out4[idx4] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+            }
+        }
+    } else if (w <= GATE_THREADS * GATE_MAX_REG) {
         float reg[GATE_MAX_REG];
         #pragma unroll
         for (u32 j = 0u; j < GATE_MAX_REG; j++) {
@@ -160,7 +231,32 @@ extern "C" __global__ __launch_bounds__(256) void rocm_gate_norm_k(
     u64 m_base = u64(row) * stride_m + off_m;
 
     float sum = 0.0f;
-    if (width <= GATE_THREADS * GATE_MAX_REG) {
+    bool vec4 = ((width | u32(row_base) | u32(h_base) | u32(m_base)) & 3u) == 0u;
+    if (vec4 && width <= GATE_THREADS * GATE_MAX_REG) {
+        u32 w4 = width >> 2u;
+        float4* out4 = reinterpret_cast<float4*>(out + row_base);
+        float4 reg[GATE_VEC_REG];
+        #pragma unroll
+        for (u32 j = 0u; j < GATE_VEC_REG; j++) {
+            u32 idx4 = j * GATE_THREADS + tid;
+            float4 v = (idx4 < w4)
+                ? gate_eval4(h, a, b, fg, mg, h_base, m_base, row_base, idx4, scale_a, mode)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            reg[j] = v;
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        float inv = rsqrtf(gate_sum_block(sm, sum) / float(width) + eps);
+        #pragma unroll
+        for (u32 j = 0u; j < GATE_VEC_REG; j++) {
+            u32 idx4 = j * GATE_THREADS + tid;
+            if (idx4 < w4) {
+                float4 v = reg[j];
+                float4 wv = gate_weight4(norm_w, idx4, w_bf16);
+                out4[idx4] = make_float4(
+                    v.x * inv * wv.x, v.y * inv * wv.y, v.z * inv * wv.z, v.w * inv * wv.w);
+            }
+        }
+    } else if (width <= GATE_THREADS * GATE_MAX_REG) {
         float reg[GATE_MAX_REG];
         #pragma unroll
         for (u32 j = 0u; j < GATE_MAX_REG; j++) {

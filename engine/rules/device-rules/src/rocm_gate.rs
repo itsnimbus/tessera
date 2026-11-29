@@ -65,10 +65,16 @@ fn f32_in(_: &RocmRmsConcat, _: usize, form: &dyn Stored) -> bool {
 fn rms_concat_load(k: &RocmRmsConcat, _: usize) -> Option<Load> {
     let s = &k.0;
     let groups = s.rows * 2;
+    let max_w = s.w_a.max(s.w_b);
+    let trips = if max_w <= THREADS * 16 {
+        1.0
+    } else {
+        max_w.div_ceil(THREADS * 4) as f64
+    };
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: s.w_a.max(s.w_b).div_ceil(THREADS) as f64,
+        trips,
         reads: vec![(4 * s.rows * s.w_a) as f64, (4 * s.rows * s.w_b) as f64],
         written: (4 * s.rows * (s.w_a + s.w_b)) as f64,
         flight: 256.0,
@@ -161,7 +167,12 @@ fn gate_load(k: &RocmGate, _: usize) -> Option<Load> {
         reads.push((bw * s.width) as f64);
     }
     let (groups, trips, smem) = if s.with_norm {
-        (s.rows, s.width.div_ceil(THREADS) as f64, SMEM as f64)
+        let t = if s.width <= THREADS * 16 {
+            1.0
+        } else {
+            s.width.div_ceil(THREADS * 4) as f64
+        };
+        (s.rows, t, SMEM as f64)
     } else {
         ((s.rows * s.width).div_ceil(THREADS), 1.0, 0.0)
     };
@@ -380,22 +391,11 @@ fn peel_mul_pair(tree: &Tree, node_id: T, len: usize) -> Option<(T, T)> {
     Some((x, y))
 }
 
-fn is_matmul_tanh(tree: &Tree, t: T) -> bool {
-    if tree.root(t) || tree.node(t).term != Term::Stage(Stage::Act(Act::Tanh)) {
-        return false;
-    }
-    let inner = tree.node(t).args[0];
-    !tree.root(inner) && tree.node(inner).term == Term::Op(Op::Matmul)
-}
-
-fn peel_plain_tanh(tree: &Tree, t: T) -> Option<T> {
+fn peel_tanh(tree: &Tree, t: T) -> Option<T> {
     if tree.root(t) || tree.node(t).term != Term::Stage(Stage::Act(Act::Tanh)) {
         return None;
     }
     let inner = tree.node(t).args[0];
-    if !tree.root(inner) && tree.node(inner).term == Term::Op(Op::Matmul) {
-        return None;
-    }
     (tree.node(inner).form.name() == F32_FORM.name()).then_some(inner)
 }
 
@@ -413,8 +413,8 @@ fn build_gate_drafts(
         None => (false, 0.0, false),
     };
     let (h_src, stride_h, off_h) = peel_slice(tree, h, rows, width);
+    let mut drafts = Vec::new();
 
-    // Fuse 4-input blend unless fg/mg feed matmul tanh epilogues.
     if let Some((ax, ay)) = peel_mul_pair(tree, a, len)
         && let Some((bx, by)) = peel_mul_pair(tree, b, len)
     {
@@ -425,17 +425,17 @@ fn build_gate_drafts(
         } else {
             None
         };
-        if let Some(fg_raw) = fg_opt
-            && !is_matmul_tanh(tree, fg_raw)
-            && !is_matmul_tanh(tree, by)
-            && !is_matmul_tanh(tree, bx)
-        {
-            let (msg_raw, mg_raw) = (bx, by);
-            let (mode, fg, mg) =
-                match (peel_plain_tanh(tree, fg_raw), peel_plain_tanh(tree, mg_raw)) {
-                    (Some(f), Some(g)) => (2u32, f, g),
-                    _ => (1u32, fg_raw, mg_raw),
+        if let Some(fg_raw) = fg_opt {
+            let (msg_raw, mg_raw) =
+                if peel_tanh(tree, bx).is_some() && peel_tanh(tree, by).is_none() {
+                    (by, bx)
+                } else {
+                    (bx, by)
                 };
+            let (mode, fg, mg) = match (peel_tanh(tree, fg_raw), peel_tanh(tree, mg_raw)) {
+                (Some(f), Some(g)) => (2u32, f, g),
+                _ => (1u32, fg_raw, mg_raw),
+            };
             let (m_src, stride_m, off_m) = peel_slice(tree, msg_raw, rows, width);
             let mut reads4 = vec![h_src, m_src, fg, mg];
             if let Some((w, _, _)) = norm {
@@ -454,12 +454,12 @@ fn build_gate_drafts(
                 w_bf16,
                 with_norm,
             };
-            return vec![Draft::new(RocmGate(spec4), reads4, len)];
+            drafts.push(Draft::new(RocmGate(spec4), reads4, len).choice(0));
         }
     }
 
     if !with_norm && stride_h == width {
-        return Vec::new();
+        return drafts;
     }
     let mut reads3 = vec![h_src, a, b];
     if let Some((w, _, _)) = norm {
@@ -478,7 +478,9 @@ fn build_gate_drafts(
         w_bf16,
         with_norm,
     };
-    vec![Draft::new(RocmGate(spec3), reads3, len)]
+    let choice = drafts.len();
+    drafts.push(Draft::new(RocmGate(spec3), reads3, len).choice(choice));
+    drafts
 }
 
 fn check_gate(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {

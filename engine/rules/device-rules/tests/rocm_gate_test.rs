@@ -42,7 +42,7 @@ fn rms_concat_graph(width: u64, slots: u64, q: u64) -> Graph {
 }
 
 fn gate_graph(width: u64, mode: u8, with_norm: bool) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
+    let m = Model::new(vec![Dim::bounded(Rows, 2048), Dim::fixed(Hidden, width)]);
     let tok = Port {
         role: Role::Tokens,
         ty: TensorType::new([Rows, Hidden], DType::F32),
@@ -110,6 +110,7 @@ fn rocm_gate_selection() {
         (2304u64, 0u8, true, 1u64, false),
         (2304, 0, true, 4, true),
         (2304, 2, true, 4, false),
+        (2304, 2, true, 2048, true),
         (5120, 0, true, 2, false),
         (2304, 1, false, 4, false),
         (2304, 2, false, 4, false),
