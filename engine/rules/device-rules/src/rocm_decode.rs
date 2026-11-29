@@ -47,6 +47,9 @@ fn decode_entry(width: usize, kv_form: &str, grouped: bool) -> Option<&'static s
         (true, 128, "f32") => Some("rocm_dec_grp_128_f32"),
         (true, 128, "bf16") => Some("rocm_dec_grp_128_bf16"),
         (true, 128, "fp8") => Some("rocm_dec_grp_128_fp8"),
+        (true, 256, "f32") => Some("rocm_dec_grp_256_f32"),
+        (true, 256, "bf16") => Some("rocm_dec_grp_256_bf16"),
+        (true, 256, "fp8") => Some("rocm_dec_grp_256_fp8"),
         _ => None,
     }
 }
@@ -272,10 +275,11 @@ impl DecodeSpec {
 
     fn smem(&self) -> usize {
         if self.grouped {
+            let bk = if self.m.width >= 256 { 16 } else { GRP_BK };
             let q = GRP_BQ * (self.m.width + 8) * 2;
-            let k_stage = GRP_BK * (self.m.width + 8) * 2;
-            let v_stage = self.m.width * GRP_BK * 2;
-            let rb_stage = GRP_WARPS * 16 * GRP_BK * 4;
+            let k_stage = bk * (self.m.width + 8) * 2;
+            let v_stage = self.m.width * bk * 2;
+            let rb_stage = GRP_WARPS * 16 * bk * 4;
             q + k_stage.max(v_stage).max(rb_stage)
         } else {
             4 * (WARPS * self.m.width + 2 * WARPS)
@@ -467,11 +471,11 @@ fn check_decode(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let rows_n = m.rows.most();
     if rows_n == 0
         || rows_n >= MAX_ROWS
-        || (rows_n >= 16 && (m.width > 128 || m.seen() <= LONG_VERIFY_SEEN))
+        || (rows_n >= 16 && (m.width > 256 || m.seen() <= LONG_VERIFY_SEEN))
     {
         return Some(Err(format!("rows {rows_n} outside decode range")));
     }
-    let grouped = rows_n >= GRP_MIN_ROWS && m.width <= 128;
+    let grouped = rows_n >= GRP_MIN_ROWS && m.width <= 256;
     let Some(entry) = decode_entry(m.width, m.kv_form.name(), grouped) else {
         return Some(Err(format!(
             "unsupported width {} or kv form {}",

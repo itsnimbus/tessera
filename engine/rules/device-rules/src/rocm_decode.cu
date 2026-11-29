@@ -400,8 +400,9 @@ TESSERA_FN u32 dec_pack_f16(float a, float b) {
     return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(ca, cb));
 }
 
+template <u32 BK>
 TESSERA_FN u32 dec_swiz(u32 d) {
-    return ((d ^ (d >> 2u)) & 3u) << 3u;
+    return ((d ^ (d >> 2u)) & ((BK >> 3u) - 1u)) << 3u;
 }
 
 TESSERA_FN u32 dec_min16(u32 v) {
@@ -425,18 +426,20 @@ TESSERA_FN u32 dec_max16(u32 v) {
 // Shared LDS for Q and staged K, rb, V.
 template <u32 D>
 struct DecGrpSmem {
+    static constexpr u32 BK = (D >= 256u) ? 16u : DEC_GRP_BK;
     _Float16 s_q[DEC_GRP_BQ][D + 8u];
     union {
-        _Float16 s_k[DEC_GRP_BK][D + 8u];
-        _Float16 s_vt[D][DEC_GRP_BK];
-        float rb[DEC_GRP_WARPS][16u][DEC_GRP_BK];
+        _Float16 s_k[BK][D + 8u];
+        _Float16 s_vt[D][BK];
+        float rb[DEC_GRP_WARPS][16u][BK];
     } stage;
 };
 
 template <u32 D>
 TESSERA_FN f16x16 dec_grp_vf(const DecGrpSmem<D>& sm, u32 dt, u32 nt, u32 col16) {
+    constexpr u32 BK = DecGrpSmem<D>::BK;
     u32 d = dt * 16u + col16;
-    u32 sw = dec_swiz(d);
+    u32 sw = dec_swiz<BK>(d);
     u32x4 lo = *reinterpret_cast<const u32x4*>(&sm.stage.s_vt[d][(nt * 16u) ^ sw]);
     u32x4 hi = *reinterpret_cast<const u32x4*>(&sm.stage.s_vt[d][(nt * 16u + 8u) ^ sw]);
     u32x8 bits = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
@@ -458,9 +461,10 @@ TESSERA_FN void dec_grp_stage_kv(
     u32 page_mask,
     const u32* page_table,
     u32 tid) {
+    constexpr u32 BK = DecGrpSmem<D>::BK;
     constexpr u32 VECS = D / 4u;
-    constexpr u32 TOT = DEC_GRP_BK * VECS;
-    u32 kt = (t0 < k_end) ? ((k_end - t0 < DEC_GRP_BK) ? (k_end - t0) : DEC_GRP_BK) : 0u;
+    constexpr u32 TOT = BK * VECS;
+    u32 kt = (t0 < k_end) ? ((k_end - t0 < BK) ? (k_end - t0) : BK) : 0u;
     #pragma nounroll
     for (u32 idx = tid; idx < TOT; idx += DEC_GRP_THREADS) {
         u32 kr = idx / VECS;
@@ -477,10 +481,10 @@ TESSERA_FN void dec_grp_stage_kv(
         if constexpr (IS_V) {
             f16x2 v01 = __builtin_bit_cast(f16x2, p01);
             f16x2 v23 = __builtin_bit_cast(f16x2, p23);
-            sm.stage.s_vt[kc][kr ^ dec_swiz(kc)] = v01[0];
-            sm.stage.s_vt[kc + 1u][kr ^ dec_swiz(kc + 1u)] = v01[1];
-            sm.stage.s_vt[kc + 2u][kr ^ dec_swiz(kc + 2u)] = v23[0];
-            sm.stage.s_vt[kc + 3u][kr ^ dec_swiz(kc + 3u)] = v23[1];
+            sm.stage.s_vt[kc][kr ^ dec_swiz<BK>(kc)] = v01[0];
+            sm.stage.s_vt[kc + 1u][kr ^ dec_swiz<BK>(kc + 1u)] = v01[1];
+            sm.stage.s_vt[kc + 2u][kr ^ dec_swiz<BK>(kc + 2u)] = v23[0];
+            sm.stage.s_vt[kc + 3u][kr ^ dec_swiz<BK>(kc + 3u)] = v23[1];
         } else {
             *reinterpret_cast<uint2*>(&sm.stage.s_k[kr][kc]) = make_uint2(p01, p23);
         }
@@ -604,7 +608,8 @@ TESSERA_FN void dec_sunk_grp_body(
     u32 page_mask) {
     constexpr u32 KS = D / 16u;
     constexpr u32 DT = D / 16u;
-    constexpr u32 NT_K = DEC_GRP_BK / 16u;
+    constexpr u32 BK = DecGrpSmem<D>::BK;
+    constexpr u32 NT_K = BK / 16u;
     constexpr u32 Q_VECS = D / 4u;
     constexpr u32 Q_TOT = DEC_GRP_BQ * Q_VECS;
 
@@ -714,13 +719,13 @@ TESSERA_FN void dec_sunk_grp_body(
             float m_max = DEC_FLOOR;
             float l_sum = 0.0f;
 
-            for (u32 t0 = k_start; t0 < k_end; t0 += DEC_GRP_BK) {
+            for (u32 t0 = k_start; t0 < k_end; t0 += BK) {
                 dec_grp_stage_kv<D, KV_FMT, false>(
                     sm, k_buf, run_slot, kvh, kv_heads, t0, k_end, kept_mode, kept_param,
                     page_shift, page_mask, page_table, tid);
                 dec_sync();
 
-                bool warp_on = (w_lo < w_hi) && (t0 + DEC_GRP_BK > w_lo) && (t0 < w_hi);
+                bool warp_on = (w_lo < w_hi) && (t0 + BK > w_lo) && (t0 < w_hi);
                 f32x8 sc[NT_K];
                 #pragma unroll
                 for (u32 nt = 0u; nt < NT_K; nt++) sc[nt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
@@ -740,9 +745,8 @@ TESSERA_FN void dec_sunk_grp_body(
                 dec_sync();
 
                 bool tile_rel = (rel_win > 0u) && (t0 <= run_max_pos) &&
-                                (u64(t0) + u64(DEC_GRP_BK) + u64(rel_win) > u64(run_min_pos) + 1u);
-                bool full_in = (t0 >= w_max_f) && (t0 + DEC_GRP_BK <= w_min_t) &&
-                               (t0 + DEC_GRP_BK <= k_end);
+                                (u64(t0) + u64(BK) + u64(rel_win) > u64(run_min_pos) + 1u);
+                bool full_in = (t0 >= w_max_f) && (t0 + BK <= w_min_t) && (t0 + BK <= k_end);
                 if (tile_rel) {
                     if (warp_on) {
                         #pragma unroll
@@ -754,7 +758,7 @@ TESSERA_FN void dec_sunk_grp_body(
                         }
                         dec_lds_wait();
                         #pragma nounroll
-                        for (u32 idx = 0u; idx < 16u; idx++) {
+                        for (u32 idx = 0u; idx < BK / 2u; idx++) {
                             u32 k_off = idx * 2u + half;
                             u32 kp = t0 + k_off;
                             bool seen = my_active &&
@@ -825,14 +829,14 @@ TESSERA_FN void dec_sunk_grp_body(
                             f16x16 vf = dec_grp_vf<D>(sm, dt, nt, col16);
                             o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
                                 vf, pf, o_acc[dt]);
-                            if ((dt & 1u) == 1u) asm volatile("" ::: "memory");
+                            asm volatile("" ::: "memory");
                         }
                     }
                     rsum += __shfl_xor(rsum, 16);
                     l_sum = fmaf(l_sum, alpha, rsum);
                     m_max = m_new;
                 }
-                if (t0 + DEC_GRP_BK < k_end) dec_sync();
+                if (t0 + BK < k_end) dec_sync();
             }
 
             if (my_active) {
@@ -878,6 +882,9 @@ ROCM_DEC_ENTRY(rocm_dec_grp_64_fp8, dec_sunk_grp_body, 64, 64u, 2u)
 ROCM_DEC_ENTRY(rocm_dec_grp_128_f32, dec_sunk_grp_body, 64, 128u, 0u)
 ROCM_DEC_ENTRY(rocm_dec_grp_128_bf16, dec_sunk_grp_body, 64, 128u, 1u)
 ROCM_DEC_ENTRY(rocm_dec_grp_128_fp8, dec_sunk_grp_body, 64, 128u, 2u)
+ROCM_DEC_ENTRY(rocm_dec_grp_256_f32, dec_sunk_grp_body, 64, 256u, 0u)
+ROCM_DEC_ENTRY(rocm_dec_grp_256_bf16, dec_sunk_grp_body, 64, 256u, 1u)
+ROCM_DEC_ENTRY(rocm_dec_grp_256_fp8, dec_sunk_grp_body, 64, 256u, 2u)
 
 // Merges split-K partials and folds optional sinks.
 extern "C" __global__ __launch_bounds__(256) void rocm_dec_merge(

@@ -199,6 +199,9 @@ fn rocm_decode_entries() {
         "rocm_dec_grp_128_f32",
         "rocm_dec_grp_128_bf16",
         "rocm_dec_grp_128_fp8",
+        "rocm_dec_grp_256_f32",
+        "rocm_dec_grp_256_bf16",
+        "rocm_dec_grp_256_fp8",
         "rocm_dec_merge",
     ] {
         assert!(src.contains(entry), "missing {entry}");
@@ -291,6 +294,7 @@ fn rocm_decode_selection() {
         (2u64, 512u64, 24u64, 8u64, 128u64, Mask::Causal, 2u8, 128u64),
         (2, 300, 12, 2, 64, Mask::Causal, 1, 0),
         (1, 300, 8, 2, 256, Mask::Back(127), 0, 0),
+        (8, 512, 24, 2, 256, Mask::Causal, 0, 0),
     ] {
         let g = decode_graph(Case {
             seqs: 2,
@@ -376,6 +380,7 @@ fn rocm_decode_parity() {
         (8, 512, 12, 2, 64, Mask::Causal, 1, 128, false, false),
         (16, 1024, 24, 8, 128, Mask::Causal, 2, 1024, true, false),
         (32, 1024, 24, 8, 128, Mask::Back(767), 2, 1024, true, false),
+        (8, 512, 24, 2, 256, Mask::Causal, 0, 0, false, false),
     ];
     for (rows, ctx_u, h_u, kh_u, w_u, mask, sink_mode, rw_u, fused_rel, mixed) in cases {
         let seqs_u = rows.div_ceil(8).max(2) as u64;

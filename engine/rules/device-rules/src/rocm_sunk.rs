@@ -30,12 +30,18 @@ fn sunk_entry(width: usize, kv_form: &str, has_rel: bool) -> Option<&'static str
         (128, "f32", false) => Some("rocm_flash_sunk_128_f32"),
         (128, "bf16", false) => Some("rocm_flash_sunk_128_bf16"),
         (128, "fp8", false) => Some("rocm_flash_sunk_128_fp8"),
+        (256, "f32", false) => Some("rocm_flash_sunk_256_f32"),
+        (256, "bf16", false) => Some("rocm_flash_sunk_256_bf16"),
+        (256, "fp8", false) => Some("rocm_flash_sunk_256_fp8"),
         (64, "f32", true) => Some("rocm_flash_sunk_64_f32_rel"),
         (64, "bf16", true) => Some("rocm_flash_sunk_64_bf16_rel"),
         (64, "fp8", true) => Some("rocm_flash_sunk_64_fp8_rel"),
         (128, "f32", true) => Some("rocm_flash_sunk_128_f32_rel"),
         (128, "bf16", true) => Some("rocm_flash_sunk_128_bf16_rel"),
         (128, "fp8", true) => Some("rocm_flash_sunk_128_fp8_rel"),
+        (256, "f32", true) => Some("rocm_flash_sunk_256_f32_rel"),
+        (256, "bf16", true) => Some("rocm_flash_sunk_256_bf16_rel"),
+        (256, "fp8", true) => Some("rocm_flash_sunk_256_fp8_rel"),
         _ => None,
     }
 }
@@ -47,11 +53,16 @@ struct SunkSpec {
 }
 
 impl SunkSpec {
+    fn bk(&self) -> usize {
+        if self.m.width >= 256 { 16 } else { BK }
+    }
+
     fn smem(&self) -> usize {
+        let bk = self.bk();
         let q = BQ * self.m.width * 2;
-        let kv_stage = (BK * self.m.width + self.m.width * BK) * 2;
-        let rel_lo = (BK * self.m.width * 2).max((WARPS * 16 * 48) * 4);
-        let rel_stage = rel_lo + (BQ + BK) * 16 * 2;
+        let kv_stage = (bk * self.m.width + self.m.width * bk) * 2;
+        let rel_lo = (bk * self.m.width * 2).max((WARPS * 16 * (16 + bk)) * 4);
+        let rel_stage = rel_lo + (BQ + bk) * 16 * 2;
         let meta = (BQ * 4) * 4;
         q + kv_stage.max(rel_stage).max(meta)
     }
@@ -105,7 +116,7 @@ fn pf_load(k: &RocmFlashSunk, len: usize) -> Option<Load> {
     let mut load = Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: seen.div_ceil(BK) as f64,
+        trips: seen.div_ceil(k.0.bk()) as f64,
         reads: vec![q_bytes, kv_bytes, kv_bytes],
         written: (4 * len) as f64,
         flight: 1024.0,
