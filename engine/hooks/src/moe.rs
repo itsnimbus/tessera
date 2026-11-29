@@ -1,6 +1,7 @@
 //! MoE routing, weight-traffic profile, and batch draft-length selection.
 
 use crate::row_bucket;
+use std::collections::BTreeMap;
 use tessera_graph::{DimExpr, DimName, Graph, NodeId, Op, Select};
 use tessera_lower::Plan;
 
@@ -8,6 +9,107 @@ use tessera_lower::Plan;
 const WEIGHT_SHARE: f64 = 0.55;
 /// Per-row non-weight verify slope relative to one row.
 const ACT_SLOPE: f64 = 0.02;
+/// EMA smoothing factor for warm latency observations.
+const EMA_ALPHA: f64 = 0.25;
+/// Consecutive zero-draft rounds before forcing a recovery probe.
+const ZERO_PROBE_EVERY: u8 = 8;
+
+/// Online EMA latency calibrator for verify buckets and draft batches.
+#[derive(Clone, Debug, Default)]
+pub struct LatencyCal {
+    verify: BTreeMap<usize, (f64, u32)>,
+    draft: BTreeMap<usize, (f64, u32)>,
+    zero_streak: u8,
+}
+
+impl LatencyCal {
+    fn record(map: &mut BTreeMap<usize, (f64, u32)>, key: usize, ms: f64) {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        match map.get_mut(&key) {
+            None => {
+                // Skip first sample per key to avoid cold compile spikes.
+                map.insert(key, (ms, 0));
+            }
+            Some((ema, n)) if *n == 0 => {
+                *ema = ms;
+                *n = 1;
+            }
+            Some((ema, n)) => {
+                let clamped = ms.clamp(*ema * 0.5, *ema * 2.0);
+                *ema += EMA_ALPHA * (clamped - *ema);
+                *n = n.saturating_add(1);
+            }
+        }
+    }
+
+    /// Records an observed target verify duration for `rows` rows.
+    pub fn record_verify(&mut self, rows: usize, ms: f64) {
+        Self::record(&mut self.verify, row_bucket(rows), ms);
+    }
+
+    /// Records an observed drafter batch duration for `slots` slots.
+    pub fn record_draft(&mut self, slots: usize, ms: f64) {
+        if slots > 0 {
+            Self::record(&mut self.draft, slots, ms);
+        }
+    }
+
+    fn estimate(
+        map: &BTreeMap<usize, (f64, u32)>,
+        key: usize,
+        fallback: impl Fn(usize) -> f64,
+    ) -> f64 {
+        if let Some(&(ema, n)) = map.get(&key)
+            && n > 0
+        {
+            return ema;
+        }
+        let mut nearest: Option<(usize, f64)> = None;
+        for (&k, &(ema, n)) in map {
+            if n == 0 {
+                continue;
+            }
+            let dist = k.abs_diff(key);
+            if nearest.is_none_or(|(bk, _)| dist < bk.abs_diff(key)) {
+                nearest = Some((k, ema));
+            }
+        }
+        let base = fallback(key);
+        let Some((ref_k, ref_ema)) = nearest else {
+            return base;
+        };
+        let ref_base = fallback(ref_k);
+        if ref_base > 0.0 {
+            base * (ref_ema / ref_base)
+        } else {
+            base
+        }
+    }
+
+    /// Calibrated verify latency in milliseconds for `rows` rows.
+    pub fn verify_ms(&self, rows: usize, fallback: impl Fn(usize) -> f64) -> f64 {
+        Self::estimate(&self.verify, row_bucket(rows), fallback)
+    }
+
+    /// Calibrated drafter latency in milliseconds for `slots` slots.
+    pub fn draft_ms(&self, slots: usize, fallback: impl Fn(usize) -> f64) -> f64 {
+        Self::estimate(&self.draft, slots.max(1), fallback)
+    }
+
+    fn allow_zero_now(&self, allow: bool) -> bool {
+        allow && self.zero_streak < ZERO_PROBE_EVERY
+    }
+
+    fn note_choice(&mut self, ks: &[usize]) {
+        if !ks.is_empty() && ks.iter().all(|&k| k == 0) {
+            self.zero_streak = self.zero_streak.saturating_add(1);
+        } else {
+            self.zero_streak = 0;
+        }
+    }
+}
 
 /// MoE expert count, top-k, and full-pool to dense ratio.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,21 +210,34 @@ pub fn choose_batch(
     base_rows: usize,
     (base_ms, per_row_ms, draft_ms): (f64, f64, f64),
     moe: Option<MoeProfile>,
+    cal: Option<&mut LatencyCal>,
 ) -> Vec<usize> {
     let c = slots.len();
     if c == 0 {
         return Vec::new();
     }
-    let batch_draft_ms = draft_ms * (1.0 + 0.1 * c.saturating_sub(1) as f64);
+    let fb_draft = |n: usize| draft_ms * (1.0 + 0.1 * n.saturating_sub(1) as f64);
+    let fb_verify = |rows: usize| batch_verify_ms(rows, base_ms, per_row_ms, moe);
+    let d_ms = match cal.as_deref() {
+        Some(lc) => lc.draft_ms(c, fb_draft),
+        None => fb_draft(c),
+    };
     let step_ms = |k_sum: usize| {
-        batch_verify_ms(base_rows + c + k_sum, base_ms, per_row_ms, moe) + batch_draft_ms
+        let rows = base_rows + c + k_sum;
+        let v_ms = match cal.as_deref() {
+            Some(lc) => lc.verify_ms(rows, fb_verify),
+            None => fb_verify(rows),
+        };
+        v_ms + d_ms
     };
     let mut ks = vec![0usize; c];
     let mut e_cur = c as f64;
     let mut cur_k = 0usize;
     let mut best_ks = ks.clone();
     let mut best_r = -1.0f64;
-    if slots.iter().all(|s| s.allow_zero) {
+    let allow_zero = slots.iter().all(|s| s.allow_zero)
+        && cal.as_deref().is_none_or(|lc| lc.allow_zero_now(true));
+    if allow_zero {
         best_r = e_cur / step_ms(0);
     }
     for (i, slot) in slots.iter().enumerate() {
@@ -163,6 +278,9 @@ pub fn choose_batch(
             best_r = r;
             best_ks = ks.clone();
         }
+    }
+    if let Some(lc) = cal {
+        lc.note_choice(&best_ks);
     }
     best_ks
 }

@@ -2,7 +2,7 @@
 
 use length::{ADAPTIVE, FIXED, LENGTHS};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{BatchSlot, MoeProfile, choose_batch};
+use tessera_engine_hooks::{BatchSlot, LatencyCal, MoeProfile, choose_batch};
 
 mod length;
 
@@ -68,55 +68,26 @@ impl Default for CostModel {
     }
 }
 
+macro_rules! cost_presets {
+    ($($(#[$m:meta])* $name:ident = ($b:expr, $p:expr, $r:expr, $e:expr);)*) => {
+        $($(#[$m])* pub const fn $name() -> Self {
+            Self { base_ms: $b, per_row_ms: $p, draft_round_ms: $r, draft_each_ms: $e }
+        })*
+    };
+}
+
 impl CostModel {
-    /// Default GB10 cost model for a DFlash drafter.
-    pub const fn dflash() -> Self {
-        Self {
-            base_ms: 44.0,
-            per_row_ms: 8.0,
-            draft_round_ms: 6.0,
-            draft_each_ms: 0.0,
-        }
-    }
-
-    /// Default GB10 cost model for an MTP drafter.
-    pub const fn mtp() -> Self {
-        Self {
-            base_ms: 44.0,
-            per_row_ms: 8.0,
-            draft_round_ms: 2.5,
-            draft_each_ms: 2.0,
-        }
-    }
-
-    /// Apple Silicon Metal cost model for unified-memory MTP drafting.
-    pub const fn mtp_metal() -> Self {
-        Self {
-            base_ms: 118.0,
-            per_row_ms: 10.5,
-            draft_round_ms: 4.5,
-            draft_each_ms: 4.2,
-        }
-    }
-
-    /// Default GB10 DFlash cost inside dual-drafter mode.
-    pub const fn dual_dflash() -> Self {
-        Self {
-            base_ms: 44.0,
-            per_row_ms: 8.0,
-            draft_round_ms: 6.7,
-            draft_each_ms: 0.0,
-        }
-    }
-
-    /// Default GB10 MTP cost inside dual-drafter mode.
-    pub const fn dual_mtp() -> Self {
-        Self {
-            base_ms: 44.0,
-            per_row_ms: 8.0,
-            draft_round_ms: 4.0,
-            draft_each_ms: 2.0,
-        }
+    cost_presets! {
+        /// Default GB10 cost model for a DFlash drafter.
+        dflash = (44.0, 8.0, 6.0, 0.0);
+        /// Default GB10 cost model for an MTP drafter.
+        mtp = (44.0, 8.0, 2.5, 2.0);
+        /// Apple Silicon Metal cost model for unified-memory MTP drafting.
+        mtp_metal = (118.0, 10.5, 4.5, 4.2);
+        /// Default GB10 DFlash cost inside dual-drafter mode.
+        dual_dflash = (44.0, 8.0, 6.7, 0.0);
+        /// Default GB10 MTP cost inside dual-drafter mode.
+        dual_mtp = (44.0, 8.0, 4.0, 2.0);
     }
 
     /// Deterministic verify latency for `rows` target rows.
@@ -332,6 +303,7 @@ impl SpecLen {
         base_rows: usize,
         drafted: usize,
         moe: Option<MoeProfile>,
+        cal: Option<&mut LatencyCal>,
     ) -> Vec<usize> {
         let Some(&(first, _, _)) = slots.first() else {
             return Vec::new();
@@ -359,6 +331,7 @@ impl SpecLen {
             base_rows,
             (c.base_ms, c.per_row_ms, c.draft_ms(drafted)),
             moe,
+            cal,
         )
     }
 

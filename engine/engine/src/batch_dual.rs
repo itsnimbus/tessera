@@ -10,9 +10,12 @@ use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
+use std::time::Instant;
 use tessera_engine_hooks::interleave::{Cooldown, Interleave, Work};
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, Head, Hooks, Kept, Request, Row, Sink, TapsBuf, TapsIn};
+use tessera_engine_hooks::{
+    Error, Head, Hooks, Kept, LatencyCal, Request, Row, Sink, TapsBuf, TapsIn,
+};
 
 /// Context rows retained per slot for DFlash tail promotion.
 pub(crate) const DFLASH_TAIL_WIN: usize = 128;
@@ -438,6 +441,7 @@ pub struct BatchDFlash<'a> {
     core: BatchCore<'a>,
     drafter: &'a mut Drafter,
     spec_len: SpecLen,
+    cal: LatencyCal,
     draft_ctx: usize,
     block: usize,
     tap_width: usize,
@@ -461,6 +465,7 @@ impl<'a> BatchDFlash<'a> {
             core: BatchCore::new(target, slots, max_ctx, true),
             drafter,
             spec_len: SpecLen::fixed(block - 1).with_cost(CostModel::dflash()),
+            cal: LatencyCal::default(),
             draft_ctx,
             block,
             tap_width,
@@ -626,6 +631,7 @@ impl<'a> BatchDFlash<'a> {
         if jobs.is_empty() {
             return Ok(());
         }
+        let t_draft = Instant::now();
         let wants = self.drafter.draft_wants();
         let max_rows = self.draft_ctx.max(self.drafter.slots() * self.block);
         let mut drafted = Vec::with_capacity(jobs.len());
@@ -660,6 +666,10 @@ impl<'a> BatchDFlash<'a> {
             }
             i = end;
         }
+        if self.core.target.rank().is_none() {
+            self.cal
+                .record_draft(drafted.len(), t_draft.elapsed().as_secs_f64() * 1e3);
+        }
         let moe = self.core.target.moe_profile();
         let adaptive = self.spec_len.is_adaptive();
         let ks: Vec<usize> = if (self.active.len() > 1 && (moe.is_some() || adaptive))
@@ -676,7 +686,8 @@ impl<'a> BatchDFlash<'a> {
                 .iter()
                 .map(|(idx, avail, _, lp)| (&self.active[*idx].spec, lp.as_deref(), *avail))
                 .collect();
-            SpecLen::choose_batch(&inputs, base_rows, max_len, moe)
+            let cal = self.core.target.rank().is_none().then_some(&mut self.cal);
+            SpecLen::choose_batch(&inputs, base_rows, max_len, moe, cal)
         } else {
             drafted
                 .iter()
@@ -825,8 +836,13 @@ impl<'a> BatchDFlash<'a> {
         let s_count = self.active.len();
         let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| &s.seq);
         self.ensure_pages(&rows)?;
+        let t_ver = Instant::now();
         let (mut out, raw_taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let ranked = self.core.target.rank().is_some();
+        if !ranked {
+            self.cal
+                .record_verify(rows.len(), t_ver.elapsed().as_secs_f64() * 1e3);
+        }
         let mut jobs: Vec<DFlashJob> = Vec::with_capacity(s_count);
         let mut finished: Vec<bool> = vec![false; s_count];
         let mut keep = vec![false; rows.len()];

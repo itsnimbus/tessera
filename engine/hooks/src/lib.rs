@@ -25,7 +25,7 @@ mod taps;
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::Kept;
 pub use lanes::Lanes;
-pub use moe::{BatchSlot, MoeProfile, choose_batch};
+pub use moe::{BatchSlot, LatencyCal, MoeProfile, choose_batch};
 pub use place::{Place, open_rank, stored_device};
 pub use sample::Sampler;
 pub use taps::{TapsBuf, TapsIn, VerifyOut};

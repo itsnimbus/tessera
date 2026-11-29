@@ -349,7 +349,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let generate = front(load, b.mode, &engine, target)?;
     let sl = spec_len(load, pair.block - 1, CostModel::dflash(), false);
     if o.slots > 1 {
-        return serve_batch(load, &mut engine, &mut drafter, generate, sl, kv_on);
+        return serve_batch(load, &mut engine, &mut drafter, generate, sl.with_allow_zero(), kv_on);
     }
     let mut spec = Speculate::new(&mut engine, &mut drafter).map_err(|e| e.to_string())?;
     if let Some(rows) = o.max_batch_rows {
