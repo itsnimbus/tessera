@@ -14,6 +14,8 @@ const BQ: usize = WARPS * 16;
 const BK: usize = 32;
 const THREADS: usize = WARPS * 32;
 const MIN_ROWS: usize = 16;
+const VERIFY_MAX_ROWS: usize = 32;
+const LONG_VERIFY_SEEN: usize = 512;
 
 pub fn rocm_sunk_source() -> &'static str {
     static ROCM: OnceLock<&'static str> = OnceLock::new();
@@ -141,8 +143,8 @@ fn check_sunk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    if rows_n < MIN_ROWS {
-        return Some(Err(format!("rows {rows_n} below {MIN_ROWS}")));
+    if rows_n < MIN_ROWS || (rows_n <= VERIFY_MAX_ROWS && m.seen() > LONG_VERIFY_SEEN) {
+        return Some(Err(format!("rows {rows_n} outside prefill range")));
     }
     let Some(entry) = sunk_entry(m.width, m.kv_form.name()) else {
         return Some(Err(format!(

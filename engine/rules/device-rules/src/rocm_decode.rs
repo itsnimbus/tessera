@@ -13,7 +13,14 @@ use tessera_lower::{
 const KERNEL: &str = include_str!("rocm_decode.cu");
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
-const MAX_ROWS: usize = 16;
+const GRP_WARPS: usize = 2;
+const GRP_THREADS: usize = GRP_WARPS * 32;
+const GRP_BQ: usize = GRP_WARPS * 16;
+const GRP_BK: usize = 32;
+const GRP_BR: usize = 8;
+const GRP_MIN_ROWS: usize = 5;
+const MAX_ROWS: usize = 33;
+const LONG_VERIFY_SEEN: usize = 512;
 const REL_DIM: usize = 16;
 
 knob!("rocm_decode_sunk", "splits", 1, 32);
@@ -23,14 +30,18 @@ pub fn rocm_decode_source() -> &'static str {
     ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_decode.kernel", KERNEL))
 }
 
-fn decode_entry(width: usize, kv_form: &str) -> Option<&'static str> {
-    match (width, kv_form) {
-        (64, "f32") => Some("rocm_dec_sunk_64_f32"),
-        (64, "bf16") => Some("rocm_dec_sunk_64_bf16"),
-        (128, "f32") => Some("rocm_dec_sunk_128_f32"),
-        (128, "bf16") => Some("rocm_dec_sunk_128_bf16"),
-        (256, "f32") => Some("rocm_dec_sunk_256_f32"),
-        (256, "bf16") => Some("rocm_dec_sunk_256_bf16"),
+fn decode_entry(width: usize, kv_form: &str, grouped: bool) -> Option<&'static str> {
+    match (grouped, width, kv_form) {
+        (false, 64, "f32") => Some("rocm_dec_sunk_64_f32"),
+        (false, 64, "bf16") => Some("rocm_dec_sunk_64_bf16"),
+        (false, 128, "f32") => Some("rocm_dec_sunk_128_f32"),
+        (false, 128, "bf16") => Some("rocm_dec_sunk_128_bf16"),
+        (false, 256, "f32") => Some("rocm_dec_sunk_256_f32"),
+        (false, 256, "bf16") => Some("rocm_dec_sunk_256_bf16"),
+        (true, 64, "f32") => Some("rocm_dec_grp_64_f32"),
+        (true, 64, "bf16") => Some("rocm_dec_grp_64_bf16"),
+        (true, 128, "f32") => Some("rocm_dec_grp_128_f32"),
+        (true, 128, "bf16") => Some("rocm_dec_grp_128_bf16"),
         _ => None,
     }
 }
@@ -245,12 +256,34 @@ pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T;
 struct DecodeSpec {
     m: RaggedMeta,
     splits: usize,
+    grouped: bool,
     entry: &'static str,
 }
 
 impl DecodeSpec {
+    fn threads(&self) -> usize {
+        if self.grouped { GRP_THREADS } else { THREADS }
+    }
+
     fn smem(&self) -> usize {
-        4 * (WARPS * self.m.width + 2 * WARPS)
+        if self.grouped {
+            let q = GRP_BQ * (self.m.width + 8) * 2;
+            let k_stage = GRP_BK * (self.m.width + 8) * 2;
+            let v_stage = self.m.width * GRP_BK * 2;
+            let rb_stage = GRP_WARPS * 16 * GRP_BK * 4;
+            q + k_stage.max(v_stage).max(rb_stage)
+        } else {
+            4 * (WARPS * self.m.width + 2 * WARPS)
+        }
+    }
+
+    fn row_units(&self) -> usize {
+        let rows = self.m.rows.most().max(1);
+        if self.grouped {
+            rows.div_ceil(GRP_BR)
+        } else {
+            rows
+        }
     }
 }
 
@@ -308,7 +341,8 @@ fn sunk_needs(s: &DecodeSpec) -> Needs {
     Needs {
         lanes: 32,
         group_bytes: s.smem(),
-        group_threads: THREADS,
+        group_threads: s.threads(),
+        tile: s.grouped,
         compiler: true,
         lacks: ROCM_LACKS,
         ..Needs::default()
@@ -330,19 +364,22 @@ fn sunk_load(k: &RocmDecodeSunk, _: usize) -> Option<Load> {
     let s = &k.0;
     let m = &s.m;
     let rows = m.rows.most().max(1);
+    let units = s.row_units();
     let seen = m.seen();
-    let groups = rows * m.kv_heads * s.splits;
+    let groups = units * m.kv_heads * s.splits;
+    let group_threads = s.threads();
+    let trip_div = if s.grouped { GRP_BK } else { WARPS };
     let q_bytes = (4 * rows * m.heads * m.width) as f64;
-    let kv_bytes = (2 * m.kv_form.bytes(rows * seen * m.kv_heads * m.width)) as f64;
+    let kv_bytes = (2 * m.kv_form.bytes(units * seen * m.kv_heads * m.width)) as f64;
     let out_stride = if s.splits == 1 {
         m.width
     } else {
         s.splits * (m.width + 2)
     };
     Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips: seen.div_ceil(WARPS * s.splits).max(1) as f64,
+        threads: groups * group_threads,
+        group: group_threads,
+        trips: seen.div_ceil(trip_div * s.splits).max(1) as f64,
         reads: vec![kv_bytes, q_bytes],
         written: (4 * rows * m.heads * out_stride) as f64,
         flight: 1024.0,
@@ -389,9 +426,9 @@ fn sunk_launches(k: &RocmDecodeSunk, step: &Step) -> Vec<Launch> {
         Arg::count(pmask),
     ]);
     let shape = Shape::Grid {
-        across: m.rows.most() * m.kv_heads * s.splits,
+        across: s.row_units() * m.kv_heads * s.splits,
         down: 1,
-        threads: THREADS,
+        threads: s.threads(),
     };
     vec![Launch { args, shape }]
 }
@@ -423,21 +460,35 @@ fn check_decode(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         Err(e) => return Some(Err(e)),
     };
     let rows_n = m.rows.most();
-    if rows_n == 0 || rows_n >= MAX_ROWS {
-        return Some(Err(format!("rows {rows_n} outside 1..{MAX_ROWS}")));
+    if rows_n == 0
+        || rows_n >= MAX_ROWS
+        || (rows_n >= 16 && (m.width > 128 || m.seen() <= LONG_VERIFY_SEEN))
+    {
+        return Some(Err(format!("rows {rows_n} outside decode range")));
     }
-    let Some(entry) = decode_entry(m.width, m.kv_form.name()) else {
+    let grouped = rows_n >= GRP_MIN_ROWS && m.width <= 128;
+    let Some(entry) = decode_entry(m.width, m.kv_form.name(), grouped) else {
         return Some(Err(format!(
             "unsupported width {} or kv form {}",
             m.width,
             m.kv_form.name()
         )));
     };
+    let units = if grouped {
+        rows_n.div_ceil(GRP_BR)
+    } else {
+        rows_n
+    };
     let splits = tree
         .knobs
         .get("rocm_decode_sunk", "splits")
-        .unwrap_or_else(|| pick_splits(rows_n, m.kv_heads, m.seen()));
-    let spec = DecodeSpec { m, splits, entry };
+        .unwrap_or_else(|| pick_splits(units, m.kv_heads, m.seen()));
+    let spec = DecodeSpec {
+        m,
+        splits,
+        grouped,
+        entry,
+    };
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;
     if splits == 1 {

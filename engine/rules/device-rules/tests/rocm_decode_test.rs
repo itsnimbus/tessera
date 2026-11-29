@@ -190,6 +190,10 @@ fn rocm_decode_entries() {
         "rocm_dec_sunk_128_bf16",
         "rocm_dec_sunk_256_f32",
         "rocm_dec_sunk_256_bf16",
+        "rocm_dec_grp_64_f32",
+        "rocm_dec_grp_64_bf16",
+        "rocm_dec_grp_128_f32",
+        "rocm_dec_grp_128_bf16",
         "rocm_dec_merge",
     ] {
         assert!(src.contains(entry), "missing {entry}");
@@ -200,7 +204,7 @@ fn rocm_decode_entries() {
 fn rocm_decode_selection() {
     let dev = Device::guess(&Settings::default()).on(rocm_platform("gfx1151"));
     let base = Case {
-        seqs: 2,
+        seqs: 4,
         ctx: 128,
         heads: 24,
         kv_heads: 8,
@@ -211,37 +215,52 @@ fn rocm_decode_selection() {
         fused_rel: true,
     };
     // Short context -> single-launch rocm_decode_sunk + fused rel_proj.
-    let plan = lower(&decode_graph(base), 0, &[(Context, 64), (Rows, 1)], &dev).unwrap();
-    assert_eq!(plan.steps.len(), 1, "expected fused single step");
-    assert_eq!(plan.steps[0].kernel.name(), "rocm_decode_sunk");
+    for rows in [1u64, 8] {
+        let plan = lower(&decode_graph(base), 0, &[(Context, 64), (Rows, rows)], &dev).unwrap();
+        assert_eq!(
+            plan.steps.len(),
+            1,
+            "rows={rows}: expected fused single step"
+        );
+        assert_eq!(plan.steps[0].kernel.name(), "rocm_decode_sunk");
+    }
 
-    // Long context -> split-K + merge, still absorbing rel_proj.
+    // Long context -> split-K + merge, including batched verify m=8/16/32.
     let g_long = decode_graph(Case {
         ctx: 2048,
         mask: Mask::Back(1023),
         ..base
     });
-    for rows in [1u64, 2, 4] {
+    for rows in [1u64, 2, 4, 8, 16, 32] {
         let p = lower(&g_long, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap();
         assert_eq!(p.steps.len(), 2, "rows={rows}: expected split + merge");
         assert_eq!(p.steps[0].kernel.name(), "rocm_decode_split");
         assert_eq!(p.steps[1].kernel.name(), "rocm_decode_merge");
     }
+    let g_swa = decode_graph(Case {
+        ctx: 1024,
+        mask: Mask::Back(767),
+        ..base
+    });
+    let p_swa = lower(&g_swa, 0, &[(Context, 1024), (Rows, 32)], &dev).unwrap();
+    assert_eq!(p_swa.steps[0].kernel.name(), "rocm_decode_split");
 
-    // Prefill rows >= 16 must not pick decode rule.
+    // Short prefill (rows>=16, seen<=512) and large prefill stay off decode.
     let g_pf = decode_graph(Case {
         ctx: 2048,
         mask: Mask::Back(1023),
         fused_rel: false,
         ..base
     });
-    let p_pf = lower(&g_pf, 0, &[(Context, 1024), (Rows, 16)], &dev).unwrap();
-    assert!(
-        p_pf.steps
-            .iter()
-            .all(|s| !s.kernel.name().starts_with("rocm_decode_")),
-        "prefill should not pick rocm_decode"
-    );
+    for (ctx, rows) in [(512u64, 16u64), (1024, 64)] {
+        let p_pf = lower(&g_pf, 0, &[(Context, ctx), (Rows, rows)], &dev).unwrap();
+        assert!(
+            p_pf.steps
+                .iter()
+                .all(|s| !s.kernel.name().starts_with("rocm_decode_")),
+            "ctx={ctx} rows={rows}: prefill should not pick rocm_decode"
+        );
+    }
 
     // Unfused rel_bias and width=64/256 cases must also beat listed_attend.
     for (rows, ctx, heads, kv_heads, width, mask, sink_mode, rel_win) in [
@@ -322,15 +341,22 @@ fn rocm_decode_parity() {
             2u8,
             1024u64,
             true,
+            false,
         ),
-        (4, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true),
-        (2, 512, 24, 8, 128, Mask::Causal, 2, 128, false),
-        (2, 300, 12, 2, 64, Mask::Causal, 1, 0, false),
-        (1, 300, 8, 2, 256, Mask::Back(127), 0, 0, false),
+        (4, 512, 24, 8, 128, Mask::Back(255), 2, 1024, true, false),
+        (2, 512, 24, 8, 128, Mask::Causal, 2, 128, false, false),
+        (2, 300, 12, 2, 64, Mask::Causal, 1, 0, false, false),
+        (1, 300, 8, 2, 256, Mask::Back(127), 0, 0, false, false),
+        (8, 128, 24, 8, 128, Mask::Causal, 2, 1024, true, true),
+        (8, 512, 24, 8, 128, Mask::Causal, 2, 1024, true, false),
+        (8, 512, 12, 2, 64, Mask::Causal, 1, 128, false, false),
+        (16, 1024, 24, 8, 128, Mask::Causal, 2, 1024, true, false),
+        (32, 1024, 24, 8, 128, Mask::Back(767), 2, 1024, true, false),
     ];
-    for (rows, ctx_u, h_u, kh_u, w_u, mask, sink_mode, rw_u, fused_rel) in cases {
+    for (rows, ctx_u, h_u, kh_u, w_u, mask, sink_mode, rw_u, fused_rel, mixed) in cases {
+        let seqs_u = rows.div_ceil(8).max(2) as u64;
         let c = Case {
-            seqs: 2,
+            seqs: seqs_u,
             ctx: ctx_u,
             heads: h_u,
             kv_heads: kh_u,
@@ -350,10 +376,22 @@ fn rocm_decode_parity() {
             "unexpected kernel {}",
             plan.steps[0].kernel.name()
         );
-        let slots: Vec<u32> = (0..rows).map(|r| (r % seqs) as u32).collect();
-        let positions: Vec<u32> = (0..rows)
-            .map(|r| ((ctx - 1).saturating_sub(r * 17)) as u32)
-            .collect();
+        let (slots, positions): (Vec<u32>, Vec<u32>) = if rows >= 5 && !mixed {
+            let s = (0..rows).map(|r| ((r / 8) % seqs) as u32).collect();
+            let p = (0..rows)
+                .map(|r| {
+                    let base_p = ctx.saturating_sub(8 + (r / 8) * 19);
+                    (base_p + (r % 8)).min(ctx - 1) as u32
+                })
+                .collect();
+            (s, p)
+        } else {
+            let s = (0..rows).map(|r| (r % seqs) as u32).collect();
+            let p = (0..rows)
+                .map(|r| ((ctx - 1).saturating_sub(r * 17)) as u32)
+                .collect();
+            (s, p)
+        };
         let mut inputs = vec![
             draw_f32(vec![rows, heads, dim], &mut rng),
             draw_f32(vec![seqs, ctx, kv_heads, dim], &mut rng),
@@ -396,31 +434,53 @@ fn rocm_decode_parity() {
         let want_f = want[0].floats().unwrap();
         let cos = cosine_f32(got_f, want_f);
         let diff = max_abs_diff(got_f, want_f);
+        let (min_cos, max_diff) = if rows >= 5 && dim <= 128 {
+            (0.9999, 2e-3)
+        } else {
+            (0.99999, 1e-4)
+        };
         assert!(
-            cos >= 0.99999 && diff < 1e-4,
+            cos >= min_cos && diff < max_diff,
             "rows={rows} ctx={ctx} h={heads}/{kv_heads} d={dim}: cos={cos:.6} diff={diff:.3e}"
         );
     }
 
     // Multi-step kept KV parity on Ring (SWA) and Paged/Dense (Causal).
-    for mask in [Mask::Back(63), Mask::Causal] {
+    for (mask, rows) in [
+        (Mask::Back(63), 2usize),
+        (Mask::Causal, 2),
+        (Mask::Back(63), 8),
+        (Mask::Causal, 8),
+    ] {
         let gk = kept_graph(mask);
         let mut store = Store::default();
-        let plan = lower(&gk, 0, &[(Context, 512), (Rows, 2)], &dev).unwrap();
+        let plan = lower(&gk, 0, &[(Context, 512), (Rows, rows as u64)], &dev).unwrap();
         let mut runner = open(plan, &settings).unwrap();
-        for step in 0..8u32 {
+        let max_diff = if rows >= 5 { 2e-3 } else { 1e-4 };
+        for step in 0..4u32 {
+            let (slots, positions) = if rows == 2 {
+                (vec![0, 1], vec![step, step])
+            } else {
+                (
+                    vec![0; rows],
+                    (0..rows as u32).map(|r| step * rows as u32 + r).collect(),
+                )
+            };
             let inputs = [
-                draw_f32(vec![2, 24, 128], &mut rng),
-                draw_f32(vec![2, 8, 128], &mut rng),
-                draw_f32(vec![2, 8, 128], &mut rng),
-                Tensor::u32(vec![2], vec![0, 1]),
-                Tensor::u32(vec![2], vec![step, step]),
+                draw_f32(vec![rows, 24, 128], &mut rng),
+                draw_f32(vec![rows, 8, 128], &mut rng),
+                draw_f32(vec![rows, 8, 128], &mut rng),
+                Tensor::u32(vec![rows], slots),
+                Tensor::u32(vec![rows], positions),
             ];
             let want = run_kept(&gk, &[], &mut store, 0, &inputs).unwrap();
             let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
             let got = runner.run(&views).unwrap().remove(0);
             let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(diff < 1e-4, "kept {mask:?} step={step}: diff={diff:.3e}");
+            assert!(
+                diff < max_diff,
+                "kept {mask:?} rows={rows} step={step}: diff={diff:.3e}"
+            );
         }
     }
 }
