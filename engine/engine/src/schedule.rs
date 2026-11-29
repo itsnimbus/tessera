@@ -26,6 +26,10 @@ pub struct Seq {
     sink: Sink,
     /// Tokens fed: the prompt, then each answer token.
     fed: usize,
+    /// Prompt length in tokens, before any generated tokens.
+    prompt_len: usize,
+    /// Prompt length where recurrent state was snapshotted, if any.
+    prompt_snap: Option<usize>,
     /// The tokens of the fed rows.
     history: Vec<u32>,
     /// Tokens to feed: the prompt, then picked and forced tokens.
@@ -174,20 +178,29 @@ pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
         })
 }
 
+/// Declares single-expression methods on `Engine` or `Batch`.
+macro_rules! one_liner {
+    ($(pub fn $name:ident(&$s:ident $(, $a:ident: $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
+        $(pub fn $name(&$s $(, $a: $t)*) -> $ret { $($body)* })*
+    };
+    (mut $(pub fn $name:ident(&mut $s:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $(pub fn $name(&mut $s $(, $a: $t)*) $(-> $ret)? { $($body)* })*
+    };
+}
+
 impl Engine {
-    /// Device bytes the runner holds now.
-    pub fn bytes(&self) -> u64 {
-        self.runner.held().total()
+    one_liner! {
+        pub fn bytes(&self) -> u64 { self.runner.held().total() }
+        pub fn memory(&self) -> u64 { self.runner.platform().memory }
+        pub fn exact_tail_reusable(&self) -> bool { self.stateful && self.ple.is_none() }
+        pub fn exact_tail_slack(&self) -> usize { self.ring_slack }
     }
-
-    /// Bytes the device reports. Zero when it reports none.
-    pub fn memory(&self) -> u64 {
-        self.runner.platform().memory
-    }
-
-    /// Whether finished slots can adopt an exact tail in place.
-    pub fn exact_tail_reusable(&self) -> bool {
-        self.stateful && self.ple.is_none()
+    one_liner! {
+        mut
+        pub fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> { Ok(self.runner.copy_state(slot, save)?) }
+        pub fn lowering_report(&mut self, rows: usize) -> Result<Report, Error> { self.explained(Launch::Decode(rows)) }
+        pub fn prefill_report(&mut self, rows: usize) -> Result<Report, Error> { self.explained(Launch::Prefill(rows)) }
+        pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> { self.warm_at(rows, prefill, if prefill { rows } else { 1 }) }
     }
 }
 
@@ -245,16 +258,6 @@ impl Engine {
         }
     }
 
-    /// Fast-path diagnostic report for a `rows`-row decode launch.
-    pub fn lowering_report(&mut self, rows: usize) -> Result<Report, Error> {
-        self.explained(Launch::Decode(rows))
-    }
-
-    /// The report for one prompt's prefill step of `rows`.
-    pub fn prefill_report(&mut self, rows: usize) -> Result<Report, Error> {
-        self.explained(Launch::Prefill(rows))
-    }
-
     fn explained(&mut self, launch: Launch) -> Result<Report, Error> {
         let view = crate::probe::Lowering {
             graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
@@ -265,12 +268,6 @@ impl Engine {
             device: &self.device,
         };
         Ok(view.explain(&mut self.plans, launch)?.report)
-    }
-
-    /// Lowers and compiles plans for `rows` rows.
-    pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
-        let at = if prefill { rows } else { 1 };
-        self.warm_at(rows, prefill, at)
     }
 
     /// Lowers and compiles plans for `rows` rows at `context`.
@@ -318,14 +315,14 @@ impl<'a> Batch<'a> {
         let mut batch = Self {
             engine,
             policy,
+            free,
+            budget,
             waiting: VecDeque::new(),
             paused: VecDeque::new(),
             active: Vec::new(),
             reading: Vec::new(),
-            free,
             kept: None,
             reuse_exact: false,
-            budget,
             closed: false,
         };
         if shared {
@@ -351,34 +348,33 @@ impl<'a> Batch<'a> {
         while let Some(seq) = self.active.pop() {
             self.pause(seq);
         }
+        let (waiting, paused) = (self.waiting, self.paused);
         Ok(Parked {
-            waiting: self.waiting,
-            paused: self.paused,
+            waiting,
+            paused,
             profile,
         })
     }
 
-    /// Whether waiting answers may start.
-    pub fn admitting(&mut self, on: bool) {
-        self.closed = !on;
+    one_liner! {
+        pub fn running(&self) -> usize { self.active.len() + self.paused.len() }
+        pub fn bytes(&self) -> u64 { self.engine.bytes() }
+        pub fn totals(&self) -> Option<Totals> { self.kept.as_ref().map(Kept::totals) }
+        pub fn busy(&self) -> bool { !self.waiting.is_empty() || !self.paused.is_empty() || !self.active.is_empty() }
     }
-
-    /// Answers that hold a slot or lost one.
-    pub fn running(&self) -> usize {
-        self.active.len() + self.paused.len()
-    }
-
-    /// Device bytes the engine holds now.
-    pub fn bytes(&self) -> u64 {
-        self.engine.bytes()
+    one_liner! {
+        mut
+        pub fn admitting(&mut self, on: bool) { self.closed = !on; }
+        pub fn budget(&mut self, rows: usize) { self.budget = rows; }
     }
 
     fn init_kept(&mut self) {
-        let (slots, context) = (self.engine.slots, self.engine.context);
-        self.kept = Some(match &self.engine.lanes {
-            Some(lanes) => Kept::paged(slots, context, lanes.pages(), lanes.page),
-            None => Kept::new(slots, context),
-        });
+        let (slots, ctx) = (self.engine.slots, self.engine.context);
+        let kept = match &self.engine.lanes {
+            Some(l) => Kept::paged(slots, ctx, l.pages(), l.page),
+            None => Kept::new(slots, ctx),
+        };
+        self.kept = Some(kept.with_slack(self.engine.ring_slack));
     }
 
     fn exact_reuse(&self) -> bool {
@@ -391,11 +387,6 @@ impl<'a> Batch<'a> {
         if self.kept.is_none() {
             self.init_kept();
         }
-    }
-
-    /// The kept rows' totals. None without `reuse`.
-    pub fn totals(&self) -> Option<Totals> {
-        self.kept.as_ref().map(Kept::totals)
     }
 
     /// Queues an answer. An unfit prompt ends at once.
@@ -415,75 +406,53 @@ impl<'a> Batch<'a> {
         self.waiting.push_back((request, sink));
     }
 
-    /// Whether any answer is queued or in flight.
-    pub fn busy(&self) -> bool {
-        !self.waiting.is_empty() || !self.paused.is_empty() || !self.active.is_empty()
-    }
-
     fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let Some(kept) = &self.kept else {
+        let Some(kept) = &mut self.kept else {
             return Ok(false);
         };
-        let cur = kept.pool_pages();
-        let max = self.engine.max_pool_pages();
-        if cur >= max || min_pages <= cur {
-            return Ok(false);
-        }
-        let target = (cur * 2).max(min_pages).min(max);
-        let got = self.engine.resize_kv_pool(target)?;
-        if let Some(kept) = &mut self.kept {
-            kept.expand(got);
-        }
-        Ok(got > cur)
+        kept.grow_pool(min_pages, self.engine.max_pool_pages(), |t| {
+            self.engine.resize_kv_pool(t)
+        })
     }
 
     fn maybe_shrink_kv_pool(&mut self) {
-        if !self.active.is_empty()
-            || !self.paused.is_empty()
-            || !self.reading.is_empty()
-            || !self.waiting.is_empty()
-        {
-            return;
-        }
-        let Some(kept) = &self.kept else {
-            return;
-        };
-        let min = self.engine.min_pool_pages();
-        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
-            return;
-        }
-        if self.engine.resize_kv_pool(min).is_ok()
-            && let Some(kept) = &mut self.kept
-        {
-            kept.shrink(min);
+        let idle = self.active.is_empty()
+            && self.paused.is_empty()
+            && self.reading.is_empty()
+            && self.waiting.is_empty();
+        if let Some(kept) = self.kept.as_mut().filter(|_| idle) {
+            kept.shrink_pool(self.engine.min_pool_pages(), |t| {
+                self.engine.resize_kv_pool(t)
+            });
         }
     }
 
-    /// Slot, kept rows, and limit for next answer.
-    fn place(&mut self) -> Option<(u32, usize, usize)> {
-        let front_len = self.waiting.front()?.0.tokens.len();
+    /// Admits `tokens` up to `limit`, restoring any prompt snapshot.
+    fn place_tokens(
+        &mut self,
+        tokens: &[u32],
+        limit: usize,
+    ) -> Result<Option<(u32, usize)>, Error> {
         if let Some(need) = self
             .kept
             .as_ref()
-            .and_then(|k| k.grow_needed_for_admit(front_len))
+            .and_then(|k| k.grow_needed_for_admit(tokens.len()))
         {
             let _ = self.grow_kv_pool(need);
         }
         let exact = self.exact_reuse();
-        let request = &self.waiting.front()?.0;
-        // A read feeds its first read row at least.
-        let fed = request.reads.first().map(|r| r.row as usize);
-        let limit = if self.engine.stateful() && !exact {
-            0
-        } else {
-            fed.unwrap_or(request.tokens.len() - 1)
+        let placed = match &mut self.kept {
+            Some(kept) if exact => kept.admit_exact_snap(tokens, limit),
+            Some(kept) => kept.admit(tokens, limit).map(|(s, k)| (s, k, false)),
+            None => self.free.pop().map(|slot| (slot, 0, false)),
         };
-        let (slot, skip) = match &mut self.kept {
-            Some(kept) if exact => kept.admit_exact(&request.tokens, limit)?,
-            Some(kept) => kept.admit(&request.tokens, limit)?,
-            None => (self.free.pop()?, 0),
+        let Some((slot, skip, restored)) = placed else {
+            return Ok(None);
         };
-        Some((slot, skip, limit))
+        if restored && !self.engine.copy_state(slot, false)? {
+            return Err(Error::RowPlace);
+        }
+        Ok(Some((slot, skip)))
     }
 
     /// Restores extra prefix pages from the KV store past `skip`.
@@ -499,46 +468,44 @@ impl<'a> Batch<'a> {
     fn admit(&mut self) -> Result<(), Error> {
         while let Some(front) = self.paused.front() {
             let tokens: Vec<u32> = front.pending.iter().copied().collect();
-            if let Some(need) = self
-                .kept
-                .as_ref()
-                .and_then(|k| k.grow_needed_for_admit(tokens.len()))
-            {
-                let _ = self.grow_kv_pool(need);
-            }
-            let exact = self.exact_reuse();
-            let limit = match self.engine.stateful() && !exact {
-                true => 0,
-                false => tokens.len().saturating_sub(1),
-            };
-            let placed = match &mut self.kept {
-                Some(kept) if exact => kept.admit_exact(&tokens, limit),
-                Some(kept) => kept.admit(&tokens, limit),
-                None => self.free.pop().map(|slot| (slot, 0)),
-            };
-            let Some((slot, skip)) = placed else {
+            let limit = usize::from(!self.engine.stateful() || self.exact_reuse())
+                * tokens.len().saturating_sub(1);
+            let Some((slot, skip)) = self.place_tokens(&tokens, limit)? else {
                 return Ok(());
             };
             let skip = self.restore_disk(slot, &tokens[..limit], skip)?;
             let mut seq = self.paused.pop_front().expect("a paused answer");
-            seq.slot = slot;
+            (seq.slot, seq.fed, seq.prompt_snap) = (slot, skip, None);
             seq.history = tokens[..skip].to_vec();
             seq.pending = tokens[skip..].iter().copied().collect();
-            seq.fed = skip;
             self.active.push(seq);
         }
-        if self.closed {
-            return Ok(());
-        }
-        while let Some((slot, skip, limit)) = self.place() {
+        while !self.closed {
+            let Some((front, _)) = self.waiting.front() else {
+                break;
+            };
+            // A read feeds its first read row at least.
+            let fed = front.reads.first().map(|r| r.row as usize);
+            let limit = if self.engine.stateful() && !self.exact_reuse() {
+                0
+            } else {
+                fed.unwrap_or(front.tokens.len() - 1)
+            };
+            let tokens = front.tokens.clone();
+            let Some((slot, skip)) = self.place_tokens(&tokens, limit)? else {
+                break;
+            };
             let (request, sink) = self.waiting.pop_front().expect("a waiting answer");
             let skip = self.restore_disk(slot, &request.tokens[..limit], skip)?;
             PROMPT.add(request.tokens.len() as u64);
+            let prompt_len = request.tokens.len();
             let sampler = Sampler::new(request.sampling);
             let mut seq = Seq {
                 slot,
                 pending: request.tokens[skip..].iter().copied().collect(),
                 history: request.tokens[..skip].to_vec(),
+                prompt_len,
+                prompt_snap: None,
                 request,
                 sink,
                 fed: skip,
@@ -559,15 +526,13 @@ impl<'a> Batch<'a> {
                     (seq.sink)(Event::Done(reason));
                     self.retire(seq);
                 }
-                None => self.active.push(seq),
+                None => {
+                    seq.prompt_len = seq.fed + seq.pending.len();
+                    self.active.push(seq);
+                }
             }
         }
         Ok(())
-    }
-
-    /// The most rows one step feeds.
-    pub fn budget(&mut self, rows: usize) {
-        self.budget = rows;
     }
 
     /// Ends each answer whose next row lies past the context.
@@ -620,22 +585,16 @@ impl<'a> Batch<'a> {
     /// Gives each fed slot the pages its rows need.
     fn page(&mut self, rows: &[Row]) -> Result<(), Error> {
         loop {
-            let res = {
-                let Some(kept) = &mut self.kept else {
-                    return Ok(());
-                };
-                self.engine.grow_kept(kept, rows)
+            let Some(kept) = &mut self.kept else {
+                return Ok(());
             };
-            match res {
+            match self.engine.grow_kept(kept, rows) {
                 Ok(()) => return Ok(()),
                 Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
                     let cur = self.kept.as_ref().map_or(0, Kept::pool_pages);
                     let max = self.engine.max_pool_pages();
-                    if cur >= max {
-                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
-                    }
                     let target = (cur * 2).max(cur + extra).min(max);
-                    if !self.grow_kv_pool(target)? {
+                    if cur >= max || !self.grow_kv_pool(target)? {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
                 }
@@ -663,22 +622,23 @@ impl<'a> Batch<'a> {
         true
     }
 
-    fn release_slot(&mut self, slot: u32, history: Vec<u32>) {
+    fn release_slot(&mut self, slot: u32, history: Vec<u32>, prompt_snap: Option<usize>) {
         if !self.engine.stateful() {
             self.engine
                 .spill_kv(self.kept.as_ref(), slot, &history, true);
         }
         let exact = self.exact_reuse();
+        let written = history.len();
         match &mut self.kept {
-            Some(kept) if exact => kept.finish_exact(slot, history),
-            Some(kept) => {
-                let kept_hist = if self.engine.stateful() {
-                    Vec::new()
+            Some(kept) if exact => kept.finish_exact_prompt(slot, history, prompt_snap, written),
+            Some(kept) => kept.finish(
+                slot,
+                if self.engine.stateful() {
+                    vec![]
                 } else {
                     history
-                };
-                kept.finish(slot, kept_hist);
-            }
+                },
+            ),
             None => self.free.push(slot),
         }
     }
@@ -688,15 +648,14 @@ impl<'a> Batch<'a> {
         let mut all = std::mem::take(&mut seq.history);
         let kept_tokens = all.clone();
         all.extend(seq.pending.drain(..));
-        self.release_slot(seq.slot, kept_tokens);
-        seq.pending = all.into();
-        seq.fed = 0;
+        self.release_slot(seq.slot, kept_tokens, seq.prompt_snap);
+        (seq.pending, seq.fed, seq.prompt_snap) = (all.into(), 0, None);
         self.paused.push_front(seq);
     }
 
     /// Frees an answer's slot, or keeps its rows.
     fn retire(&mut self, seq: Seq) {
-        self.release_slot(seq.slot, seq.history);
+        self.release_slot(seq.slot, seq.history, seq.prompt_snap);
         self.maybe_shrink_kv_pool();
     }
 
@@ -818,13 +777,24 @@ impl<'a> Batch<'a> {
             let mine = ends.iter().position(|e| rows[*e as usize].slot == slot);
             match mine {
                 None => i += 1,
-                Some(k) => match self.active[i].advance(n, picked.target(k)) {
-                    Some(reason) => {
-                        (self.active[i].sink)(Event::Done(reason));
-                        self.finish(i);
+                Some(k) => {
+                    let at_prompt = self.exact_reuse()
+                        && self.active[i].prompt_snap.is_none()
+                        && self.active[i].fed + n == self.active[i].prompt_len
+                        && self.active[i].pending.len() == n;
+                    match self.active[i].advance(n, picked.target(k)) {
+                        Some(reason) => {
+                            (self.active[i].sink)(Event::Done(reason));
+                            self.finish(i);
+                        }
+                        None => {
+                            if at_prompt && self.engine.copy_state(slot, true)? {
+                                self.active[i].prompt_snap = Some(self.active[i].prompt_len);
+                            }
+                            i += 1;
+                        }
                     }
-                    None => i += 1,
-                },
+                }
             }
         }
         Ok(true)

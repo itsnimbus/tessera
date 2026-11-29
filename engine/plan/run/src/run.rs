@@ -43,6 +43,28 @@ pub struct Base {
     pub(crate) reads: Reads,
     /// Alternate-plan whole weight slots filled alongside the base plan.
     pub(crate) extra_weights: Vec<Loaded>,
+    /// Per-slot host snapshots of recurrent kept state.
+    pub(crate) state_snaps: Vec<Vec<u8>>,
+}
+
+/// Byte slices of `slot`'s recurrent kept buffers and total bytes.
+pub(crate) fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
+    let mut slices = Vec::new();
+    let mut total = 0usize;
+    for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
+        if info.context == 1 && slot < info.slots {
+            let (w, off) = (
+                info.width as usize,
+                s.form.offset(slot as usize * info.width as usize),
+            );
+            let len = s.form.bytes(w);
+            if len > 0 {
+                slices.push((s, off, len));
+                total += len;
+            }
+        }
+    }
+    (slices, total)
 }
 
 impl Base {
@@ -211,6 +233,14 @@ impl fmt::Display for Reload {
     }
 }
 
+/// Per-page byte stride when `bytes` divides evenly across `count`.
+fn page_stride(bytes: usize, count: usize) -> Result<Option<usize>, ()> {
+    let Some(stride) = bytes.checked_div(count) else {
+        return Ok(None);
+    };
+    (stride * count == bytes).then_some(Some(stride)).ok_or(())
+}
+
 /// A plan with its buffers allocated and kernels compiled.
 pub trait Run {
     fn base(&self) -> &Base;
@@ -233,12 +263,12 @@ pub trait Run {
     /// Downloads `p` physical KV pages packed into `dst`.
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let Some(stride) = dst.len().checked_div(p.len()) else {
+        let Ok(stride) = page_stride(dst.len(), p.len()) else {
+            return Ok(false);
+        };
+        let Some(stride) = stride else {
             return Ok(true);
         };
-        if stride * p.len() != dst.len() {
-            return Ok(false);
-        }
         let plan = self.plan().clone();
         for (&id, chunk) in p.iter().zip(dst.chunks_exact_mut(stride)) {
             if !self.held().download_page(&plan, id, g, chunk)? {
@@ -251,12 +281,12 @@ pub trait Run {
     /// Uploads `p` physical KV pages packed in `src`.
     fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let Some(stride) = src.len().checked_div(p.len()) else {
+        let Ok(stride) = page_stride(src.len(), p.len()) else {
+            return Ok(false);
+        };
+        let Some(stride) = stride else {
             return Ok(true);
         };
-        if stride * p.len() != src.len() {
-            return Ok(false);
-        }
         let plan = self.plan().clone();
         for (&id, chunk) in p.iter().zip(src.chunks_exact(stride)) {
             if !self.held_mut().upload_page(&plan, id, g, chunk)? {
@@ -318,6 +348,44 @@ pub trait Run {
     /// Moves `(vram_phys, host_phys)` sparse KV page pairs as `kind` says.
     fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> {
         Ok(false)
+    }
+
+    /// Saves (`save`) or restores `slot`'s recurrent kept state.
+    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (slices, total) = recurrent_slices(self.plan(), slot);
+        if total == 0 {
+            return Ok(true);
+        }
+        let idx = slot as usize;
+        if save {
+            let (mut buf, mut at) = (vec![0u8; total], 0);
+            for (s, off, len) in slices {
+                self.held().download(s, off, &mut buf[at..at + len])?;
+                at += len;
+            }
+            let snaps = &mut self.base_mut().state_snaps;
+            if snaps.len() <= idx {
+                snaps.resize_with(idx + 1, Vec::new);
+            }
+            snaps[idx] = buf;
+            return Ok(true);
+        }
+        let Some(buf) = self
+            .base()
+            .state_snaps
+            .get(idx)
+            .filter(|b| b.len() == total)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let mut at = 0;
+        for (s, off, len) in slices {
+            self.held_mut().upload_at(s, off, &buf[at..at + len])?;
+            at += len;
+        }
+        Ok(true)
     }
 
     /// Takes up another plan. Weights and kept rows stay loaded.
@@ -749,8 +817,10 @@ fn load_extra_packed<R: Run + ?Sized>(
             let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
             let data = &split[at];
             if into.bytes(l.slot.len) != data.len() || l.slot.form.name() != into.name() {
-                let form = into.name();
-                return Err(Error::WeightSize { weight, form });
+                return Err(Error::WeightSize {
+                    weight,
+                    form: into.name(),
+                });
             }
             r.held_mut().upload_held(weight, l.part, data)?;
         }
@@ -765,19 +835,23 @@ fn load_extra_packed<R: Run + ?Sized>(
         }
         if same {
             if form.bytes(slot.len) != bytes.len() {
-                let form = form.name();
-                return Err(Error::WeightSize { weight, form });
+                return Err(Error::WeightSize {
+                    weight,
+                    form: form.name(),
+                });
             }
             r.held_mut().upload_held(weight, None, bytes)?;
             continue;
         }
         let floats = form.unpack_all(bytes);
         if floats.len() != slot.len {
-            let form = form.name();
-            return Err(Error::WeightSize { weight, form });
+            return Err(Error::WeightSize {
+                weight,
+                form: form.name(),
+            });
         }
-        let packed = slot.form.pack(&floats);
-        r.held_mut().upload_held(weight, None, &packed)?;
+        r.held_mut()
+            .upload_held(weight, None, &slot.form.pack(&floats))?;
     }
     Ok(())
 }
@@ -807,8 +881,10 @@ fn parts<R: Run + ?Sized>(
             None => split[at].clone(),
         };
         if !fits_slot(into, l.slot, &data) || l.slot.form.name() != into.name() {
-            let form = into.name();
-            return Err(Error::WeightSize { weight, form });
+            return Err(Error::WeightSize {
+                weight,
+                form: into.name(),
+            });
         }
         r.held_mut().upload(l.slot, &data)?;
     }

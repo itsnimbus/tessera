@@ -67,42 +67,35 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let cur = self.core.kept.as_ref().map_or(0, Kept::pool_pages);
         let max = self.max_pool_pages();
-        if self.core.kept.is_none() || cur >= max || min_pages <= cur {
+        let Some(kept) = &mut self.core.kept else {
             return Ok(false);
-        }
-        let got = self
-            .core
-            .target
-            .resize_kv_pool((cur * 2).max(min_pages).min(max))?;
-        if self.drafter.lanes().is_some()
-            && let Err(e) = self.drafter.resize_kv_pool(got)
-        {
-            let _ = self.core.target.resize_kv_pool(cur);
-            return Err(e);
-        }
-        self.core.kept.as_mut().expect("kept").expand(got);
-        Ok(got > cur)
+        };
+        let cur = kept.pool_pages();
+        kept.grow_pool(min_pages, max, |target| {
+            let got = self.core.target.resize_kv_pool(target)?;
+            if self.drafter.lanes().is_some()
+                && let Err(e) = self.drafter.resize_kv_pool(got)
+            {
+                let _ = self.core.target.resize_kv_pool(cur);
+                return Err(e);
+            }
+            Ok(got)
+        })
     }
 
     pub(crate) fn maybe_shrink_kv_pool(&mut self) {
         let idle =
             self.active.is_empty() && self.prefilling.is_empty() && self.core.waiting.is_empty();
         let min = self.core.target.min_pool_pages();
-        let Some(kept) = self
-            .core
-            .kept
-            .as_mut()
-            .filter(|k| idle && min > 0 && k.pool_pages() > min * 2 && k.is_idle())
-        else {
-            return;
-        };
-        if self.core.target.resize_kv_pool(min).is_ok() {
-            if self.drafter.lanes().is_some() {
-                let _ = self.drafter.resize_kv_pool(min);
-            }
-            kept.shrink(min);
+        if let Some(kept) = self.core.kept.as_mut().filter(|_| idle) {
+            kept.shrink_pool(min, |t| {
+                let got = self.core.target.resize_kv_pool(t)?;
+                if self.drafter.lanes().is_some() {
+                    let _ = self.drafter.resize_kv_pool(t);
+                }
+                Ok(got)
+            });
         }
     }
 
@@ -431,6 +424,8 @@ struct DFlashSeq {
     spec: SpecLen,
     last_lp: Option<Vec<f32>>,
     d_base: usize,
+    prompt_snap: Option<usize>,
+    peak_rows: usize,
 }
 
 struct DFlashJob {
@@ -453,7 +448,7 @@ pub struct BatchDFlash<'a> {
     block: usize,
     tap_width: usize,
     reuse: bool,
-    admitted_skips: VecDeque<usize>,
+    admitted_skips: VecDeque<(usize, bool)>,
     prefilling: VecDeque<DFlashPrefill>,
     interleave: Box<dyn Interleave>,
     active: Vec<DFlashSeq>,
@@ -493,12 +488,12 @@ impl<'a> BatchDFlash<'a> {
         self.reuse && self.core.target.exact_tail_reusable()
     }
 
-    fn admit_kept(&mut self, tokens: &[u32], limit: usize) -> Option<(u32, usize)> {
+    fn admit_kept(&mut self, tokens: &[u32], limit: usize) -> Option<(u32, usize, bool)> {
         let exact = self.exact_reuse();
         let kept = self.core.kept.as_mut()?;
         match exact {
-            true => kept.admit_exact(tokens, limit),
-            false => kept.admit(tokens, limit),
+            true => kept.admit_exact_snap(tokens, limit),
+            false => kept.admit(tokens, limit).map(|(s, k)| (s, k, false)),
         }
     }
 
@@ -511,12 +506,12 @@ impl<'a> BatchDFlash<'a> {
         (prompt_len.saturating_sub(keep.min(self.draft_ctx / 2)) / c) * c
     }
 
-    fn free_slot(&mut self, slot: u32, history: Vec<u32>) {
-        if self.exact_reuse() {
-            self.core.retire_exact(slot, history);
-        } else {
-            self.core
-                .retire(slot, if self.reuse { history } else { vec![] });
+    fn free_slot(&mut self, slot: u32, history: Vec<u32>, prompt_snap: Option<usize>, peak: usize) {
+        match self.exact_reuse() {
+            true => self.core.retire_exact(slot, history, prompt_snap, peak),
+            false => self
+                .core
+                .retire(slot, if self.reuse { history } else { vec![] }),
         }
     }
 
@@ -530,17 +525,20 @@ impl<'a> BatchDFlash<'a> {
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         for mut item in admitted {
             let limit = usize::from(self.reuse) * item.request.tokens.len().saturating_sub(1);
-            let skip = if follower && self.core.kept.is_some() {
-                let (slot, skip) = self
+            let (skip, restored) = if follower && self.core.kept.is_some() {
+                let (slot, skip, restored) = self
                     .admit_kept(&item.request.tokens, limit)
                     .ok_or(Error::RowPlace)?;
                 debug_assert_eq!(slot, item.slot);
-                skip
+                (skip, restored)
             } else if follower {
-                0
+                (0, false)
             } else {
-                self.admitted_skips.pop_front().unwrap_or(0)
+                self.admitted_skips.pop_front().unwrap_or((0, false))
             };
+            if restored && !self.core.target.copy_state(item.slot, false)? {
+                return Err(Error::RowPlace);
+            }
             let skip = self
                 .core
                 .restore_store(item.slot, &item.request.tokens[..limit], skip)?;
@@ -589,15 +587,18 @@ impl<'a> BatchDFlash<'a> {
         anchor: u32,
         tap_row_off: usize,
         commit: usize,
-    ) -> Option<DFlashJob> {
+    ) -> Result<Option<DFlashJob>, Error> {
         let (act, ended) =
             self.core
                 .accept_prefill(seq.slot, seq.request, seq.sink, sampler, anchor);
         if ended {
-            self.free_slot(act.slot, act.history);
-            return None;
+            let len = act.history.len();
+            self.free_slot(act.slot, act.history, None, len);
+            return Ok(None);
         }
         let n = act.start;
+        let prompt_snap =
+            (self.exact_reuse() && self.core.target.copy_state(act.slot, true)?).then_some(n);
         let avail = act.room(self.core.max_ctx);
         let mut d_base = seq.d_base.min(pos0);
         if n - d_base + self.block > self.draft_ctx {
@@ -610,17 +611,21 @@ impl<'a> BatchDFlash<'a> {
             spec: self.spec_len.fresh(),
             last_lp: None,
             d_base,
+            prompt_snap,
+            peak_rows: n,
         });
-        (n - d_base + self.block <= self.draft_ctx && avail > 0).then_some(DFlashJob {
-            active_idx,
-            slot,
-            d_old: pos0 - d_base,
-            d_new: n - d_base,
-            anchor,
-            tap_row_off,
-            commit,
-            avail,
-        })
+        Ok(
+            (n - d_base + self.block <= self.draft_ctx && avail > 0).then_some(DFlashJob {
+                active_idx,
+                slot,
+                d_old: pos0 - d_base,
+                d_new: n - d_base,
+                anchor,
+                tap_row_off,
+                commit,
+                avail,
+            }),
+        )
     }
 
     fn run_draft_jobs(&mut self, jobs: Vec<DFlashJob>, raw_taps: &TapsBuf) -> Result<(), Error> {
@@ -688,7 +693,7 @@ impl<'a> BatchDFlash<'a> {
             let pos0 = seq.pos;
             let mut sampler = Sampler::new(seq.request.sampling);
             let anchor = sampler.draw_row(&mut logits[i * vocab..(i + 1) * vocab], None, &[]);
-            if let Some(job) = self.accept_dflash_prefill(seq, pos0, sampler, anchor, i, 1) {
+            if let Some(job) = self.accept_dflash_prefill(seq, pos0, sampler, anchor, i, 1)? {
                 jobs.push(job);
             }
         }
@@ -784,7 +789,7 @@ impl<'a> BatchDFlash<'a> {
                 pick_i += 1;
                 let sampler = Sampler::new(s.seq.request.sampling);
                 if let Some(job) =
-                    self.accept_dflash_prefill(s.seq, s.pos0, sampler, anchor, s.off, s.len)
+                    self.accept_dflash_prefill(s.seq, s.pos0, sampler, anchor, s.off, s.len)?
                 {
                     jobs.push(job);
                 }
@@ -815,6 +820,7 @@ impl<'a> BatchDFlash<'a> {
                 &mut self.core.hash,
             );
             let item = &mut self.active[i];
+            item.peak_rows = item.peak_rows.max(old_start + 1 + k);
             let fin = done.is_some() || (!ranked && item.seq.cancelled);
             let keep_n = if fin {
                 1 + (item.seq.emitted - prev_emitted).min(accepted)
@@ -853,7 +859,12 @@ impl<'a> BatchDFlash<'a> {
         self.core.target.commit_rows(&keep)?;
         self.run_draft_jobs(jobs, &raw_taps)?;
         for item in retire_finished(&mut self.active, &finished) {
-            self.free_slot(item.seq.slot, item.seq.history);
+            self.free_slot(
+                item.seq.slot,
+                item.seq.history,
+                item.prompt_snap,
+                item.peak_rows,
+            );
         }
         Ok(())
     }
@@ -880,16 +891,17 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
         if self.active.iter().any(|s| s.seq.cancelled) {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let (reuse, exact) = (self.reuse, self.exact_reuse());
+        let (mut out, reuse, exact) = (Vec::new(), self.reuse, self.exact_reuse());
         while !self.core.waiting.is_empty() {
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let gated = self.core.target.lanes().is_some();
             let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, toks| {
                 let limit = usize::from(reuse) * toks.len().saturating_sub(1);
                 match exact {
-                    true => kept.admit_exact(toks, limit),
-                    false => kept.admit(toks, limit),
+                    true => kept
+                        .admit_exact_snap(toks, limit)
+                        .map(|(s, k, r)| (s, (k, r))),
+                    false => kept.admit(toks, limit).map(|(s, k)| (s, (k, false))),
                 }
             }) else {
                 break;
@@ -901,7 +913,7 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
     }
     fn retire_slots(&mut self, slots: &[u32]) {
         for s in retire_from(&mut self.active, slots, |s| s.seq.slot) {
-            self.free_slot(s.seq.slot, s.seq.history);
+            self.free_slot(s.seq.slot, s.seq.history, s.prompt_snap, s.peak_rows);
         }
     }
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {

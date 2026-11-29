@@ -12,8 +12,8 @@ use tessera_graph::{
     DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Select, Stage, View,
 };
 
-/// Ring capacity for sliding-window kept `index`, if smaller than context.
-pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
+/// Ring capacity and window size for sliding-window kept `index`.
+fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
     let k = g.kept.get(index as usize)?;
     let DimExpr::Dim(axis) = k.shape.0.get(1)? else {
         return None;
@@ -51,19 +51,36 @@ pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
         }
     }
     let back = max_back?;
+    let window = back + 1;
     let rows_max = g
         .dims
         .iter()
         .find(|d| d.name == DimName::Rows)
         .map_or(RING_CHUNK, |d| d.size.max() as usize);
     let chunk = rows_max.min(RING_CHUNK);
-    let raw = back + 1 + chunk;
+    let raw = window + chunk;
     let ring = if rows_max < 64 {
         raw
     } else {
         raw.next_multiple_of(64)
     };
-    (ring < context).then_some(ring)
+    (ring < context).then_some((ring, window))
+}
+
+/// Ring capacity for sliding-window kept `index`, if smaller than context.
+pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
+    sliding_ring_window(g, index).map(|(ring, _)| ring)
+}
+
+/// Max tokens written past a boundary before sliding rings wrap.
+pub fn sliding_ring_slack(g: &Graph) -> usize {
+    let mut slack = usize::MAX;
+    for i in 0..g.kept.len() as u32 {
+        if let Some((ring, window)) = sliding_ring_window(g, i) {
+            slack = slack.min(ring.saturating_sub(window));
+        }
+    }
+    slack
 }
 
 /// Restricts the owned axis of `extents` to this rank's share.

@@ -171,33 +171,68 @@ impl Engine {
     }
 }
 
+/// Forwards trivial `Hooks` methods to `Engine`.
+macro_rules! forward_hooks {
+    (expr $(fn $name:ident(&$s:ident $(, $a:ident: $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
+        $(fn $name(&$s $(, $a: $t)*) -> $ret { $($body)* })*
+    };
+    (mut_expr $(fn $name:ident(&mut $s:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $(fn $name(&mut $s $(, $a: $t)*) $(-> $ret)? { $($body)* })*
+    };
+    (field $(fn $name:ident(&self) -> $ret:ty = $field:ident;)*) => {
+        $(fn $name(&self) -> $ret { self.$field })*
+    };
+    ($(fn $name:ident(&self $(, $a:ident: $t:ty)*) -> $ret:ty;)*) => {
+        $(fn $name(&self $(, $a: $t)*) -> $ret { Engine::$name(self $(, $a)*) })*
+    };
+    (mut $(fn $name:ident(&mut self $(, $a:ident: $t:ty)*) $(-> $ret:ty)?;)*) => {
+        $(fn $name(&mut self $(, $a: $t)*) $(-> $ret)? { Engine::$name(self $(, $a)*) })*
+    };
+}
+
 impl Hooks for Engine {
-    fn context(&self) -> usize {
-        self.context
+    forward_hooks! {
+        field
+        fn context(&self) -> usize = context;
+        fn slots(&self) -> usize = slots;
+        fn words(&self) -> Option<usize> = words;
+        fn stateful(&self) -> bool = stateful;
+        fn exact_tail_slack(&self) -> usize = ring_slack;
+        fn tap_width(&self) -> Option<usize> = taps;
     }
 
-    fn slots(&self) -> usize {
-        self.slots
+    forward_hooks! {
+        expr
+        fn rank(&self) -> Option<u32> { self.control.as_ref().map(|c| c.rank()) }
+        fn lanes(&self) -> Option<&Lanes> { self.lanes.as_ref() }
+        fn runner(&self) -> &dyn Run { self.runner.as_ref() }
     }
 
-    fn words(&self) -> Option<usize> {
-        self.words
+    forward_hooks! {
+        mut_expr
+        fn lanes_mut(&mut self) -> Option<&mut Lanes> { self.lanes.as_mut() }
+        fn take_held(&mut self) -> Option<Profile> { self.held.take().map(|(_, p)| p) }
+        fn copy_from(&mut self, d: Slot, o: usize, s: u64, b: usize) -> Result<(), Error> { Ok(self.runner.copy_from(d, o, s, b)?) }
     }
 
-    fn edits_fit(&self, n: usize) -> bool {
-        Engine::edits_fit(self, n)
+    forward_hooks! {
+        fn edits_fit(&self, n: usize) -> bool;
+        fn exact_tail_reusable(&self) -> bool;
+        fn min_pool_pages(&self) -> usize;
+        fn max_pool_pages(&self) -> usize;
+        fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error>;
     }
 
-    fn stateful(&self) -> bool {
-        self.stateful
-    }
-
-    fn exact_tail_reusable(&self) -> bool {
-        Engine::exact_tail_reusable(self)
-    }
-
-    fn tap_width(&self) -> Option<usize> {
-        self.taps
+    forward_hooks! {
+        mut
+        fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error>;
+        fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error>;
+        fn settle(&mut self) -> Result<(), Error>;
+        fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;
+        fn commit(&mut self, rows: usize) -> Result<(), Error>;
+        fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error>;
+        fn restore_kv(&mut self, kept: Option<&mut Kept>, slot: u32, tokens: &[u32], skip: usize, lead: bool) -> Result<usize, Error>;
+        fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool);
     }
 
     fn draft_taps(&self) -> Result<usize, Error> {
@@ -205,54 +240,6 @@ impl Hooks for Engine {
             return Err(Error::Stateful);
         }
         self.taps.ok_or(Error::Taps)
-    }
-
-    fn rank(&self) -> Option<u32> {
-        self.control.as_ref().map(|c| c.rank())
-    }
-
-    fn lanes(&self) -> Option<&Lanes> {
-        self.lanes.as_ref()
-    }
-
-    fn lanes_mut(&mut self) -> Option<&mut Lanes> {
-        self.lanes.as_mut()
-    }
-
-    fn min_pool_pages(&self) -> usize {
-        self.min_pool_pages()
-    }
-
-    fn max_pool_pages(&self) -> usize {
-        self.max_pool_pages()
-    }
-
-    fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
-        Engine::resize_kv_pool(self, target_pages)
-    }
-
-    fn runner(&self) -> &dyn Run {
-        self.runner.as_ref()
-    }
-
-    fn copy_from(&mut self, dst: Slot, offset: usize, src: u64, bytes: usize) -> Result<(), Error> {
-        Ok(self.runner.copy_from(dst, offset, src, bytes)?)
-    }
-
-    fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error> {
-        Engine::edited(self, allowed, edits)
-    }
-
-    fn settle(&mut self) -> Result<(), Error> {
-        Engine::settle(self)
-    }
-
-    fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        Engine::told(self, mine)
-    }
-
-    fn take_held(&mut self) -> Option<Profile> {
-        self.held.take().map(|(_, p)| p)
     }
 
     fn sync(&mut self, stopped: bool, hash: u32) -> Result<bool, Error> {
@@ -282,14 +269,6 @@ impl Hooks for Engine {
             self.gather(parts[1..].iter().map(|p| Profile::from_bytes(&p[5..])));
         }
         Ok(stop)
-    }
-
-    fn commit(&mut self, rows: usize) -> Result<(), Error> {
-        Engine::commit(self, rows)
-    }
-
-    fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error> {
-        Engine::commit_rows(self, keep)
     }
 
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
@@ -322,21 +301,6 @@ impl Hooks for Engine {
             .copy_kept_pages(page, copies, sparse)?
             .then_some(())
             .ok_or(Error::RowPlace)
-    }
-
-    fn restore_kv(
-        &mut self,
-        kept: Option<&mut Kept>,
-        slot: u32,
-        tokens: &[u32],
-        skip: usize,
-        lead: bool,
-    ) -> Result<usize, Error> {
-        Engine::restore_kv(self, kept, slot, tokens, skip, lead)
-    }
-
-    fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool) {
-        Engine::spill_kv(self, kept, slot, history, lead)
     }
 
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {

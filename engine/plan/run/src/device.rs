@@ -91,6 +91,8 @@ pub(crate) struct Runner<D: Device> {
     pager: Option<Pager<D>>,
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
+    /// Per-slot device snapshots of recurrent kept state.
+    state_snaps: Vec<Option<DeviceBuffer<D>>>,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -168,6 +170,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             spills: HashSet::new(),
             pager: None,
             kv: KvMem::default(),
+            state_snaps: Vec::new(),
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -645,17 +648,34 @@ impl OnGpu for Open<'_> {
     }
 }
 
+/// Declares single-expression `Run` methods on `Runner`.
+macro_rules! run_expr {
+    ($(fn $name:ident(&$s:ident $(, $a:ident: $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
+        $(fn $name(&$s $(, $a: $t)*) -> $ret { $($body)* })*
+    };
+    (mut $(fn $name:ident(&mut $s:ident $(, $a:ident: $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
+        $(fn $name(&mut $s $(, $a: $t)*) -> $ret { $($body)* })*
+    };
+}
+
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
-    fn base(&self) -> &Base {
-        &self.base
+    run_expr! {
+        fn base(&self) -> &Base { &self.base }
+        fn step_attrs(&self, step: usize) -> Option<KernelAttrs> { self.attrs.get(step).copied().flatten() }
+        fn dump(&self) -> Result<Vec<PathBuf>, Error> { self.write_files(&self.base.plan) }
+        fn check_ready(&self) -> Result<(), Error> { Runner::check_ready(self) }
+        fn device(&self) -> String { format!("{} {}", D::BACKEND, self.ctx.name()) }
+        fn platform(&self) -> tessera_gpukit::Platform { self.ctx.platform() }
+        fn precision(&self) -> tessera_codegen::Precision { tessera_codegen::Precision::of(D::BACKEND) }
     }
 
-    fn base_mut(&mut self) -> &mut Base {
-        &mut self.base
-    }
-
-    fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.replan_with(plan, None)
+    run_expr! {
+        mut
+        fn base_mut(&mut self) -> &mut Base { &mut self.base }
+        fn replan(&mut self, plan: &Plan) -> Result<(), Error> { self.replan_with(plan, None) }
+        fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, true, false, None).map(|_| ()) }
+        fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, false, false, None).map(|_| ()) }
+        fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> { self.run(steps, true, true, false, None).map(|(s, _)| s) }
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
@@ -720,14 +740,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         Ok(ran.then_some(found).or_else(|| Some(Marks::default())))
     }
 
-    fn step_attrs(&self, step: usize) -> Option<KernelAttrs> {
-        self.attrs.get(step).copied().flatten()
-    }
-
-    fn dump(&self) -> Result<Vec<PathBuf>, Error> {
-        self.write_files(&self.base.plan)
-    }
-
     fn launching(&mut self, launching: Launching) {
         self.launching = launching;
         self.drop_graphs();
@@ -754,10 +766,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn take_profile(&mut self) -> Option<crate::Profile> {
         let _ = self.flush_stamps();
         self.base.profile.as_mut().map(std::mem::take)
-    }
-
-    fn check_ready(&self) -> Result<(), Error> {
-        Runner::check_ready(self)
     }
 
     fn address(&self, slot: Slot) -> Option<u64> {
@@ -800,18 +808,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         Ok(seconds / times as f64)
     }
 
-    fn device(&self) -> String {
-        format!("{} {}", D::BACKEND, self.ctx.name())
-    }
-
-    fn platform(&self) -> tessera_gpukit::Platform {
-        self.ctx.platform()
-    }
-
-    fn precision(&self) -> tessera_codegen::Precision {
-        tessera_codegen::Precision::of(D::BACKEND)
-    }
-
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
         self.check_ready()?;
         let desc_ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;
@@ -849,16 +845,37 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             .move_pages(&self.base.held, &self.base.plan, kind, p)
     }
 
-    fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run(steps, false, true, false, None).map(|_| ())
-    }
-
-    fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run(steps, false, false, false, None).map(|_| ())
-    }
-
-    fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
-        self.run(steps, true, true, false, None)
-            .map(|(secs, _)| secs)
+    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (slices, total) = crate::run::recurrent_slices(&self.base.plan, slot);
+        if total == 0 {
+            return Ok(true);
+        }
+        let idx = slot as usize;
+        if self.state_snaps.len() <= idx {
+            self.state_snaps.resize_with(idx + 1, || None);
+        }
+        if save
+            && self.state_snaps[idx]
+                .as_ref()
+                .is_none_or(|b| b.size() != total)
+        {
+            self.state_snaps[idx] = Some(DeviceBuffer::alloc(self.ctx, total)?);
+        }
+        let Some(buf) = self.state_snaps[idx].as_ref().filter(|b| b.size() == total) else {
+            return Ok(false);
+        };
+        let (snap_base, mut at) = (buf.device_ptr(), 0usize);
+        for (s, off, len) in slices {
+            let live = self.buffer(s).device_ptr() + (s.at(0) + off) as u64;
+            let (dst, src) = if save {
+                (snap_base + at as u64, live)
+            } else {
+                (live, snap_base + at as u64)
+            };
+            self.ctx.copy_d2d(dst, src, len)?;
+            at += len;
+        }
+        Ok(true)
     }
 }

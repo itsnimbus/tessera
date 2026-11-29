@@ -134,40 +134,27 @@ pub(crate) trait RankRun: Run {
     fn retain(&mut self);
 }
 
+/// Implements single-expression `RankRun` methods for `Runner`.
+macro_rules! rank_run {
+    ($(fn $name:ident(&$s:ident $(, $a:ident: $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
+        $(fn $name(&$s $(, $a: $t)*) -> $ret { $($body)* })*
+    };
+    (mut $(fn $name:ident(&mut $s:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $(fn $name(&mut $s $(, $a: $t)*) $(-> $ret)? { $($body)* })*
+    };
+}
+
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::device::Runner<D> {
-    fn can_graph(&self, steps: Range<usize>) -> bool {
-        self.can_record(&steps)
+    rank_run! {
+        fn can_graph(&self, steps: Range<usize>) -> bool { self.can_record(&steps) }
+        fn finish_device(&self) -> Result<(), Error> { self.finish_ctx() }
     }
-
-    fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
-        self.reread_with(sum)
-    }
-
-    fn replan_with(
-        &mut self,
-        plan: &Plan,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<(), Error> {
-        self.replan_with(plan, sum)
-    }
-
-    fn run_with(
-        &mut self,
-        steps: Range<usize>,
-        wait: bool,
-        cross: bool,
-        sum: &mut (dyn Sum + 'static),
-    ) -> Result<Option<usize>, Error> {
-        self.run(steps, false, wait, cross, Some(sum))
-            .map(|(_, split)| split)
-    }
-
-    fn finish_device(&self) -> Result<(), Error> {
-        self.finish_ctx()
-    }
-
-    fn retain(&mut self) {
-        crate::device::Runner::retain(self);
+    rank_run! {
+        mut
+        fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> { self.reread_with(sum) }
+        fn replan_with(&mut self, plan: &Plan, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> { self.replan_with(plan, sum) }
+        fn run_with(&mut self, steps: Range<usize>, wait: bool, cross: bool, sum: &mut (dyn Sum + 'static)) -> Result<Option<usize>, Error> { self.run(steps, false, wait, cross, Some(sum)).map(|(_, s)| s) }
+        fn retain(&mut self) { crate::device::Runner::retain(self); }
     }
 }
 
@@ -196,6 +183,16 @@ fn carried(plan: &Plan, grid: Option<&dyn Sum>) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Forwards trivial `Run` methods to `self.runner`.
+macro_rules! forward_run {
+    ($(fn $name:ident(&self $(, $a:ident: $t:ty)*) -> $ret:ty;)*) => {
+        $(fn $name(&self $(, $a: $t)*) -> $ret { self.runner.run().$name($($a),*) })*
+    };
+    (mut $(fn $name:ident(&mut self $(, $a:ident: $t:ty)*) $(-> $ret:ty)?;)*) => {
+        $(fn $name(&mut self $(, $a: $t)*) $(-> $ret)? { self.runner.run_mut().$name($($a),*) })*
+    };
 }
 
 /// Queues one crossing step on `grid`. False means host fallback.
@@ -592,17 +589,14 @@ impl<T: Transport> Rank<T> {
         }
         Ok(())
     }
+    fn pause_grid(&mut self) {
+        if let Some(grid) = &mut self.grid {
+            let _ = grid.pause();
+        }
+    }
 }
 
 impl<T: Transport> Run for Rank<T> {
-    fn base(&self) -> &Base {
-        self.runner.run().base()
-    }
-
-    fn base_mut(&mut self) -> &mut Base {
-        self.runner.run_mut().base_mut()
-    }
-
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         carried(plan, self.grid.as_deref())?;
         match &mut self.runner {
@@ -611,88 +605,41 @@ impl<T: Transport> Run for Rank<T> {
         }
     }
 
-    fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-        }
-        self.runner.run_mut().stage_weights(plan)
+    rank_run! {
+        mut
+        fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> { self.run_steps(steps, true) }
+        fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> { self.run_steps(steps, false) }
+        fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> { self.pause_grid(); self.runner.run_mut().stage_weights(plan) }
+        fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> { self.pause_grid(); self.runner.run_mut().open_host_kv(pages, page, by) }
+        fn launching(&mut self, how: Launching) { self.pause_grid(); self.runner.run_mut().launching(how); }
     }
 
-    fn upload_weight(
-        &mut self,
-        weight: u32,
-        slot: tessera_lower::Slot,
-        bytes: &[u8],
-    ) -> Result<(), Error> {
-        self.runner.run_mut().upload_weight(weight, slot, bytes)
+    forward_run! {
+        fn base(&self) -> &Base;
+        fn check_ready(&self) -> Result<(), Error>;
+        fn address(&self, slot: tessera_lower::Slot) -> Option<u64>;
+        fn dump(&self) -> Result<Vec<std::path::PathBuf>, Error>;
+        fn step_attrs(&self, step: usize) -> Option<tessera_gpukit::device::KernelAttrs>;
+        fn device(&self) -> String;
+        fn compiled(&self) -> (usize, usize);
+        fn platform(&self) -> Platform;
+        fn precision(&self) -> Precision;
     }
 
-    fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
-        self.runner.run_mut().download_kept_pages(p, g, dst)
-    }
-
-    fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
-        self.runner.run_mut().upload_kept_pages(p, g, src)
-    }
-
-    fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-        }
-        self.runner.run_mut().open_host_kv(pages, page, by)
-    }
-
-    fn move_kv_pages(&mut self, kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error> {
-        self.runner.run_mut().move_kv_pages(kind, pairs)
-    }
-
-    /// Runs these steps. Sums wait for every rank.
-    fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run_steps(steps, true)
-    }
-
-    /// Queues steps without trailing sync when using a device grid.
-    fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run_steps(steps, false)
-    }
-
-    fn check_ready(&self) -> Result<(), Error> {
-        self.runner.run().check_ready()
-    }
-
-    fn address(&self, slot: tessera_lower::Slot) -> Option<u64> {
-        self.runner.run().address(slot)
-    }
-
-    fn copy_from(
-        &mut self,
-        dst: tessera_lower::Slot,
-        dst_byte_off: usize,
-        src_addr: u64,
-        bytes: usize,
-    ) -> Result<(), Error> {
-        self.runner
-            .run_mut()
-            .copy_from(dst, dst_byte_off, src_addr, bytes)
-    }
-
-    fn launching(&mut self, how: Launching) {
-        if let Some(grid) = &mut self.grid {
-            let _ = grid.pause();
-        }
-        self.runner.run_mut().launching(how)
-    }
-
-    fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
-        self.runner.run_mut().persist(grid)
-    }
-
-    fn profiling(&mut self, on: bool) {
-        self.runner.run_mut().profiling(on)
-    }
-
-    fn take_profile(&mut self) -> Option<crate::Profile> {
-        self.runner.run_mut().take_profile()
+    forward_run! {
+        mut
+        fn base_mut(&mut self) -> &mut Base;
+        fn upload_weight(&mut self, weight: u32, slot: tessera_lower::Slot, bytes: &[u8]) -> Result<(), Error>;
+        fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error>;
+        fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error>;
+        fn move_kv_pages(&mut self, kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error>;
+        fn copy_from(&mut self, dst: tessera_lower::Slot, off: usize, src: u64, bytes: usize) -> Result<(), Error>;
+        fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error>;
+        fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error>;
+        fn profiling(&mut self, on: bool);
+        fn take_profile(&mut self) -> Option<crate::Profile>;
+        fn refresh(&mut self) -> Result<Vec<crate::Reload>, Error>;
+        fn marks(&mut self, step: usize) -> Result<Option<crate::Marks>, Error>;
     }
 
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
@@ -707,22 +654,6 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().repeat(step, times)
     }
 
-    fn refresh(&mut self) -> Result<Vec<crate::Reload>, Error> {
-        self.runner.run_mut().refresh()
-    }
-
-    fn dump(&self) -> Result<Vec<std::path::PathBuf>, Error> {
-        self.runner.run().dump()
-    }
-
-    fn marks(&mut self, step: usize) -> Result<Option<crate::Marks>, Error> {
-        self.runner.run_mut().marks(step)
-    }
-
-    fn step_attrs(&self, step: usize) -> Option<tessera_gpukit::device::KernelAttrs> {
-        self.runner.run().step_attrs(step)
-    }
-
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
         let has_cross = steps
             .clone()
@@ -731,21 +662,5 @@ impl<T: Transport> Run for Rank<T> {
             return self.runner.run_mut().clocked(steps);
         }
         self.submit(steps).map(|_| None)
-    }
-
-    fn device(&self) -> String {
-        self.runner.run().device()
-    }
-
-    fn compiled(&self) -> (usize, usize) {
-        self.runner.run().compiled()
-    }
-
-    fn platform(&self) -> Platform {
-        self.runner.run().platform()
-    }
-
-    fn precision(&self) -> Precision {
-        self.runner.run().precision()
     }
 }

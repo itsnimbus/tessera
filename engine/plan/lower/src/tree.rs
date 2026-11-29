@@ -11,7 +11,7 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
-pub use own::{kept_row_widths, sliding_ring};
+pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{

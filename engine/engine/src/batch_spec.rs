@@ -98,11 +98,12 @@ impl<'a> BatchCore<'a> {
         if paged && let Some(lanes) = target.lanes_mut() {
             lanes.reset();
         }
+        let slack = target.exact_tail_slack();
         let kept = paged
             .then(|| {
                 target
                     .lanes()
-                    .map(|l| Kept::paged(slots, max_ctx, l.pages(), l.page))
+                    .map(|l| Kept::paged(slots, max_ctx, l.pages(), l.page).with_slack(slack))
             })
             .flatten();
         let free = if kept.is_some() {
@@ -127,7 +128,8 @@ impl<'a> BatchCore<'a> {
             return false;
         }
         if self.kept.is_none() {
-            self.kept = Some(Kept::new(slots, self.max_ctx));
+            self.kept =
+                Some(Kept::new(slots, self.max_ctx).with_slack(self.target.exact_tail_slack()));
             self.free.clear();
         }
         true
@@ -158,21 +160,27 @@ impl<'a> BatchCore<'a> {
         }
     }
 
-    pub(crate) fn retire_exact(&mut self, slot: u32, history: Vec<u32>) {
+    pub(crate) fn retire_exact(
+        &mut self,
+        slot: u32,
+        history: Vec<u32>,
+        prompt_snap: Option<usize>,
+        written: usize,
+    ) {
         match &mut self.kept {
-            Some(kept) => kept.finish_exact(slot, history),
+            Some(kept) => kept.finish_exact_prompt(slot, history, prompt_snap, written),
             None => self.free.push(slot),
         }
     }
 
     /// Picks a slot for the front waiting request.
-    pub(crate) fn admit_front(
+    pub(crate) fn admit_front<T: Default>(
         &mut self,
         (gated, busy, charge): (bool, bool, bool),
-        pick: impl FnOnce(&mut Kept, &[u32]) -> Option<(u32, usize)>,
-    ) -> Option<(u32, usize)> {
+        pick: impl FnOnce(&mut Kept, &[u32]) -> Option<(u32, T)>,
+    ) -> Option<(u32, T)> {
         let Some(kept) = &mut self.kept else {
-            return self.free.pop().map(|slot| (slot, 0));
+            return self.free.pop().map(|slot| (slot, T::default()));
         };
         let (front, _) = self.waiting.front()?;
         let extra = if charge { front.tokens.len() } else { 0 };

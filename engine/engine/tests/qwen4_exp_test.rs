@@ -10,8 +10,8 @@ use std::io::Write;
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, program, stepper};
 use tessera_engine::{
-    Batch, Bf16, E4M3, Engine, Event, Fair, Penalties, PleConfig, PleRowFormat, PleStore, PleTable,
-    Request, Row, Settings, Speculate, Steps, Tensor,
+    Batch, BatchDFlash, Bf16, E4M3, Engine, Event, Fair, Penalties, PleConfig, PleRowFormat,
+    PleStore, PleTable, Prefix, Request, Row, Settings, Speculate, Steps, Tensor,
 };
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_run::testing::runs;
@@ -70,28 +70,20 @@ fn step_matches_forward() {
     let ple_flat = ref_ple.fill(&all_rows, all_rows.len()).unwrap();
     let ple_fwd = Tensor::f32(vec![2, ctx, 16], ple_flat.floats().unwrap().to_vec());
 
-    let mut toks = Vec::new();
-    toks.extend_from_slice(&seq0);
+    let (mut toks, mut pos) = (seq0.to_vec(), Vec::new());
     toks.extend_from_slice(&seq1);
-    let mut pos = Vec::new();
     for _ in 0..2 {
         pos.extend(0..ctx as u32);
     }
-    let fwd_out = tessera_interp::run(
-        &fwd,
-        &w,
-        0,
-        &[
-            Tensor::u32(vec![2, ctx], toks),
-            Tensor::u32(vec![2, ctx], pos),
-            ple_fwd,
-        ],
-    )
-    .unwrap();
+    let inputs = [
+        Tensor::u32(vec![2, ctx], toks),
+        Tensor::u32(vec![2, ctx], pos),
+        ple_fwd,
+    ];
+    let fwd_out = tessera_interp::run(&fwd, &w, 0, &inputs).unwrap();
     let ref_logits = fwd_out[0].floats().unwrap();
-    let vocab = 16usize;
     let argmax = |s: usize, t: usize| -> u32 {
-        let row = &ref_logits[(s * ctx + t) * vocab..(s * ctx + t + 1) * vocab];
+        let row = &ref_logits[(s * ctx + t) * 16..(s * ctx + t + 1) * 16];
         row.iter()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
@@ -99,47 +91,31 @@ fn step_matches_forward() {
             .0 as u32
     };
 
-    // Run stepper on host runner with chunked prefill and decode.
+    // Chunked prefill and decode parity.
     let mut engine = open_target(&step, &w, 16, &host_settings());
     engine.set_ple(PleStore::open(ple_cfg).unwrap());
-
-    // Chunk 1: 5 rows slot 0, 3 rows slot 1.
-    let mut chunk1 = Vec::new();
-    push_rows(&mut chunk1, 0, &seq0, 0..5);
-    push_rows(&mut chunk1, 1, &seq1, 0..3);
-    let out1 = engine.step(&chunk1).unwrap();
-    for (t, &got) in out1[..5].iter().enumerate() {
-        assert_eq!(got, argmax(0, t), "slot 0 chunk1 pos {t}");
+    let mut check = |spans: &[(u32, &[u32], std::ops::Range<usize>)]| {
+        let mut rows = Vec::new();
+        for &(s, seq, ref r) in spans {
+            push_rows(&mut rows, s, seq, r.clone());
+        }
+        let out = engine.step(&rows).unwrap();
+        let mut at = 0;
+        for &(s, _, ref r) in spans {
+            for t in r.clone() {
+                assert_eq!(out[at], argmax(s as usize, t));
+                at += 1;
+            }
+        }
+    };
+    check(&[(0, &seq0, 0..5), (1, &seq1, 0..3)]);
+    check(&[(0, &seq0, 5..9), (1, &seq1, 3..ctx)]);
+    for t in 9..ctx {
+        check(&[(0, &seq0, t..t + 1)]);
     }
-    for (t, &got) in out1[5..8].iter().enumerate() {
-        assert_eq!(got, argmax(1, t), "slot 1 chunk1 pos {t}");
-    }
-
-    // Chunk 2: remaining tokens interleaved (non-power-of-two batch!).
-    let mut chunk2 = Vec::new();
-    push_rows(&mut chunk2, 0, &seq0, 5..9);
-    push_rows(&mut chunk2, 1, &seq1, 3..ctx);
-    let out2 = engine.step(&chunk2).unwrap();
-    for (i, &got) in out2[..4].iter().enumerate() {
-        assert_eq!(got, argmax(0, 5 + i), "slot 0 chunk2 pos {}", 5 + i);
-    }
-    for (i, &got) in out2[4..].iter().enumerate() {
-        assert_eq!(got, argmax(1, 3 + i), "slot 1 chunk2 pos {}", 3 + i);
-    }
-
-    // Single-token decode exercising dilated conv and EOS reset.
-    for (i, &token) in seq0[9..ctx].iter().enumerate() {
-        let t = 9 + i;
-        let got = engine.step(&[row(0, token, t as u32)]).unwrap();
-        assert_eq!(got[0], argmax(0, t), "slot 0 decode pos {t}");
-    }
-
-    // Slot reset at position zero matches reference.
     let mut reset_rows = Vec::new();
     push_rows(&mut reset_rows, 0, &seq0, 0..ctx);
-    let got_reset = engine.last(&reset_rows).unwrap();
-    assert_eq!(got_reset[0], argmax(0, ctx - 1), "slot 0 reset parity");
-
+    assert_eq!(engine.last(&reset_rows).unwrap()[0], argmax(0, ctx - 1));
     let _ = std::fs::remove_file(ple_path);
 }
 
@@ -164,29 +140,19 @@ fn ple_slot_reuse() {
         raw.push(E4M3::from((r % 16) as f32 * 0.25).0);
     }
     std::fs::write(&fp8_path, &raw).unwrap();
-    let fp8_cfg = PleConfig::single(
-        PleTable {
-            path: fp8_path.clone(),
-            data_offset: 32,
-            format: PleRowFormat::Fp8(0.5),
-            multipliers: vec![100003, 200003, 300007],
-            offsets: (0..16).map(|h| h * 8).collect(),
-            vocab_sizes: vec![8; 16],
-            token_map: None,
-        },
-        15,
-        1,
-        32,
-    );
-    let mut store = PleStore::open(fp8_cfg).unwrap();
-    let mut ids = [0u64; 16];
+    let (_, mut fp8_cfg) = make_ple_table();
+    let t = &mut fp8_cfg.tables[0];
+    (t.path, t.data_offset, t.format) = (fp8_path.clone(), 32, PleRowFormat::Fp8(0.5));
+    let (mut store, mut ids) = (PleStore::open(fp8_cfg).unwrap(), [0u64; 16]);
     store.hash_token(&[5], &mut ids);
-    let out = store.fill(&[row(0, 5, 0)], 1).unwrap();
     let expected: Vec<f32> = ids
         .iter()
         .map(|&id| f32::from(E4M3(raw[32 + id as usize])) * 0.5)
         .collect();
-    assert_eq!(out.floats().unwrap(), expected);
+    assert_eq!(
+        store.fill(&[row(0, 5, 0)], 1).unwrap().floats().unwrap(),
+        expected
+    );
     let _ = std::fs::remove_file(fp8_path);
 }
 
@@ -197,22 +163,20 @@ fn ple_hash_orders() {
     cfg.tables[0].multipliers = vec![3, 5, 7, 11];
     cfg.tables[0].offsets = vec![0, 10, 20, 30, 40, 50];
     cfg.tables[0].vocab_sizes = vec![7, 9, 7, 9, 7, 9];
-    let store = PleStore::open(cfg).unwrap();
-    // The 4-gram reaches back to the EOS.
     let mut ids = [0u64; 6];
-    store.hash_token(&[15, 4, 6, 8], &mut ids);
-    let two = (8 * 3) ^ (6 * 5);
-    let three = two ^ (4 * 7);
-    let four = three ^ (15 * 11);
+    PleStore::open(cfg)
+        .unwrap()
+        .hash_token(&[15, 4, 6, 8], &mut ids);
+    // The 4-gram reaches back to the EOS.
+    let (two, sizes) = ((8 * 3) ^ (6 * 5), [7, 9, 7, 9, 7, 9]);
+    let (three, four) = (two ^ (4 * 7), two ^ (4 * 7) ^ (15 * 11));
     let want = [two, two, three, three, four, four].map(|m: i64| m as u64);
     let got: Vec<u64> = (0..6)
         .map(|h| ids[h] - [0, 10, 20, 30, 40, 50][h])
         .collect();
-    let sizes = [7, 9, 7, 9, 7, 9];
     assert_eq!(got, (0..6).map(|h| want[h] % sizes[h]).collect::<Vec<_>>());
     let mut uneven = base;
-    uneven.tables[0].offsets = vec![0; 5];
-    uneven.tables[0].vocab_sizes = vec![1; 5];
+    (uneven.tables[0].offsets, uneven.tables[0].vocab_sizes) = (vec![0; 5], vec![1; 5]);
     assert!(PleStore::open(uneven).is_err());
 }
 
@@ -255,12 +219,17 @@ fn ranks_feed_ple() {
     follower.join().unwrap();
 }
 
-/// The events of one answer.
-fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
+/// The events of one answer with `n` max tokens.
+fn answer_n(batch: &mut Batch, tokens: Vec<u32>, n: usize) -> Vec<Event> {
     let (events, taken) = std::sync::mpsc::channel();
-    batch.submit(req(&tokens, 3), Box::new(move |e| events.send(e).is_ok()));
+    batch.submit(req(&tokens, n), Box::new(move |e| events.send(e).is_ok()));
     while batch.step().unwrap() {}
     taken.try_iter().collect()
+}
+
+/// The events of one answer.
+fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
+    answer_n(batch, tokens, 3)
 }
 
 /// Stateful prompts never resume from kept rows.
@@ -281,53 +250,119 @@ fn stateful_skips_no_prefix() {
     assert_eq!(collect_ids(&events), collect_ids(&want));
 }
 
-/// Stateful sconv+SWA models adopt exact-tail slots in place.
+/// Stateful sconv+SWA models reuse exact tails and prompt snapshots.
 #[test]
 fn exact_tail_reuses() {
+    use tessera_graph::{DimName, Size};
     use tessera_lower::kept as layout;
     use tessera_models::inkling2::{self, Plain};
-    let c = inkling2::Config::small();
-    let g = inkling2::stepper::<Plain>(&c);
-    let w = float_weights(&g, 41);
-    let settings = host_settings();
-    let layouts: [&'static dyn layout::Layout; 2] = [layout::DENSE, &layout::PAGED16];
-    for kept in layouts {
+    let mut c = inkling2::Config::small();
+    c.stack.max_context = 24;
+    let spec = TargetSpec {
+        vocab: c.stack.vocab,
+        hidden: c.stack.hidden,
+        layers: c.n_virtual_layers() as u64,
+        tied: false,
+    };
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 24);
+    c.stack.taps = d_cfg.tap_layers();
+    let mut g = inkling2::stepper::<Plain>(&c);
+    // Clamp Rows to 4: ring 8, slack 4.
+    g.dims
+        .iter_mut()
+        .find(|d| d.name == DimName::Rows)
+        .unwrap()
+        .size = Size::Bounded(4);
+    let d_graph = dflash::stepper::<()>(&d_cfg);
+    let (w, dw, settings) = (
+        float_weights(&g, 41),
+        weights(&d_graph, &mut Noise(53)),
+        host_settings(),
+    );
+    let base = vec![1u32, 3, 5, 2, 7];
+    for kept in [
+        layout::DENSE,
+        &layout::PAGED16 as &'static dyn layout::Layout,
+    ] {
         let recipe = tessera_engine::Recipe {
             kept,
             ..tessera_engine::Recipe::default()
         };
         let open = || {
-            let mut e = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
+            let mut e = Engine::open(g.clone(), 24, &recipe, &settings).unwrap();
             e.load(&w).unwrap();
             e
         };
+        let fresh = |t: Vec<u32>, n| {
+            collect_ids(&answer_n(
+                &mut Batch::new(&mut open(), Box::new(Fair)),
+                t,
+                n,
+            ))
+        };
         let mut engine = open();
-        assert!(engine.stateful() && engine.exact_tail_reusable());
+        assert!(
+            engine.stateful() && engine.exact_tail_reusable() && engine.exact_tail_slack() == 4
+        );
         let mut batch = Batch::new(&mut engine, Box::new(Fair));
         batch.reuse();
-        let base = vec![1u32, 3, 5, 2, 7];
         let first = collect_ids(&answer(&mut batch, base.clone()));
-        let fed_len = base.len() + first.len() - 1;
-        let mut longer = [&base[..], &first[..]].concat();
-        longer.push(9);
-        let events = answer(&mut batch, longer.clone());
+        let longer = [&base[..], &first[..], &[9]].concat();
+        let ev = answer(&mut batch, longer.clone());
+        let fed = base.len() + first.len() - 1;
+        assert!(ev.iter().any(|e| matches!(e, Event::Kept(k) if *k == fed)));
+        assert_eq!(collect_ids(&ev), fresh(longer.clone(), 3));
+        // Reply divergence within ring slack hits prompt boundary.
+        let mut alt = [&longer[..], &collect_ids(&ev)[..]].concat();
+        alt[longer.len()] = (alt[longer.len()] + 1) % 50 + 1;
+        let snap = answer(&mut batch, alt.clone());
         assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, Event::Kept(k) if *k == fed_len))
+            snap.iter()
+                .any(|e| matches!(e, Event::Kept(k) if *k == longer.len()))
         );
-        assert_eq!(batch.totals().unwrap().hits, 1);
-        let want = answer(&mut Batch::new(&mut open(), Box::new(Fair)), longer);
-        assert_eq!(collect_ids(&events), collect_ids(&want));
-
-        // Modified prefix safely misses without corrupting output.
-        let mut diverged = base.clone();
-        diverged[2] = 11;
-        let miss = answer(&mut batch, diverged.clone());
+        assert_eq!(batch.totals().unwrap().hits, 2);
+        assert_eq!(collect_ids(&snap), fresh(alt, 3));
+        // Exceeding ring slack misses safely with exact parity.
+        let _ = answer_n(&mut batch, base.clone(), 8);
+        let over = [&base[..], &[13]].concat();
+        let miss = answer(&mut batch, over.clone());
         assert!(!miss.iter().any(|e| matches!(e, Event::Kept(_))));
-        assert_eq!(batch.totals().unwrap().hits, 1);
-        let want2 = answer(&mut Batch::new(&mut open(), Box::new(Fair)), diverged);
-        assert_eq!(collect_ids(&miss), collect_ids(&want2));
+        assert_eq!(collect_ids(&miss), fresh(over, 3));
+        // Guided forced prefix snapshots at prompt + forced length.
+        let mut g_req = req(&base, 5);
+        g_req.guide = Some(Box::new(Prefix(vec![8, 10])));
+        let (tx, rx) = std::sync::mpsc::channel();
+        batch.submit(g_req, Box::new(move |e| tx.send(e).is_ok()));
+        while batch.step().unwrap() {}
+        let g_out = collect_ids(&rx.try_iter().collect::<Vec<_>>());
+        let g_alt = [&base[..], &[8, 10, (g_out[2] + 1) % 50 + 1]].concat();
+        let g_hit = answer(&mut batch, g_alt.clone());
+        assert!(
+            g_hit
+                .iter()
+                .any(|e| matches!(e, Event::Kept(k) if *k == base.len() + 2))
+        );
+        assert_eq!(collect_ids(&g_hit), fresh(g_alt, 3));
+        // DFlash batch reuses prompt boundary on reply divergence.
+        let (mut tgt, mut dr) = (open(), open_drafter(&d_graph, &dw, 24, 4, 0, &settings));
+        let mut df = BatchDFlash::new(&mut tgt, &mut dr).unwrap();
+        df.reuse();
+        let run_df = |b: &mut BatchDFlash, t: Vec<u32>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            b.submit(req(&t, 3), Box::new(move |e| tx.send(e).is_ok()));
+            while b.step().unwrap() {}
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let d0 = collect_ids(&run_df(&mut df, base.clone()));
+        let mut d_alt = [&base[..], &d0[..]].concat();
+        d_alt[base.len()] = (d_alt[base.len()] + 1) % 50 + 1;
+        let d_hit = run_df(&mut df, d_alt.clone());
+        assert!(
+            d_hit
+                .iter()
+                .any(|e| matches!(e, Event::Kept(k) if *k == base.len()))
+        );
+        assert_eq!(collect_ids(&d_hit), fresh(d_alt, 3));
     }
 }
 

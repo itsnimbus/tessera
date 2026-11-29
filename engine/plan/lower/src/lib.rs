@@ -54,7 +54,9 @@ pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Zone, ZoneKind};
 pub use tessera_work::{Load, Ops};
-pub use tree::{RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring};
+pub use tree::{
+    RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack,
+};
 
 use tessera_graph::{DimName, Graph};
 

@@ -169,6 +169,14 @@ pub trait Hooks {
     fn exact_tail_reusable(&self) -> bool {
         false
     }
+    /// Max tokens past a boundary before sliding rings wrap.
+    fn exact_tail_slack(&self) -> usize {
+        usize::MAX
+    }
+    /// Saves (`save`) or restores `slot`'s recurrent kept state.
+    fn copy_state(&mut self, _slot: u32, _save: bool) -> Result<bool, Error> {
+        Ok(false)
+    }
     /// Floats per tapped row, if the full entry emits taps.
     fn tap_width(&self) -> Option<usize>;
     /// Floats per tapped row, if drafts may rewind slots.

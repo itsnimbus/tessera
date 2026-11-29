@@ -182,6 +182,8 @@ pub struct Engine {
     stateful: bool,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
+    /// Max tokens past a boundary before sliding rings wrap.
+    ring_slack: usize,
     /// Pending verify awaiting commit, if any.
     verified: Option<target::Verified>,
     /// Takes each finished profile in place of printing it.
@@ -406,6 +408,7 @@ impl Engine {
         let taps = width(&graph, full, Role::Taps);
         let vocab = width(&graph, full, Role::Logits);
         let ring_chunk = schedule::ring_chunk(&graph);
+        let ring_slack = tessera_lower::sliding_ring_slack(&graph);
         let stateful = graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk > 0;
         let (owned, used_attn) = match place {
             Some(_) if settings.own_rows > 0 => stage_owned(
@@ -454,6 +457,7 @@ impl Engine {
             pending_copies: Vec::new(),
             stateful,
             ring_chunk,
+            ring_slack,
             verified: None,
             profiled: None,
         })
