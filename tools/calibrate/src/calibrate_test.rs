@@ -73,6 +73,7 @@ fn grid_reaches_rules() {
         "picked_bf16",
         "rocm_gemv",
         "rocm_mm",
+        "rocm_argmax",
         "rocm_trellis_mma",
         "rocm_picked_trellis",
         "flash_packed_cuda",
