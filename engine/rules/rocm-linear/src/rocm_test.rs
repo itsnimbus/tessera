@@ -159,30 +159,28 @@ fn rocm_sources_list_entries() {
         "rocm_gemv_bf16_narrow4",
         "rocm_gemv_int4",
         "rocm_gemv_mxfp8",
-        "rocm_mm_bf16_mv2",
-        "rocm_mm_bf16_mv2_sk",
-        "rocm_mm_bf16_mv3",
-        "rocm_mm_bf16_mv3_sk",
-        "rocm_mm_bf16_mv4",
-        "rocm_mm_bf16_mv4_sk",
-        "rocm_mm_bf16_mv8",
-        "rocm_mm_bf16_mv8_sk",
-        "rocm_mm_bf16_r16",
-        "rocm_mm_bf16_r64",
-        "rocm_mm_bf16_r128",
-        "rocm_mm_int4_r16",
-        "rocm_mm_int4_r64",
-        "rocm_mm_int4_r128",
-        "rocm_mm_mxfp8_r16",
-        "rocm_mm_mxfp8_r64",
-        "rocm_mm_mxfp8_r128",
         "rocm_mm_reduce",
     ] {
         assert!(lin.contains(entry), "missing {entry}");
     }
+    for m in [2, 3, 4, 8] {
+        for s in ["", "_sk"] {
+            assert!(lin.contains(&format!("rocm_mm_bf16_mv{m}{s}")));
+        }
+    }
+    for kind in ["bf16", "int4", "mxfp8"] {
+        for r in [16, 64, 128] {
+            assert!(lin.contains(&format!("rocm_mm_{kind}_r{r}")));
+        }
+    }
     let moe = rocm_moe_source();
-    for entry in ["rocm_pick_pmcgx_t", "rocm_pick_gen"] {
+    for entry in ["rocm_pick_pmcgx_t", "rocm_pick_gen", "rocm_pick_group"] {
         assert!(moe.contains(entry), "missing {entry}");
+    }
+    for bm in [16, 32, 64] {
+        for kind in ["pmcgx", "gen"] {
+            assert!(moe.contains(&format!("rocm_pick_pf{bm}_{kind}")));
+        }
     }
 }
 
@@ -468,7 +466,7 @@ fn rocm_rdna3_selection() {
         assert!(p64.steps[0].kernel.name().starts_with(mm_prefix));
     }
 
-    // Picked trellis MoE (uniform k2/k3/k4 and mixed pmcgx, signs_out).
+    // Picked trellis MoE decode and grouped WMMA prefill selection.
     for (fname, dims, turned, repeat, post) in [
         (
             "trellis_mix_pmcgx",
@@ -486,12 +484,18 @@ fn rocm_rdna3_selection() {
         let dev = Device::default()
             .on(rdna.clone())
             .pinned(Pins::default().pin("w", named(fname).unwrap()));
-        for m in [1u64, 4] {
+        for (m, want) in [
+            (1u64, "rocm_picked_trellis"),
+            (4, "rocm_picked_trellis"),
+            (32, "rocm_picked_pf"),
+            (256, "rocm_picked_pf"),
+            (600, "rocm_picked_pf"),
+        ] {
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             assert!(
-                names.iter().any(|n| n.starts_with("rocm_picked_trellis")),
-                "{fname} m={m} got {names:?}"
+                names.iter().any(|n| n.starts_with(want)),
+                "{fname} m={m} want {want}, got {names:?}"
             );
             assert!(
                 !names.iter().any(|n| n.starts_with("picked")),
@@ -881,22 +885,24 @@ fn rocm_gpu_parity() {
         }
     }
 
-    // Picked trellis MoE: uniform k2/k3/k4, TrellisMix, signs_out, SwiGLU.
+    // Picked trellis decode and grouped WMMA prefill (BM=16, 32, 64).
     let mix_w = [2u32, 3, 4, 3, 2, 4, 3, 4];
+    let mix = Some(&mix_w[..]);
     for (fname, widths, opts, m) in [
         ("trellis_k2_pmcgx", None, (true, true, 0u32, 1u32), 1u64),
         ("trellis_k3_pmcgx", None, (true, false, 1, 2), 4),
         ("trellis_k4_pmcgx", None, (true, true, 2, 1), 1),
         ("trellis_k3_pmcgx", None, (false, true, 0, 1), 4),
         ("trellis_k3_mul1", None, (true, true, 0, 1), 1),
-        ("trellis_mix_pmcgx", Some(&mix_w[..]), (true, true, 0, 1), 1),
-        (
-            "trellis_mix_pmcgx",
-            Some(&mix_w[..]),
-            (true, false, 1, 2),
-            4,
-        ),
-        ("trellis_mix_pmcgx", Some(&mix_w[..]), (true, true, 2, 1), 4),
+        ("trellis_mix_pmcgx", mix, (true, true, 0, 1), 1),
+        ("trellis_mix_pmcgx", mix, (true, false, 1, 2), 4),
+        ("trellis_mix_pmcgx", mix, (true, true, 2, 1), 4),
+        ("trellis_k3_pmcgx", None, (true, true, 0, 1), 16),
+        ("trellis_k4_pmcgx", None, (true, false, 1, 2), 32),
+        ("trellis_k2_pmcgx", None, (false, true, 0, 1), 32),
+        ("trellis_mix_pmcgx", mix, (true, true, 0, 1), 16),
+        ("trellis_mix_pmcgx", mix, (true, false, 1, 2), 32),
+        ("trellis_mix_pmcgx", mix, (true, true, 2, 1), 65),
     ] {
         check_picked_trellis(fname, widths, [8, 4, 256, 256], opts, m, &mut env);
     }
@@ -967,8 +973,13 @@ fn check_picked_trellis(
         .pinned(Pins::default().pin("w", form));
     let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    let want_prefix = if ms * top_k >= 64 && ms * top_k >= experts * 2 {
+        "rocm_picked_pf"
+    } else {
+        "rocm_picked_trellis"
+    };
     assert!(
-        names.iter().any(|n| n.starts_with("rocm_picked_trellis")),
+        names.iter().any(|n| n.starts_with(want_prefix)),
         "{fname} m={m} picked {names:?}"
     );
     let mut runner = open(plan, env.settings).unwrap();
