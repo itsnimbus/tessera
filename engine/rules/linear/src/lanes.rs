@@ -141,7 +141,7 @@ fn lanes_load(k: &Lanes, _: usize) -> Option<Load> {
     Some(Load {
         threads: n * LANES,
         group: 256,
-        trips: (depth / (LANES * WIDE as usize * loads)) as f64,
+        trips: depth.div_ceil(LANES * WIDE as usize * loads) as f64,
         trip: k.tree().trip(),
         reads: k.product.read_bytes(),
         written: out_form.bytes(m * n) as f64,

@@ -1,28 +1,7 @@
-use crate::known::{generic, known, m3_pro, m4};
+use crate::known::{generic, known, m3_pro, m4, strix_halo};
 use crate::nvidia::gb10;
 use crate::{Chip, Fit, Limit, Pool, Tag};
 use tessera_work::{Load, Ops};
-
-/// The Radeon 8060S of a Ryzen AI Max, through ROCm.
-fn strix_halo() -> Pool {
-    let fit = Fit {
-        floor: 7.4e-6,
-        spawn: 6e-12,
-        step: 1.0e-8,
-        curve: 2.4e-8,
-        rate: 2.0e12,
-        wait: 3.35e-7,
-        near: 4.3e-8,
-        cache: 4e6,
-        cached: 3.24e11,
-        read: 2.23e11,
-        scan: 1.19e11,
-        write: 2.04e11,
-        tile: 1.5e13,
-        ..Fit::default()
-    };
-    fit.pool("rocm Radeon 8060S")
-}
 
 /// One-instruction e4m3 costs a chip fewer ops.
 #[test]
@@ -144,6 +123,14 @@ fn known_chips_stream() {
     assert_eq!(known("cuda NVIDIA GB10").unwrap().name(), gb10().name);
     assert_eq!(known("metal Apple M3 Pro").unwrap().name(), m3_pro().name);
     assert_eq!(known("metal Apple M4").unwrap().name(), m4().name);
+    assert_eq!(
+        known("rocm Radeon 8060S").unwrap().name(),
+        strix_halo().name
+    );
+    assert_eq!(
+        known("rocm Radeon 8060S Graphics").unwrap().name(),
+        "rocm Radeon 8060S Graphics"
+    );
     assert!(generic("metal", "metal Apple M4 Pro", 20, 2.73e11, 32768).is_some());
     assert!(known("rocm HIP device 0").is_none());
     let gpu = generic("cuda", "cuda Test", 188, 1.79e12, 48 * 1024).unwrap();
@@ -151,7 +138,12 @@ fn known_chips_stream() {
     let wide = gpu.estimate(&stream(512e6, 188 * 1536));
     assert_eq!(wide.limit, Limit::Read);
     assert!(wide.seconds < gb10().estimate(&stream(512e6, 48 * 1536)).seconds);
-    assert!(generic("rocm", "rocm Test", 40, 2.5e11, 64 * 1024).is_some());
+    let rocm = generic("rocm", "rocm Test", 40, 2.56e11, 64 * 1024).unwrap();
+    let rocm_empty = rocm.estimate(&Load {
+        threads: 1,
+        ..Load::default()
+    });
+    assert!(rocm_empty.seconds > 7e-6, "rocm floor: {rocm_empty:?}");
     assert!(generic("cuda", "cuda Zero", 0, 1e12, 48 * 1024).is_none());
     assert!(generic("cuda", "cuda Zero", 48, 0.0, 48 * 1024).is_none());
     assert!(generic("cpu", "cpu", 8, 1e11, 0).is_none());
