@@ -166,11 +166,10 @@ fn rocm_sources_list_entries() {
     }
     for r in [16, 32, 64, 128] {
         assert!(lin.contains(&format!("rocm_mm_bf16_r{r}")));
+        assert!(lin.contains(&format!("rocm_mm_int4_r{r}")));
     }
-    for kind in ["int4", "mxfp8"] {
-        for r in [16, 64, 128] {
-            assert!(lin.contains(&format!("rocm_mm_{kind}_r{r}")));
-        }
+    for r in [16, 64, 128] {
+        assert!(lin.contains(&format!("rocm_mm_mxfp8_r{r}")));
     }
     let moe = rocm_moe_source();
     for k in "pmcgx_t gen grp_pmcgx_t grp_gen group prep reduce".split(' ') {

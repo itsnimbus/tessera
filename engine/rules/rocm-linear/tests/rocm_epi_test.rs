@@ -127,9 +127,9 @@ fn rocm_epi_selection() {
     // Verify high-occupancy grid sizing on Inkling-2 decode shapes.
     let rows = [Dim::bounded(Rows, 2048)];
     for (k, n, m, want_entry, want_across) in [
-        (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r2", 512usize),
-        (3072, 2304, 1, "rocm_gemv_bf16_r4", 576),
-        (2304, 3072, 1, "rocm_gemv_bf16_r4", 768),
+        (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r4", 512usize),
+        (3072, 2304, 1, "rocm_gemv_bf16_r4", 1152),
+        (2304, 3072, 1, "rocm_gemv_bf16_r4", 1536),
         (2304, 201024, 1, "rocm_gemv_bf16", 12564),
         (2304, 128, 1, "rocm_gemv_bf16_narrow", 128),
         (3072, 2304, 4, "rocm_mm_bf16_mv4", 576),
@@ -272,6 +272,25 @@ fn rocm_bf16_wmma_selection() {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         assert_eq!(names[0], want, "k={k} n={n} m={m} got {names:?}");
+    }
+    let int4 = tessera_lower::form::named("int4_g32").unwrap();
+    let int4_dev = dev.pinned(Pins::default().pin("w", int4));
+    for (k, n, m, want_entry) in [
+        (2304u64, 2304u64, 1u64, "rocm_gemv_int4"),
+        (2304, 2304, 8, "rocm_mm_int4_r16_sk"),
+        (2304, 3072, 32, "rocm_mm_int4_r32_sk"),
+        (2304, 200058, 32, "rocm_mm_int4_r32"),
+    ] {
+        let g = if m == 1 {
+            epi_graph(k, n, Act::Sigmoid, true)
+        } else {
+            linear(&rows, k, n)
+        };
+        let plan = lower(&g, 0, &[(Rows, m)], &int4_dev).unwrap();
+        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+            panic!("expected fixed source for int4 {k}x{n} m={m}");
+        };
+        assert_eq!(entry, want_entry, "int4 k={k} n={n} m={m}");
     }
 }
 
