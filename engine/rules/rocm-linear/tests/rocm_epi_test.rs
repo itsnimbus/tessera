@@ -125,14 +125,13 @@ fn rocm_epi_selection() {
     check_select(&dev, 64, 2304, 64, Act::Tanh, false, "rocm_mm_bf16");
 }
 
-#[test]
-fn rocm_epi_gpu_parity() {
+fn rocm_gpu_dev() -> Option<(Settings, Device)> {
     if picked() != Some(Backend::Rocm) {
-        return;
+        return None;
     }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)) else {
-        return;
-    };
+    let settings = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Rocm))?;
     let rows = [Dim::bounded(Rows, 2048)];
     let probe = lower(
         &linear(&rows, 64, 64),
@@ -145,13 +144,53 @@ fn rocm_epi_gpu_parity() {
     let dev = Device::default()
         .on(platform)
         .pinned(Pins::default().pin("w", BF16_FORM));
-    let mut rng = Noise(0xE110_516A);
+    Some((settings, dev))
+}
 
+fn check_bf16_parity(
+    gpu: &(Settings, Device),
+    g: &Graph,
+    dims: [usize; 3],
+    opts: (f32, bool, &str, f32),
+    rng: &mut Noise,
+) {
+    let (settings, dev) = gpu;
+    let [k, n, ms] = dims;
+    let (scale, mul_other, want, min_cos) = opts;
+    let plan = lower(g, 0, &[(Rows, ms as u64)], dev).unwrap();
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(names[0].starts_with(want), "got {names:?}");
+    let raw_w: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.25).collect();
+    let rt_w = BF16_FORM.roundtrip(&raw_w);
+    let w_t = Tensor::f32(vec![n, k], rt_w.clone());
+    let x_v: Vec<f32> = (0..ms * k).map(|_| rng.draw() * 0.5 * scale).collect();
+    let mut inputs = vec![Tensor::f32(vec![ms, k], x_v)];
+    if mul_other {
+        let o_v: Vec<f32> = (0..ms * n).map(|_| rng.draw() * 0.5).collect();
+        inputs.push(Tensor::f32(vec![ms, n], o_v));
+    }
+    let want_y = run(g, &[w_t], 0, &inputs).unwrap();
+    let mut runner = open(plan, settings).unwrap();
+    runner
+        .load_weight(0, &Weight::Packed(BF16_FORM, BF16_FORM.pack(&rt_w)))
+        .unwrap();
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let got_y = runner.run(&views).unwrap().remove(0);
+    let cos = cosine_f32(got_y.floats().unwrap(), want_y[0].floats().unwrap());
+    assert!(cos >= min_cos, "dims={dims:?} scale={scale}: cos={cos}");
+}
+
+#[test]
+fn rocm_epi_gpu_parity() {
+    let Some(gpu) = rocm_gpu_dev() else {
+        return;
+    };
+    let mut rng = Noise(0xE110_516A);
     for (k, n, m, act, mul_other, want) in [
         (
             2304usize,
             3072usize,
-            1u64,
+            1usize,
             Act::Sigmoid,
             true,
             "rocm_gemv_bf16",
@@ -171,31 +210,63 @@ fn rocm_epi_gpu_parity() {
         (64, 256, 64, Act::Tanh, false, "rocm_mm_bf16"),
     ] {
         let g = epi_graph(k as u64, n as u64, act, mul_other);
+        check_bf16_parity(
+            &gpu,
+            &g,
+            [k, n, m],
+            (1.0, mul_other, want, 0.99999),
+            &mut rng,
+        );
+    }
+}
+
+#[test]
+fn rocm_bf16_wmma_selection() {
+    let dev = rdna3_dev();
+    let rows = [Dim::bounded(Rows, 2048)];
+    for (k, n, m, want) in [
+        (48u64, 128u64, 16u64, "rocm_mm_bf16"),
+        (2304, 128, 16, "rocm_mm_bf16_sk"),
+        (2304, 3072, 16, "rocm_mm_bf16"),
+        (2304, 3072, 64, "rocm_mm_bf16"),
+        (2304, 3072, 256, "rocm_mm_bf16"),
+        (2304, 201024, 128, "rocm_mm_bf16"),
+    ] {
+        let g = linear(&rows, k, n);
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(names[0].starts_with(want), "got {names:?}");
-        let raw_w: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.25).collect();
-        let rt_w = BF16_FORM.roundtrip(&raw_w);
-        let w_t = Tensor::f32(vec![n, k], rt_w.clone());
-        let ms = m as usize;
-        let x_v: Vec<f32> = (0..ms * k).map(|_| rng.draw() * 0.5).collect();
-        let x_t = Tensor::f32(vec![ms, k], x_v);
-        let mut inputs = vec![x_t];
-        if mul_other {
-            let o_v: Vec<f32> = (0..ms * n).map(|_| rng.draw() * 0.5).collect();
-            inputs.push(Tensor::f32(vec![ms, n], o_v));
-        }
-        let want_y = run(&g, &[w_t], 0, &inputs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        runner
-            .load_weight(0, &Weight::Packed(BF16_FORM, BF16_FORM.pack(&rt_w)))
-            .unwrap();
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got_y = runner.run(&views).unwrap().remove(0);
-        let cos = cosine_f32(got_y.floats().unwrap(), want_y[0].floats().unwrap());
-        assert!(
-            cos >= 0.99999,
-            "k={k} n={n} m={m} act={act:?} mul={mul_other}: cos={cos}"
+        assert_eq!(names[0], want, "k={k} n={n} m={m} got {names:?}");
+    }
+}
+
+#[test]
+fn rocm_bf16_wmma_parity() {
+    let Some(gpu) = rocm_gpu_dev() else {
+        return;
+    };
+    let rows = [Dim::bounded(Rows, 2048)];
+    let mut rng = Noise(0xBF16_77AA);
+    for (k, n, m, scale, gated) in [
+        (48usize, 100usize, 16usize, 1.0f32, false),
+        (2304, 128, 16, 1.0, false),
+        (256, 300, 47, 1.0, false),
+        (2304, 128, 64, 1.0, false),
+        (512, 512, 192, 1.0, false),
+        (256, 512, 128, 1.0e5, false),
+        (256, 512, 64, 1.0, true),
+        (256, 512, 192, 1.0, true),
+    ] {
+        let g = if gated {
+            epi_graph(k as u64, n as u64, Act::Sigmoid, true)
+        } else {
+            linear(&rows, k as u64, n as u64)
+        };
+        check_bf16_parity(
+            &gpu,
+            &g,
+            [k, n, m],
+            (scale, gated, "rocm_mm_bf16", 0.99995),
+            &mut rng,
         );
     }
 }

@@ -340,10 +340,13 @@ impl RocmMmForm {
     }
 
     fn smem(self, bm: usize) -> usize {
-        match bm {
-            16 => 10 * 1024,
-            64 => 12 * 1024,
-            _ => 22 * 1024,
+        match (self, bm) {
+            (RocmMmForm::Bf16, 16) => 10 * 1024,
+            (RocmMmForm::Bf16, 64) => 16 * 1024,
+            (RocmMmForm::Bf16, _) => 32 * 1024,
+            (_, 16) => 10 * 1024,
+            (_, 64) => 12 * 1024,
+            (_, _) => 22 * 1024,
         }
     }
 }
