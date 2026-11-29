@@ -38,10 +38,13 @@ struct SunkSpec {
 
 impl SunkSpec {
     fn smem(&self) -> usize {
-        let kv = (BK * (self.m.width + 8) + self.m.width * BK) * 2;
-        let rel = (WARPS * 16 * 48) * 4;
+        let q = BQ * (self.m.width + 8) * 2;
+        let k_stage = (BK * (self.m.width + 8) + (BQ + BK) * 16) * 2;
+        let rb_stage = (WARPS * 16 * 48) * 4;
+        let v_stage = self.m.width * BK * 2;
+        let stage = k_stage.max(rb_stage).max(v_stage);
         let meta = (BQ * 4) * 4;
-        kv + rel + meta
+        q + stage + meta
     }
 }
 
