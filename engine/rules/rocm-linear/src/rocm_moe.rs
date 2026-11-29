@@ -9,8 +9,8 @@ use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
-const ROCM_SMEM: usize = 17 * 1024;
-const MAX_GROUP_EXPERTS: usize = 2047;
+pub(crate) const ROCM_SMEM: usize = 17 * 1024;
+pub(crate) const MAX_GROUP_EXPERTS: usize = 2047;
 const GROUP_SMEM: usize = (MAX_GROUP_EXPERTS + 1) * 2 * 4;
 const ROCM_MOE: &str = include_str!("rocm_moe.cu");
 
@@ -19,19 +19,19 @@ pub(crate) fn rocm_moe_source() -> &'static str {
     ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_moe.kernel", ROCM_MOE))
 }
 
-fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
+pub(crate) fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
     rows.min(rows / bm + count + 1)
 }
 
-fn max_pick_subtiles(rows: usize, count: usize) -> usize {
+pub(crate) fn max_pick_subtiles(rows: usize, count: usize) -> usize {
     rows.min(rows / 16 + count)
 }
 
-fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
+pub(crate) fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
     2 + 4 * max_pick_tiles(rows, count, bm) + rows
 }
 
-fn pick_ks(rows: usize, n: usize, k: usize, bm: usize) -> usize {
+pub(crate) fn pick_ks(rows: usize, n: usize, k: usize, bm: usize) -> usize {
     let ibs = k / BLOCK;
     let groups = rows * (n / BLOCK);
     if bm >= 16 || ibs <= 1 || groups >= 256 {
@@ -415,11 +415,11 @@ fn prep_launches(p: &RocmPickPrep, step: &Step) -> Vec<Launch> {
     shared,
     unproven,
 )]
-struct RocmPickGroup {
-    rows: usize,
-    count: usize,
-    first: usize,
-    bm: usize,
+pub(crate) struct RocmPickGroup {
+    pub(crate) rows: usize,
+    pub(crate) count: usize,
+    pub(crate) first: usize,
+    pub(crate) bm: usize,
 }
 
 fn group_accepts(_: &RocmPickGroup, _: usize, form: &dyn Stored) -> bool {
@@ -464,6 +464,9 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let name = site.form.name();
     let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
+    if let Some(glu) = crate::rocm_moe_glu::try_propose_glu(tree, site, &reads, bits, book) {
+        return Some(glu);
+    }
     let mut kernel = RocmPickedTrellis {
         site,
         bits,

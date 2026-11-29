@@ -2,6 +2,7 @@
 
 mod rocm_mm;
 mod rocm_moe;
+mod rocm_moe_glu;
 #[cfg(test)]
 mod rocm_test;
 mod rocm_trellis;
