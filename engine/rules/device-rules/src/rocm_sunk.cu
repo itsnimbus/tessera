@@ -1,0 +1,534 @@
+// RDNA 3/3.5 WMMA ragged prefill attention with sinks and bias.
+
+#include <tessera/1/core>
+
+using namespace tessera;
+
+#if defined(TESSERA_HIP)
+
+namespace {
+
+typedef float f32x8 __attribute__((ext_vector_type(8)));
+typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
+typedef u32 u32x4 __attribute__((ext_vector_type(4)));
+typedef u32 u32x8 __attribute__((ext_vector_type(8)));
+
+constexpr u32 SUNK_WARPS = 4u;
+constexpr u32 SUNK_BQ = SUNK_WARPS * 16u;
+constexpr u32 SUNK_BK = 32u;
+constexpr u32 SUNK_THREADS = SUNK_WARPS * 32u;
+constexpr u32 SUNK_RD = 16u;
+constexpr u32 SUNK_NONE = 0xffffffffu;
+constexpr float SUNK_FLOOR = -1e30f;
+constexpr float SUNK_CUT = -1e20f;
+constexpr float SUNK_LOG2E = 1.4426950408889634f;
+
+TESSERA_FN void sunk_sync() {
+    asm volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+}
+
+TESSERA_FN float sunk_exp2(float x) {
+    float y;
+    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+}
+
+TESSERA_FN u32 sunk_pack_f16(float a, float b) {
+    float ca = fminf(fmaxf(a, -65504.0f), 65504.0f);
+    float cb = fminf(fmaxf(b, -65504.0f), 65504.0f);
+    auto h = __builtin_amdgcn_cvt_pkrtz(ca, cb);
+    return __builtin_bit_cast(u32, h);
+}
+
+TESSERA_FN u32 sunk_kept(u32 slot, u32 pos, u32 mode, u32 param,
+                         u32 pshift, u32 pmask, const u32* table) {
+    if (mode == 0u) return slot * param + pos;
+    if (mode == 1u) return slot * param + (pos % param);
+    return (table[u64(slot) * param + (pos >> pshift)] << pshift) | (pos & pmask);
+}
+
+TESSERA_FN u32 sunk_swiz(u32 d) {
+    return ((d ^ (d >> 2u)) & 3u) << 3u;
+}
+
+template <bool BF16>
+TESSERA_FN float4 sunk_load4(const u8* buf, u64 off) {
+    if constexpr (BF16) {
+        uint2 w = *reinterpret_cast<const uint2*>(buf + (off << 1u));
+        return make_float4(
+            __uint_as_float(w.x << 16u),
+            __uint_as_float(w.x & 0xffff0000u),
+            __uint_as_float(w.y << 16u),
+            __uint_as_float(w.y & 0xffff0000u));
+    }
+    return *reinterpret_cast<const float4*>(buf + (off << 2u));
+}
+
+template <u32 D>
+struct SunkSmem {
+    _Float16 s_k[SUNK_BK][D + 8u];
+    _Float16 s_vt[D][SUNK_BK];
+    union {
+        _Float16 kr[SUNK_BQ + SUNK_BK][SUNK_RD];
+        float rb[SUNK_WARPS][16u][48u];
+    } rel;
+    u32 slot_s[SUNK_BQ];
+    u32 pos_s[SUNK_BQ];
+    u32 from_s[SUNK_BQ];
+    u32 to_s[SUNK_BQ];
+};
+
+// Loads one 16-row V fragment for WMMA from swizzled LDS.
+template <u32 D>
+TESSERA_FN f16x16 sunk_vf(const SunkSmem<D>& sm, u32 dt, u32 nt, u32 col16) {
+    u32 d = dt * 16u + col16;
+    u32 sw = sunk_swiz(d);
+    u32x4 lo = *reinterpret_cast<const u32x4*>(&sm.s_vt[d][(nt * 16u) ^ sw]);
+    u32x4 hi = *reinterpret_cast<const u32x4*>(&sm.s_vt[d][(nt * 16u + 8u) ^ sw]);
+    u32x8 bits = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
+    return __builtin_bit_cast(f16x16, bits);
+}
+
+// Stages one BK=32 K/V tile and optional Toeplitz rel_proj rows.
+template <u32 D, bool KV_BF16>
+TESSERA_FN void sunk_stage_tile(
+    SunkSmem<D>& sm,
+    const u8* k_buf,
+    const u8* v_buf,
+    const u8* rel_b,
+    u32 slot,
+    u32 hkv,
+    u32 kv_heads,
+    u32 k0,
+    u32 kv_end,
+    u32 kept_mode,
+    u32 kept_param,
+    u32 page_shift,
+    u32 page_mask,
+    const u32* page_table,
+    bool use_toep,
+    int d_base,
+    u32 rel_win,
+    u32 rel_mode,
+    u32 tid) {
+    constexpr u32 VECS = D / 4u;
+    constexpr u32 TOT = SUNK_BK * VECS;
+    u32 kt = (k0 < kv_end) ? ((kv_end - k0 < SUNK_BK) ? (kv_end - k0) : SUNK_BK) : 0u;
+    for (u32 idx = tid; idx < TOT; idx += SUNK_THREADS) {
+        u32 kr = idx / VECS;
+        u32 kc = (idx % VECS) * 4u;
+        float4 kf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 vf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (kr < kt) {
+            u32 row = sunk_kept(
+                slot, k0 + kr, kept_mode, kept_param, page_shift, page_mask, page_table);
+            u64 off = (u64(row) * kv_heads + hkv) * u64(D) + kc;
+            kf = sunk_load4<KV_BF16>(k_buf, off);
+            vf = sunk_load4<KV_BF16>(v_buf, off);
+        }
+        u32 k01 = sunk_pack_f16(kf.x, kf.y);
+        u32 k23 = sunk_pack_f16(kf.z, kf.w);
+        *reinterpret_cast<uint2*>(&sm.s_k[kr][kc]) = make_uint2(k01, k23);
+        f16x2 v01 = __builtin_bit_cast(f16x2, sunk_pack_f16(vf.x, vf.y));
+        f16x2 v23 = __builtin_bit_cast(f16x2, sunk_pack_f16(vf.z, vf.w));
+        sm.s_vt[kc][kr ^ sunk_swiz(kc)] = v01[0];
+        sm.s_vt[kc + 1u][kr ^ sunk_swiz(kc + 1u)] = v01[1];
+        sm.s_vt[kc + 2u][kr ^ sunk_swiz(kc + 2u)] = v23[0];
+        sm.s_vt[kc + 3u][kr ^ sunk_swiz(kc + 3u)] = v23[1];
+    }
+    if (use_toep && tid < (SUNK_BQ + SUNK_BK)) {
+        int dist = d_base + int(tid);
+        u32x8 bits = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        if (dist >= 0 && dist < int(rel_win)) {
+            u64 base = u64(dist) * SUNK_RD;
+            #pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                float4 rv = (rel_mode == 1u)
+                    ? sunk_load4<true>(rel_b, base + i * 4u)
+                    : sunk_load4<false>(rel_b, base + i * 4u);
+                bits[i * 2u] = sunk_pack_f16(rv.x, rv.y);
+                bits[i * 2u + 1u] = sunk_pack_f16(rv.z, rv.w);
+            }
+        }
+        *reinterpret_cast<u32x8*>(&sm.rel.kr[tid][0]) = bits;
+    }
+}
+
+// Computes dot(r_row, rel_proj[dist]) when positions are non-contiguous.
+TESSERA_FN float sunk_rel_dot(
+    const float* rel_a, const u8* rel_b, u64 q_off, u32 dist, u32 rel_mode) {
+    u64 k_off = u64(dist) * SUNK_RD;
+    float sum = 0.0f;
+    #pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        float4 qa = *reinterpret_cast<const float4*>(rel_a + q_off + i * 4u);
+        float4 kb = (rel_mode == 1u)
+            ? sunk_load4<true>(rel_b, k_off + i * 4u)
+            : sunk_load4<false>(rel_b, k_off + i * 4u);
+        sum = fmaf(qa.x, kb.x, fmaf(qa.y, kb.y, fmaf(qa.z, kb.z, fmaf(qa.w, kb.w, sum))));
+    }
+    return sum * SUNK_LOG2E;
+}
+
+template <u32 D, bool KV_BF16>
+TESSERA_FN void sunk_rocm_body(
+    const float* q,
+    const u8* k_buf,
+    const u8* v_buf,
+    const u32* slots,
+    const u32* positions,
+    const float* sinks,
+    const float* rel_a,
+    const u8* rel_b,
+    const u32* page_table,
+    float* out,
+    float scale,
+    u32 rows,
+    u32 keys,
+    u32 heads,
+    u32 kv_heads,
+    u32 before,
+    u32 after,
+    u32 sink_mode,
+    u32 rel_win,
+    u32 rel_mode,
+    u32 kept_mode,
+    u32 kept_param,
+    u32 page_shift,
+    u32 page_mask) {
+    constexpr u32 KS = D / 16u;
+    constexpr u32 DT = D / 16u;
+    constexpr u32 NT_K = SUNK_BK / 16u;
+
+    __shared__ alignas(16) SunkSmem<D> sm;
+
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 col16 = lane & 15u;
+    u32 half = lane >> 4u;
+
+    // Group GQA sibling heads, longest-window blocks first.
+    u32 n_qblk = (rows + SUNK_BQ - 1u) / SUNK_BQ;
+    if (n_qblk == 0u) return;
+    u32 gqa = heads / kv_heads;
+    u32 hkv = blockIdx.x / (n_qblk * gqa);
+    if (hkv >= kv_heads) return;
+    u32 rem = blockIdx.x % (n_qblk * gqa);
+    u32 q_blk = (n_qblk - 1u) - (rem / gqa);
+    u32 hq = hkv * gqa + (rem % gqa);
+    u32 q0 = q_blk * SUNK_BQ;
+    u32 live_q = (q0 < rows) ? ((rows - q0 < SUNK_BQ) ? (rows - q0) : SUNK_BQ) : 0u;
+    if (live_q == 0u) return;
+
+    if (tid < SUNK_BQ) {
+        sm.slot_s[tid] = (tid < live_q) ? slots[q0 + tid] : SUNK_NONE;
+    }
+    sunk_sync();
+
+    u32 slot0 = sm.slot_s[0];
+    bool same_slot = true;
+    for (u32 j = 1u; j < live_q; j++) {
+        if (sm.slot_s[j] != slot0) same_slot = false;
+    }
+    u32 max_passes = same_slot ? 1u : live_q;
+
+    float sc_l2 = scale * SUNK_LOG2E;
+    u32 q_local = warp * 16u + col16;
+    u32 my_row = q0 + q_local;
+    const float* qp = (my_row < rows) ? (q + (u64(my_row) * heads + hq) * u64(D)) : nullptr;
+
+    f16x16 q_frag[KS];
+    #pragma unroll
+    for (u32 ks = 0u; ks < KS; ks++) {
+        u32x8 qw = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        #pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 col = ks * 16u + i * 4u;
+            if (qp != nullptr) {
+                float4 fv = *reinterpret_cast<const float4*>(qp + col);
+                qw[i * 2u] = sunk_pack_f16(fv.x * sc_l2, fv.y * sc_l2);
+                qw[i * 2u + 1u] = sunk_pack_f16(fv.z * sc_l2, fv.w * sc_l2);
+            }
+        }
+        q_frag[ks] = __builtin_bit_cast(f16x16, qw);
+    }
+
+    f16x16 r_frag = __builtin_bit_cast(f16x16, u32x8{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+    if (rel_mode > 0u && my_row < rows) {
+        const float* rp = rel_a + (u64(my_row) * heads + hq) * SUNK_RD;
+        u32x8 rw;
+        #pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            float4 rv = *reinterpret_cast<const float4*>(rp + i * 4u);
+            rw[i * 2u] = sunk_pack_f16(rv.x * SUNK_LOG2E, rv.y * SUNK_LOG2E);
+            rw[i * 2u + 1u] = sunk_pack_f16(rv.z * SUNK_LOG2E, rv.w * SUNK_LOG2E);
+        }
+        r_frag = __builtin_bit_cast(f16x16, rw);
+    }
+
+    u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;
+    u32 sel1 = (half == 0u) ? 0x07060302u : 0x03020706u;
+
+    for (u32 pass = 0u; pass < max_passes; pass++) {
+        u32 slot = sm.slot_s[pass];
+        if (slot != SUNK_NONE) {
+            for (u32 j = 0u; j < pass; j++) {
+                if (sm.slot_s[j] == slot) slot = SUNK_NONE;
+            }
+        }
+        if (slot == SUNK_NONE) continue;
+
+        if (tid < SUNK_BQ) {
+            bool mine = (tid < live_q) && (sm.slot_s[tid] == slot);
+            u32 p = mine ? positions[q0 + tid] : 0u;
+            u32 rf = (p > before) ? (p - before) : 0u;
+            u32 rt = (u64(p) + u64(after) < u64(keys)) ? (p + after + 1u) : keys;
+            sm.pos_s[tid] = p;
+            sm.from_s[tid] = mine ? rf : 0u;
+            sm.to_s[tid] = mine ? rt : 0u;
+        }
+        sunk_sync();
+
+        u32 my_from = sm.from_s[q_local];
+        u32 my_to = sm.to_s[q_local];
+        u32 my_pos = sm.pos_s[q_local];
+        bool my_active = (my_row < rows) && (sm.slot_s[q_local] == slot);
+
+        // Compute warp and block KV spans plus Toeplitz contiguity.
+        u32 kv_start = keys;
+        u32 kv_end = 0u;
+        int block_p0 = 0;
+        bool have_p = false;
+        bool contig = (rel_mode > 0u) && (rel_win > 0u);
+        for (u32 r = 0u; r < SUNK_BQ; r++) {
+            u32 rf = sm.from_s[r];
+            u32 rt = sm.to_s[r];
+            if (rt > rf) {
+                if (rf < kv_start) kv_start = rf;
+                if (rt > kv_end) kv_end = rt;
+                int p0 = int(sm.pos_s[r]) - int(r);
+                if (!have_p) {
+                    block_p0 = p0;
+                    have_p = true;
+                } else if (p0 != block_p0) {
+                    contig = false;
+                }
+            }
+        }
+        u32 w_lo = keys;
+        u32 w_hi = 0u;
+        u32 w_max_f = 0u;
+        u32 w_min_t = 0xffffffffu;
+        for (u32 r = 0u; r < 16u; r++) {
+            u32 idx = warp * 16u + r;
+            u32 rf = sm.from_s[idx];
+            u32 rt = sm.to_s[idx];
+            if (rt > rf) {
+                if (rf < w_lo) w_lo = rf;
+                if (rt > w_hi) w_hi = rt;
+            }
+            if (idx < live_q) {
+                if (rf > w_max_f) w_max_f = rf;
+                if (rt < w_min_t) w_min_t = rt;
+            }
+        }
+
+        f32x8 o_acc[DT];
+        #pragma unroll
+        for (u32 dt = 0u; dt < DT; dt++) o_acc[dt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+        float m_max = SUNK_FLOOR;
+        float l_sum = 0.0f;
+
+        for (u32 k0 = kv_start; k0 < kv_end; k0 += SUNK_BK) {
+            int d_base = block_p0 - int(k0 + SUNK_BK - 1u);
+            bool use_toep = contig && (d_base + int(SUNK_BQ + SUNK_BK) > 0) &&
+                            (d_base < int(rel_win));
+
+            sunk_stage_tile<D, KV_BF16>(
+                sm, k_buf, v_buf, rel_b, slot, hkv, kv_heads, k0, kv_end, kept_mode, kept_param,
+                page_shift, page_mask, page_table, use_toep, d_base, rel_win, rel_mode, tid);
+            sunk_sync();
+
+            f32x8 rb_reg[3];
+            if (use_toep) {
+                #pragma unroll
+                for (u32 rt = 0u; rt < 3u; rt++) {
+                    f16x16 kr_f = *reinterpret_cast<const f16x16*>(
+                        &sm.rel.kr[warp * 16u + rt * 16u + col16][0]);
+                    rb_reg[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                        kr_f, r_frag, (f32x8){0, 0, 0, 0, 0, 0, 0, 0});
+                }
+                sunk_sync();
+                #pragma unroll
+                for (u32 rt = 0u; rt < 3u; rt++) {
+                    #pragma unroll
+                    for (u32 e = 0u; e < 8u; e++) {
+                        sm.rel.rb[warp][col16][rt * 16u + 2u * e + half] = rb_reg[rt][e];
+                    }
+                }
+                sunk_sync();
+            }
+
+            bool warp_on = (w_lo < w_hi) && (k0 + SUNK_BK > w_lo) && (k0 < w_hi);
+            if (warp_on) {
+                f32x8 sc[NT_K];
+                #pragma unroll
+                for (u32 nt = 0u; nt < NT_K; nt++) sc[nt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+
+                f16x16 kf0 = *reinterpret_cast<const f16x16*>(&sm.s_k[col16][0]);
+                #pragma unroll
+                for (u32 ks = 0u; ks < KS; ks++) {
+                    #pragma unroll
+                    for (u32 nt = 0u; nt < NT_K; nt++) {
+                        u32 n_nt = nt + 1u;
+                        u32 n_ks = ks;
+                        if (n_nt == NT_K) {
+                            n_nt = 0u;
+                            n_ks = ks + 1u;
+                        }
+                        f16x16 kf_next;
+                        if (n_ks < KS) {
+                            kf_next = *reinterpret_cast<const f16x16*>(
+                                &sm.s_k[n_nt * 16u + col16][n_ks * 16u]);
+                        }
+                        sc[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf0, q_frag[ks], sc[nt]);
+                        kf0 = kf_next;
+                    }
+                }
+
+                bool all_in = (k0 >= w_max_f) && (k0 + SUNK_BK <= w_min_t);
+                u64 my_list = u64(my_row) * heads + hq;
+                #pragma unroll
+                for (u32 nt = 0u; nt < NT_K; nt++) {
+                    #pragma unroll
+                    for (u32 e = 0u; e < 8u; e++) {
+                        u32 k_off = nt * 16u + 2u * e + half;
+                        u32 kp = k0 + k_off;
+                        bool seen = my_active && (all_in || (kp >= my_from && kp < my_to));
+                        if (!seen) {
+                            sc[nt][e] = SUNK_FLOOR;
+                        } else if (rel_win > 0u && kp <= my_pos && (my_pos - kp) < rel_win) {
+                            if (use_toep) {
+                                sc[nt][e] += sm.rel.rb[warp][col16][31u + col16 - k_off];
+                            } else if (rel_mode == 0u) {
+                                sc[nt][e] += rel_a[my_list * rel_win + (my_pos - kp)] * SUNK_LOG2E;
+                            } else {
+                                sc[nt][e] += sunk_rel_dot(
+                                    rel_a, rel_b, my_list * SUNK_RD, my_pos - kp, rel_mode);
+                            }
+                        }
+                    }
+                }
+
+                float rm = SUNK_FLOOR;
+                #pragma unroll
+                for (u32 nt = 0u; nt < NT_K; nt++) {
+                    float a0 = fmaxf(fmaxf(sc[nt][0], sc[nt][1]), fmaxf(sc[nt][2], sc[nt][3]));
+                    float a1 = fmaxf(fmaxf(sc[nt][4], sc[nt][5]), fmaxf(sc[nt][6], sc[nt][7]));
+                    rm = fmaxf(rm, fmaxf(a0, a1));
+                }
+                rm = fmaxf(rm, __shfl_xor(rm, 16));
+                float m_new = fmaxf(m_max, rm);
+                float m_safe = (m_new > SUNK_CUT) ? m_new : 0.0f;
+                float alpha = (m_max > SUNK_CUT) ? sunk_exp2(m_max - m_safe) : 0.0f;
+                #pragma unroll
+                for (u32 dt = 0u; dt < DT; dt++) {
+                    #pragma unroll
+                    for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
+                }
+
+                float rsum = 0.0f;
+                #pragma unroll
+                for (u32 nt = 0u; nt < NT_K; nt++) {
+                    float p0 = (sc[nt][0] > SUNK_CUT) ? sunk_exp2(sc[nt][0] - m_safe) : 0.0f;
+                    float p1 = (sc[nt][1] > SUNK_CUT) ? sunk_exp2(sc[nt][1] - m_safe) : 0.0f;
+                    float p2 = (sc[nt][2] > SUNK_CUT) ? sunk_exp2(sc[nt][2] - m_safe) : 0.0f;
+                    float p3 = (sc[nt][3] > SUNK_CUT) ? sunk_exp2(sc[nt][3] - m_safe) : 0.0f;
+                    float p4 = (sc[nt][4] > SUNK_CUT) ? sunk_exp2(sc[nt][4] - m_safe) : 0.0f;
+                    float p5 = (sc[nt][5] > SUNK_CUT) ? sunk_exp2(sc[nt][5] - m_safe) : 0.0f;
+                    float p6 = (sc[nt][6] > SUNK_CUT) ? sunk_exp2(sc[nt][6] - m_safe) : 0.0f;
+                    float p7 = (sc[nt][7] > SUNK_CUT) ? sunk_exp2(sc[nt][7] - m_safe) : 0.0f;
+                    rsum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+                    u32 u0 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p0, p1));
+                    u32 u1 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p2, p3));
+                    u32 u2 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p4, p5));
+                    u32 u3 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p6, p7));
+                    u32 q0p = __shfl_xor(u0, 16);
+                    u32 q1p = __shfl_xor(u1, 16);
+                    u32 q2p = __shfl_xor(u2, 16);
+                    u32 q3p = __shfl_xor(u3, 16);
+                    u32x8 pw = {
+                        __builtin_amdgcn_perm(q0p, u0, sel0), __builtin_amdgcn_perm(q0p, u0, sel1),
+                        __builtin_amdgcn_perm(q1p, u1, sel0), __builtin_amdgcn_perm(q1p, u1, sel1),
+                        __builtin_amdgcn_perm(q2p, u2, sel0), __builtin_amdgcn_perm(q2p, u2, sel1),
+                        __builtin_amdgcn_perm(q3p, u3, sel0), __builtin_amdgcn_perm(q3p, u3, sel1),
+                    };
+                    f16x16 pf = __builtin_bit_cast(f16x16, pw);
+                    f16x16 vf0 = sunk_vf<D>(sm, 0u, nt, col16);
+                    #pragma unroll
+                    for (u32 dt = 0u; dt < DT; dt++) {
+                        f16x16 vf_next;
+                        if (dt + 1u < DT) vf_next = sunk_vf<D>(sm, dt + 1u, nt, col16);
+                        o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf0, pf, o_acc[dt]);
+                        vf0 = vf_next;
+                    }
+                }
+                rsum += __shfl_xor(rsum, 16);
+                l_sum = fmaf(l_sum, alpha, rsum);
+                m_max = m_new;
+            }
+            if (k0 + SUNK_BK < kv_end) sunk_sync();
+        }
+
+        if (my_active) {
+            float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            if (sink_mode > 0u && l_sum > 0.0f) {
+                u64 list = u64(my_row) * heads + hq;
+                u64 sat = (sink_mode == 1u) ? u64(hq) : list;
+                float sk = sinks[sat];
+                if (__float_as_uint(sk) != 0xff800000u) {
+                    float sk2 = sk * SUNK_LOG2E;
+                    float m_all = fmaxf(m_max, sk2);
+                    float sc_o = sunk_exp2(m_max - m_all);
+                    float sc_s = sunk_exp2(sk2 - m_all);
+                    float denom = fmaf(l_sum, sc_o, sc_s);
+                    inv = (denom > 0.0f) ? (sc_o / denom) : 0.0f;
+                }
+            }
+            float* op = out + (u64(my_row) * heads + hq) * u64(D);
+            #pragma unroll
+            for (u32 dt = 0u; dt < DT; dt++) {
+                #pragma unroll
+                for (u32 e = 0u; e < 8u; e++) {
+                    op[dt * 16u + 2u * e + half] = o_acc[dt][e] * inv;
+                }
+            }
+        }
+        if (pass + 1u < max_passes) sunk_sync();
+    }
+}
+
+}  // namespace
+
+#define ROCM_SUNK_ENTRY(NAME, DIM, BF16)                                                      \
+extern "C" __global__ __launch_bounds__(128) void NAME(                                       \
+    const float* q, const u8* k_buf, const u8* v_buf,                                         \
+    const u32* slots, const u32* positions, const float* sinks,                               \
+    const float* rel_a, const u8* rel_b, const u32* page_table, float* out,                   \
+    float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads,                                 \
+    u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                          \
+    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask) {                           \
+    sunk_rocm_body<DIM, BF16>(                                                                \
+        q, k_buf, v_buf, slots, positions, sinks, rel_a, rel_b, page_table, out,              \
+        scale, rows, keys, heads, kv_heads, before, after, sink_mode,                         \
+        rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask);                     \
+}
+
+ROCM_SUNK_ENTRY(rocm_flash_sunk_64_f32, 64u, false)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_64_bf16, 64u, true)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_128_f32, 128u, false)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_128_bf16, 128u, true)
+
+#endif  // defined(TESSERA_HIP)
