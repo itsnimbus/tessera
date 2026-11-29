@@ -1,7 +1,9 @@
 //! Inkling-2: looped decoder, depth attention, short convs, routed experts.
 
 use crate::keys::{At, Keys};
-use crate::shared::{CodedExperts, ExpertSet, PlainExperts, Stack, Steps, part, rows, sizes};
+use crate::shared::{
+    CodedExperts, ExpertSet, PlainExperts, Stack, Steps, TapSink, part, rows, sizes,
+};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::EPS;
 use tessera_trace::{
@@ -695,7 +697,9 @@ impl<E: ExpertSet> Run<'_, E> {
         states: &mut States,
         h: &mut Tensor,
         msgs: Option<&[Slot; 4]>,
+        sink: &mut TapSink<'_>,
     ) {
+        sink.record(v as u64 + 1, h);
         let (c, w) = (self.c, &self.w.layers[l]);
         let virt = self.step.map(|(_, virt)| &virt[v]);
         let [a] = self.m.composite(Composite::Attention, || {
@@ -734,8 +738,9 @@ impl<E: ExpertSet> Run<'_, E> {
         (0..n).step_by(2).map(four).collect()
     }
 
-    fn logits(&self, tokens: &Tensor) -> Tensor {
+    fn logits_taps(&self, tokens: &Tensor, taps: &[u64]) -> (Tensor, Option<Tensor>) {
         let (c, w) = (self.c, self.w);
+        let mut sink = TapSink::new(taps);
         let mut h = self
             .m
             .embed(tokens, &w.embed)
@@ -744,18 +749,21 @@ impl<E: ExpertSet> Run<'_, E> {
         let core = c.core();
         let layers = c.stack.layers as usize;
         let mut v = 0;
-        let mut plain = |range: std::ops::Range<usize>, states: &mut States, h: &mut Tensor| {
+        let mut plain = |range: std::ops::Range<usize>,
+                         states: &mut States,
+                         h: &mut Tensor,
+                         sink: &mut TapSink<'_>| {
             for l in range {
-                self.layer([v, l], states, h, None);
+                self.layer([v, l], states, h, None, sink);
                 v += 1;
             }
         };
         if core.is_empty() {
-            plain(0..layers, &mut states, &mut h);
+            plain(0..layers, &mut states, &mut h, &mut sink);
         } else {
-            plain(0..core.start, &mut states, &mut h);
+            plain(0..core.start, &mut states, &mut h, &mut sink);
             let (pre_h, pre_states) = (h.clone(), states.clone());
-            plain(core.clone(), &mut states, &mut h);
+            plain(core.clone(), &mut states, &mut h, &mut sink);
             let mut v = core.end;
             for _ in 1..c.loop_passes {
                 let prev = states.after(pre_states.unit.len() + 1);
@@ -763,12 +771,12 @@ impl<E: ExpertSet> Run<'_, E> {
                 states = pre_states.clone();
                 let msgs = self.messages(&prev, &prev_h);
                 for (l, m4) in core.clone().zip(&msgs) {
-                    self.layer([v, l], &mut states, &mut h, Some(m4));
+                    self.layer([v, l], &mut states, &mut h, Some(m4), &mut sink);
                     v += 1;
                 }
             }
             for l in core.end..layers {
-                self.layer([v, l], &mut states, &mut h, None);
+                self.layer([v, l], &mut states, &mut h, None, &mut sink);
                 v += 1;
             }
         }
@@ -776,14 +784,17 @@ impl<E: ExpertSet> Run<'_, E> {
             .attn_res(&states, &h, &w.output_query, 1)
             .remove(0)
             .get(&self.lead);
-        let mut logits = x.rms_norm(&w.norm, c.eps).unembed(&w.head);
+        let final_h = x.rms_norm(&w.norm, c.eps);
+        sink.record(c.n_virtual_layers() as u64 + 1, &final_h);
+        let mut logits = final_h.unembed(&w.head);
         if c.unpadded_vocab < c.stack.vocab {
             logits = logits.slice(self.lead.len() as u32, 0u64, UNPADDED);
         }
-        match c.final_logit_softcap {
+        let logits = match c.final_logit_softcap {
             Some(cap) => logits.scale(cap.recip()).act(Act::Tanh).scale(cap),
             None => logits,
-        }
+        };
+        (logits, sink.join())
     }
 }
 
@@ -800,7 +811,7 @@ pub fn program<E: ExpertSet>(c: &Config) -> Graph {
         positions: &positions,
         step: None,
     };
-    let [logits] = m.composite(Composite::Model, || [run.logits(&tokens)]);
+    let [logits] = m.composite(Composite::Model, || [run.logits_taps(&tokens, &[]).0]);
     m.finish([(Role::Logits, &logits)])
 }
 
@@ -842,8 +853,17 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
         positions: &positions,
         step: Some((&slots, &virt)),
     };
-    let [logits] = m.composite(Composite::Model, || [run.logits(&tokens)]);
-    pick(&m, &logits, allowed.as_ref(), None)
+    let (logits, taps) = if c.stack.taps.is_empty() {
+        let [logits] = m.composite(Composite::Model, || [run.logits_taps(&tokens, &[]).0]);
+        (logits, None)
+    } else {
+        let [logits, tapped] = m.composite(Composite::Model, || {
+            let (l, t) = run.logits_taps(&tokens, &c.stack.taps);
+            [l, t.expect("taps requested")]
+        });
+        (logits, Some(tapped))
+    };
+    pick(&m, &logits, allowed.as_ref(), taps.as_ref())
 }
 
 crate::preset::traced!("inkling2", Config::small, Config::mini, [Plain]);

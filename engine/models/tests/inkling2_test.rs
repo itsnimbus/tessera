@@ -1,15 +1,19 @@
 //! Inkling-2 graphs against a scalar reference, and their lowering.
 
+use serde_json::json;
 use std::collections::HashMap;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{Graph, PathSeg};
+use tessera_graph::{Graph, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::{Device, lower};
+use tessera_models::dflash;
 use tessera_models::inkling2::{Coded, Config, Plain, program, stepper};
+use tessera_models::keys::{Keys, Offered};
 use tessera_rules as _;
 use tessera_run::testing::host;
 use tessera_testkit::{Noise, weights_with};
+use tessera_trace::Norm as QkNorm;
 
 type Mat = Vec<Vec<f32>>;
 
@@ -295,6 +299,11 @@ impl Ref {
 
     /// Logits of one sequence from position zero.
     fn logits(&self, tokens: &[u32]) -> Mat {
+        self.logits_taps(tokens, &[]).0
+    }
+
+    /// Logits and requested 1-based virtual-layer taps of one sequence.
+    fn logits_taps(&self, tokens: &[u32], taps: &[u64]) -> (Mat, Vec<Mat>) {
         let c = &self.c;
         let [width, layers] = [c.stack.hidden, c.stack.layers].map(|n| n as usize);
         let [start, end] = [c.loop_start, c.loop_end].map(|n| n as usize);
@@ -304,12 +313,25 @@ impl Ref {
         };
         let mut h: Mat = tokens.iter().map(embed).collect();
         let mut states = Vec::new();
+        let mut taken: Vec<Option<Mat>> = vec![None; taps.len()];
+        let mut record = |at: u64, x: &Mat| {
+            for (slot, &want) in taken.iter_mut().zip(taps) {
+                if want == at {
+                    *slot = Some(x.clone());
+                }
+            }
+        };
+        let mut v = 0u64;
         for l in 0..start {
+            record(v + 1, &h);
             self.layer(l, &mut states, &mut h, None);
+            v += 1;
         }
         let (pre_h, pre_states) = (h.clone(), states.clone());
         for l in start..end {
+            record(v + 1, &h);
             self.layer(l, &mut states, &mut h, None);
+            v += 1;
         }
         for _ in 1..c.loop_passes {
             let prev = states.split_off(pre_states.len() + 1);
@@ -322,23 +344,34 @@ impl Ref {
                     self.attn_res(&prev, &prev_h, query)
                 };
                 let [q, mlp] = <[Mat; 2]>::try_from(two("cross_pass_queries")).unwrap();
-                let [k, v] = <[Mat; 2]>::try_from(two("cross_pass_kv_queries")).unwrap();
-                self.layer(l, &mut states, &mut h, Some(&[q, k, v, mlp]));
+                let [k, v_msg] = <[Mat; 2]>::try_from(two("cross_pass_kv_queries")).unwrap();
+                record(v + 1, &h);
+                self.layer(l, &mut states, &mut h, Some(&[q, k, v_msg, mlp]));
+                v += 1;
             }
         }
         for l in end..layers {
+            record(v + 1, &h);
             self.layer(l, &mut states, &mut h, None);
+            v += 1;
         }
         let x = self
             .attn_res(&states, &h, self.top("output_query"))
             .remove(0);
+        let final_h: Mat = x
+            .iter()
+            .map(|r| rms_norm(r, self.top("norm"), c.eps))
+            .collect();
+        record(c.n_virtual_layers() as u64 + 1, &final_h);
         let cap = c.final_logit_softcap.unwrap();
         let head = &self.top("head")[..c.unpadded_vocab as usize * width];
         let token = |r: &Vec<f32>| {
-            let scores = lin(head, &rms_norm(r, self.top("norm"), c.eps));
+            let scores = lin(head, r);
             scores.iter().map(|z| cap * (z / cap).tanh()).collect()
         };
-        x.iter().map(token).collect()
+        let logits = final_h.iter().map(token).collect();
+        let out_taps = taken.into_iter().map(|t| t.expect("missing tap")).collect();
+        (logits, out_taps)
     }
 }
 
@@ -747,4 +780,153 @@ fn states_join_once() {
         "joins={joins} steps={}",
         plan.steps.len()
     );
+}
+
+/// Virtual-layer and final-norm taps match the scalar reference.
+#[test]
+fn virtual_taps() {
+    let mut c = Config::small();
+    // 0-based [0, 2, 6, 10, 16]: prelude, passes, final norm.
+    c.stack.taps = vec![1, 3, 7, 11, 17];
+    let g = stepper::<Plain>(&c);
+    let ws = filled(&g);
+    let reference = Ref::new(&c, &g, &ws);
+    let seq = tokens(0, 4);
+    let (want_logits, want_taps) = reference.logits_taps(&seq, &c.stack.taps);
+    assert_eq!(want_taps[1], want_taps[2], "pass-1 must reset to pre_h");
+    let feeds = [
+        Tensor::u32(vec![4], seq),
+        Tensor::u32(vec![4], (0..4).collect()),
+        Tensor::u32(vec![4], vec![0; 4]),
+    ];
+    let mut store = Store::default();
+    let out = run_kept(&g, &ws, &mut store, 0, &feeds).unwrap();
+    let roles: Vec<Role> = g.entries[0].outputs.iter().map(|o| o.role).collect();
+    let tap_i = roles.iter().position(|&r| r == Role::Taps).unwrap();
+    let log_i = roles.iter().position(|&r| r == Role::Logits).unwrap();
+    let h = c.stack.hidden as usize;
+    assert_eq!(out[tap_i].shape, vec![4, 5 * h]);
+    assert!(worst(out[log_i].floats().unwrap(), &want_logits) <= 1e-4);
+    let want_concat: Mat = (0..4)
+        .map(|row| {
+            want_taps
+                .iter()
+                .flat_map(|t| t[row].iter().copied())
+                .collect()
+        })
+        .collect();
+    let err = worst(out[tap_i].floats().unwrap(), &want_concat);
+    assert!(err <= 1e-4, "virtual taps off by {err}");
+}
+
+/// DFlash2 valid_vocab, embed_norm, inclusive target_layer_ids, and after_correction softcap.
+#[test]
+fn dflash_selector() {
+    let target = dflash::TargetSpec {
+        vocab: 64,
+        hidden: 32,
+        layers: 16,
+        tied: true,
+    };
+    let parse = |ids: &[u64], valid: u64, cap: Option<f32>, mode: Option<&str>| {
+        let mut df = json!({
+            "block_size": 4,
+            "mask_token_id": 0,
+            "target_layer_ids": ids,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "valid_vocab": valid,
+            "embed_norm": true,
+        });
+        if let Some(v) = cap {
+            df["final_logit_softcapping"] = json!(v);
+        }
+        if let Some(m) = mode {
+            df["selector_softcap_mode"] = json!(m);
+        }
+        let root = json!({
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "head_dim": 8,
+            "intermediate_size": 64,
+            "num_key_value_heads": 2,
+            "rope_theta": 1e4,
+            "rms_norm_eps": 1e-6,
+            "num_target_layers": 16,
+            "dflash_config": df,
+        });
+        let offers = [Offered::value("df", root)];
+        let mut k = Keys::new(&offers);
+        let cfg = dflash::Config::read(&mut k, &target, 1, 16);
+        (cfg, k.finish())
+    };
+    assert!(parse(&[2, 6, 10, 17], 60, Some(30.0), None).1.is_err());
+    assert!(parse(&[2, 6, 10, 16], 65, Some(30.0), None).1.is_err());
+    let (cfg_after, ok) = parse(&[2, 6, 10, 16], 60, Some(30.0), Some("after_correction"));
+    ok.unwrap();
+    assert_eq!(cfg_after.tap_layers(), vec![3, 7, 11, 17]);
+    assert_eq!(cfg_after.valid_vocab, Some(60));
+    assert!(cfg_after.embed_norm && cfg_after.softcap_after_correction);
+    let (cfg_before, ok) = parse(&[2, 6, 10, 16], 60, Some(30.0), Some("before_correction"));
+    ok.unwrap();
+    let (cfg_none, ok) = parse(&[2, 6, 10, 16], 60, None, None);
+    ok.unwrap();
+
+    let g_after = dflash::stepper::<QkNorm>(&cfg_after);
+    let g_before = dflash::stepper::<QkNorm>(&cfg_before);
+    let g_none = dflash::stepper::<QkNorm>(&cfg_none);
+    let w_shape = |path: &[&str]| -> Vec<u64> {
+        let want: Vec<PathSeg> = path.iter().map(|&s| PathSeg::Field(s.into())).collect();
+        let w = g_after.weights.iter().find(|w| w.path == want).unwrap();
+        w.ty.shape
+            .0
+            .iter()
+            .map(|d| d.value(&g_after.dims, &|_| None).unwrap())
+            .collect()
+    };
+    assert_eq!(w_shape(&["embed_norm"]), vec![32]);
+    assert_eq!(
+        w_shape(&["candidate_selector", "predecessor_codebook"]),
+        vec![60, 8]
+    );
+    assert_eq!(
+        w_shape(&["candidate_selector", "successor_codebook"]),
+        vec![60, 8]
+    );
+
+    let ws = weights_with(&g_after, &mut Noise(11), |w| {
+        let s = w.path.last().map(|p| format!("{p:?}")).unwrap_or_default();
+        if s.contains("norm") {
+            (1.0, 0.2)
+        } else {
+            (0.0, 2.5)
+        }
+    });
+    let taps_in: Vec<f32> = (0..2 * 4 * 32)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.2)
+        .collect();
+    let feeds = [
+        Tensor::u32(vec![4], vec![1, 0, 0, 0]),
+        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::f32(vec![2, 4 * 32], taps_in),
+        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
+        Tensor::u32(vec![6], vec![0; 6]),
+    ];
+    let run_one = |g: &Graph| run_kept(g, &ws, &mut Store::default(), 0, &feeds).unwrap();
+    let (out_after, out_before, out_none) =
+        (run_one(&g_after), run_one(&g_before), run_one(&g_none));
+    assert_eq!(out_after[2].shape, vec![3, 60]);
+    let s_after = out_after[1].floats().unwrap();
+    let s_before = out_before[1].floats().unwrap();
+    let s_none = out_none[1].floats().unwrap();
+    assert!(
+        s_before.iter().any(|&v| v.abs() > 30.0),
+        "test needs >30 scores"
+    );
+    for (&a, &raw) in s_after.iter().zip(s_none) {
+        let want = 30.0 * (raw / 30.0).tanh();
+        assert!((a - want).abs() <= 1e-4, "got {a} want {want}");
+    }
 }
