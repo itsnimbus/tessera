@@ -133,8 +133,17 @@ fn rocm_sources_list_entries() {
     for entry in [
         "rocm_gemv_bf16",
         "rocm_gemv_bf16_narrow",
+        "rocm_gemv_bf16_narrow4",
         "rocm_gemv_int4",
         "rocm_gemv_mxfp8",
+        "rocm_mm_bf16_mv2",
+        "rocm_mm_bf16_mv2_sk",
+        "rocm_mm_bf16_mv3",
+        "rocm_mm_bf16_mv3_sk",
+        "rocm_mm_bf16_mv4",
+        "rocm_mm_bf16_mv4_sk",
+        "rocm_mm_bf16_mv8",
+        "rocm_mm_bf16_mv8_sk",
         "rocm_mm_bf16_r16",
         "rocm_mm_bf16_r64",
         "rocm_mm_bf16_r128",
@@ -340,9 +349,16 @@ fn rocm_rdna3_selection() {
         assert!(!r.has_fallbacks(), "m={m}: {}", r.format(10));
     }
 
-    // BF16 including 8B ViT MLP shapes.
-    let dev_bf = Device::default()
+    // BF16 shapes under discrete and APU sim specs.
+    let mut rdna_apu = rdna.clone();
+    rdna_apu.arch = "gfx11_5".into();
+    rdna_apu.units = 20;
+    rdna_apu.bandwidth = 64e9;
+    let dev_bf = Device::guess(&Settings::default())
         .on(rdna.clone())
+        .pinned(Pins::all(BF16_FORM));
+    let dev_bf_apu = Device::guess(&Settings::default())
+        .on(rdna_apu)
         .pinned(Pins::all(BF16_FORM));
     for (k, n) in [(1152u64, 4304u64), (4304, 1152), (2048, 2048)] {
         let g = linear(&rows, k, n);
@@ -357,6 +373,38 @@ fn rocm_rdna3_selection() {
             );
             let r = explain(&g, 0, &[(Rows, m)], &dev_bf).unwrap();
             assert!(!r.has_fallbacks(), "{k}x{n} m={m}: {}", r.format(10));
+        }
+    }
+
+    for (k, n, m, want) in [
+        (3072u64, 2304u64, 1u64, "rocm_gemv_bf16"),
+        (2304, 3072, 1, "rocm_gemv_bf16"),
+        (2304, 1024, 1, "rocm_gemv_bf16"),
+        (2304, 201024, 1, "rocm_gemv_bf16"),
+        (64, 2304, 1, "rocm_gemv_bf16"),
+        (4608, 64, 1, "rocm_gemv_bf16"),
+        (2304, 128, 1, "rocm_gemv_bf16"),
+        (2304, 384, 1, "rocm_gemv_bf16"),
+        (2304, 37, 1, "rocm_gemv_bf16"),
+        (2304, 201024, 4, "rocm_mm_bf16_mv"),
+        (2304, 3072, 4, "rocm_mm_bf16_mv"),
+        (3072, 2304, 4, "rocm_mm_bf16_mv"),
+        (2304, 3072, 8, "rocm_mm_bf16_mv"),
+        (3072, 2304, 2, "rocm_mm_bf16_mv"),
+        (2304, 1024, 2, "rocm_mm_bf16_mv"),
+        (64, 2304, 4, "rocm_mm_bf16_mv"),
+        (40, 19, 3, "rocm_mm_bf16_mv"),
+        (2304, 1024, 8, "rocm_mm_bf16_mv"),
+        (4608, 64, 4, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 4, "rocm_mm_bf16_mv_sk"),
+        (2304, 384, 4, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 8, "rocm_mm_bf16_mv_sk"),
+    ] {
+        let g = linear(&rows, k, n);
+        for dev in [&dev_bf, &dev_bf_apu] {
+            let p = lower(&g, 0, &[(Rows, m)], dev).unwrap();
+            assert_eq!(p.steps[0].kernel.name(), want, "{k}x{n} m={m}");
+            assert!(!explain(&g, 0, &[(Rows, m)], dev).unwrap().has_fallbacks());
         }
     }
 
@@ -375,9 +423,11 @@ fn rocm_rdna3_selection() {
     ];
     bf_sel.extend(epi_graphs(&base, true, true).into_iter().map(|(g, _)| g));
     for g in bf_sel {
-        let pm = lower(&g, 0, &[(Rows, 64)], &dev_bf_all).unwrap();
-        assert!(pm.steps[0].kernel.name().starts_with("rocm_mm_bf16"));
-        assert!(!pm.steps.iter().any(|s| s.kernel.name() == "map"));
+        for m in [4u64, 64] {
+            let pm = lower(&g, 0, &[(Rows, m)], &dev_bf_all).unwrap();
+            assert!(pm.steps[0].kernel.name().starts_with("rocm_mm_bf16"));
+            assert!(!pm.steps.iter().any(|s| s.kernel.name() == "map"));
+        }
     }
 
     // Fused epilogues on Trellis K4 prefill (ks=1 and split-K).
@@ -680,14 +730,13 @@ fn check_epi_gpu(
     assert!(cos >= min_cos, "epi m={m} {names:?}: cos={cos} < {min_cos}");
 }
 
-#[test]
-fn rocm_gpu_parity() {
+fn rocm_gpu_setup() -> Option<(Settings, Platform)> {
     if picked() != Some(Backend::Rocm) {
-        return;
+        return None;
     }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)) else {
-        return;
-    };
+    let settings = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Rocm))?;
     let rows = [Dim::bounded(Rows, 2048)];
     let probe = lower(
         &linear(&rows, 64, 64),
@@ -697,13 +746,74 @@ fn rocm_gpu_parity() {
     )
     .unwrap();
     let platform = open(probe, &settings).unwrap().platform();
+    Some((settings, platform))
+}
+
+#[test]
+fn rocm_mv_parity() {
+    let Some((settings, platform)) = rocm_gpu_setup() else {
+        return;
+    };
+    let rows = [Dim::bounded(Rows, 2048)];
+    let mut env = GpuEnv {
+        settings: &settings,
+        platform: &platform,
+        draws: Noise(77),
+    };
+    for (k, n, m) in [
+        (1152u64, 4304u64, 2u64),
+        (1152, 4304, 4),
+        (1152, 4304, 8),
+        (4304, 1152, 2),
+        (4304, 1152, 4),
+        (4304, 1152, 8),
+        (3072, 2304, 1),
+        (4608, 64, 1),
+        (2304, 128, 1),
+        (2304, 384, 1),
+        (2304, 37, 1),
+        (4608, 64, 4),
+        (2304, 128, 4),
+        (2304, 384, 4),
+        (2304, 128, 8),
+        (2304, 1024, 3),
+        (2304, 1024, 5),
+        (64, 2304, 4),
+        (40, 19, 3),
+    ] {
+        let g = linear(&rows, k, n);
+        check_gpu_case(
+            &g,
+            "bf16",
+            m,
+            vec![m as usize, k as usize],
+            0.99995,
+            &mut env,
+        );
+    }
+    let bf_base = linear(&rows, 1024, 512);
+    for (g, has_res) in epi_graphs(&bf_base, true, false) {
+        let mut sh = vec![vec![4usize, 1024]];
+        if has_res {
+            sh.push(vec![4, 512]);
+        }
+        check_epi_gpu(&g, Pins::all(BF16_FORM), 4, &sh, 0.9999, &mut env);
+    }
+}
+
+#[test]
+fn rocm_gpu_parity() {
+    let Some((settings, platform)) = rocm_gpu_setup() else {
+        return;
+    };
+    let rows = [Dim::bounded(Rows, 2048)];
     let mut env = GpuEnv {
         settings: &settings,
         platform: &platform,
         draws: Noise(42),
     };
 
-    // BF16 ViT MLP shapes (4304x1152 and 1152x4304).
+    // BF16 ViT MLP shapes (GEMV + WMMA).
     for (k, n) in [(1152u64, 4304u64), (4304, 1152)] {
         let g = linear(&rows, k, n);
         for m in [1u64, 16, 64, 256] {
@@ -755,7 +865,7 @@ fn rocm_gpu_parity() {
         check_trellis_case((k_bits, book, rot, 1), [512, 512], m, &mut env);
     }
 
-    // Fused ViT epilogues on BF16 (direct and split-K reduce).
+    // Fused ViT epilogues on BF16 (direct and split-K).
     let bf_base = linear(&rows, 1024, 512);
     for (g, has_res) in epi_graphs(&bf_base, true, false) {
         for m in [16u64, 64] {

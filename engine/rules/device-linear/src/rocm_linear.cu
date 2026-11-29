@@ -50,65 +50,72 @@ TESSERA_FN float load_bias_1(const u8* p, u32 col, bool bf16) {
                 : reinterpret_cast<const float*>(p)[col];
 }
 
-TESSERA_FN float apply_mm_act(float v, u32 mode, const float* other, const u8* bias_p, u64 idx,
-                              u32 col) {
+TESSERA_FN float load_mm_bias(u32 mode, const float* other, const u8* bias_p, u32 col) {
     u32 base = mode & 15u;
     bool bf16 = (mode & 16u) != 0u;
+    if (base == 2u || base == 6u || base == 7u) {
+        return load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+    }
+    return (base == 8u) ? load_bias_1(bias_p, col, bf16) : 0.0f;
+}
+
+TESSERA_FN float mm_act_val(float v, u32 base, float bv, const float* other, u64 idx) {
     if (base == 1u) return v + other[idx];
-    if (base == 2u) return v + load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
+    if (base == 2u) return v + bv;
     if (base == 3u) return (v / (1.0f + expf(-v))) * other[idx];
     if (base == 4u) return v * other[idx];
     if (base == 5u) return v / (1.0f + expf(-v));
-    if (base == 6u) {
-        return gelu_tanh(v + load_bias_1(reinterpret_cast<const u8*>(other), col, bf16));
-    }
-    if (base == 7u) {
-        return gelu_exact(v + load_bias_1(reinterpret_cast<const u8*>(other), col, bf16));
-    }
-    if (base == 8u) return v + load_bias_1(bias_p, col, bf16) + other[idx];
+    if (base == 6u) return gelu_tanh(v + bv);
+    if (base == 7u) return gelu_exact(v + bv);
+    if (base == 8u) return v + bv + other[idx];
     return v;
 }
 
+TESSERA_FN float apply_mm_act(float v, u32 mode, const float* other, const u8* bias_p, u64 idx,
+                              u32 col) {
+    return mm_act_val(v, mode & 15u, load_mm_bias(mode, other, bias_p, col), other, idx);
+}
+
+TESSERA_FN void unpack8_bf16(uint4 wv, float (&w)[8]) {
+    w[0] = __uint_as_float(wv.x << 16u);
+    w[1] = __uint_as_float(wv.x & 0xFFFF0000u);
+    w[2] = __uint_as_float(wv.y << 16u);
+    w[3] = __uint_as_float(wv.y & 0xFFFF0000u);
+    w[4] = __uint_as_float(wv.z << 16u);
+    w[5] = __uint_as_float(wv.z & 0xFFFF0000u);
+    w[6] = __uint_as_float(wv.w << 16u);
+    w[7] = __uint_as_float(wv.w & 0xFFFF0000u);
+}
+
+TESSERA_FN float fma8(float s, const float (&w)[8], float4 x0, float4 x1) {
+    s = fmaf(w[0], x0.x, s);
+    s = fmaf(w[1], x0.y, s);
+    s = fmaf(w[2], x0.z, s);
+    s = fmaf(w[3], x0.w, s);
+    s = fmaf(w[4], x1.x, s);
+    s = fmaf(w[5], x1.y, s);
+    s = fmaf(w[6], x1.z, s);
+    return fmaf(w[7], x1.w, s);
+}
+
 TESSERA_FN float dot8_bf16(uint4 wv, const float* xp) {
-    float4 x0 = *reinterpret_cast<const float4*>(xp);
-    float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
-    float s = prim::from_bf16(static_cast<u16>(wv.x)) * x0.x;
-    s += prim::from_bf16(static_cast<u16>(wv.x >> 16u)) * x0.y;
-    s += prim::from_bf16(static_cast<u16>(wv.y)) * x0.z;
-    s += prim::from_bf16(static_cast<u16>(wv.y >> 16u)) * x0.w;
-    s += prim::from_bf16(static_cast<u16>(wv.z)) * x1.x;
-    s += prim::from_bf16(static_cast<u16>(wv.z >> 16u)) * x1.y;
-    s += prim::from_bf16(static_cast<u16>(wv.w)) * x1.z;
-    s += prim::from_bf16(static_cast<u16>(wv.w >> 16u)) * x1.w;
-    return s;
+    float wf[8];
+    unpack8_bf16(wv, wf);
+    return fma8(0.0f, wf, *reinterpret_cast<const float4*>(xp),
+                *reinterpret_cast<const float4*>(xp + 4u));
 }
 
 TESSERA_FN void store_tile_act(v8f a, const float* other, const u8* bias_p, float* y, u32 rm,
                                u32 col, u32 m, u32 n, u32 mode, u32 half_r) {
     if (col >= n) return;
     u32 base = mode & 15u;
-    bool bf16 = (mode & 16u) != 0u;
-    float bv = 0.0f;
-    if (base == 2u || base == 6u || base == 7u) {
-        bv = load_bias_1(reinterpret_cast<const u8*>(other), col, bf16);
-    } else if (base == 8u) {
-        bv = load_bias_1(bias_p, col, bf16);
-    }
+    float bv = load_mm_bias(mode, other, bias_p, col);
 #pragma unroll
     for (u32 e = 0u; e < 8u; e++) {
         u32 row = rm + 2u * e + half_r;
         if (row < m) {
             u64 idx = u64(row) * n + col;
-            float v = a[e];
-            if (base == 1u) v += other[idx];
-            else if (base == 2u) v += bv;
-            else if (base == 3u) v = (v / (1.0f + expf(-v))) * other[idx];
-            else if (base == 4u) v *= other[idx];
-            else if (base == 5u) v = v / (1.0f + expf(-v));
-            else if (base == 6u) v = gelu_tanh(v + bv);
-            else if (base == 7u) v = gelu_exact(v + bv);
-            else if (base == 8u) v += bv + other[idx];
-            y[idx] = v;
+            y[idx] = mm_act_val(a[e], base, bv, other, idx);
         }
     }
 }
@@ -119,7 +126,8 @@ TESSERA_FN void store_wmma_grid(const v8f acc[WM][WN], const float* other, const
                                 u32 mode, u32 split, u32 lane) {
     u32 half_r = lane >> 4u;
     u32 lane16 = lane & 15u;
-    if constexpr (SPLIT) {
+    if (SPLIT || mode == 0u) {
+        u64 base = SPLIT ? u64(split) * m : 0ull;
 #pragma unroll
         for (u32 mi = 0u; mi < WM; mi++) {
 #pragma unroll
@@ -130,25 +138,7 @@ TESSERA_FN void store_wmma_grid(const v8f acc[WM][WN], const float* other, const
 #pragma unroll
                     for (u32 e = 0u; e < 8u; e++) {
                         u32 row = rm + 2u * e + half_r;
-                        if (row < m) y[(u64(split) * m + row) * n + col] = acc[mi][ni][e];
-                    }
-                }
-            }
-        }
-        return;
-    }
-    if (mode == 0u) {
-#pragma unroll
-        for (u32 mi = 0u; mi < WM; mi++) {
-#pragma unroll
-            for (u32 ni = 0u; ni < WN; ni++) {
-                u32 col = c0 + (wn_id * WN + ni) * 16u + lane16;
-                if (col < n) {
-                    u32 rm = r0 + (wm_id * WM + mi) * 16u;
-#pragma unroll
-                    for (u32 e = 0u; e < 8u; e++) {
-                        u32 row = rm + 2u * e + half_r;
-                        if (row < m) y[u64(row) * n + col] = acc[mi][ni][e];
+                        if (row < m) y[(base + row) * n + col] = acc[mi][ni][e];
                     }
                 }
             }
@@ -309,12 +299,7 @@ TESSERA_FN void rocm_mm_bf16_run(const float* x, const u16* w, const float* othe
     u32 wm_id = BM == 128u ? (warp >> 2u) : (BM == 64u ? (warp >> 1u) : 0u);
     u32 wn_id = BM == 128u ? (warp & 3u) : (BM == 64u ? (warp & 1u) : warp);
 
-    v8f acc[WM][WN];
-#pragma unroll
-    for (u32 mi = 0u; mi < WM; mi++) {
-#pragma unroll
-        for (u32 ni = 0u; ni < WN; ni++) acc[mi][ni] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    }
+    v8f acc[WM][WN] = {};
 
     u32 lane16 = lane & 15u;
     if constexpr (USE_F16) {
@@ -441,12 +426,7 @@ TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other,
     u32 wm_id = warp / WARPS_N;
     u32 wn_id = warp % WARPS_N;
 
-    v8f acc[WM][WN];
-#pragma unroll
-    for (u32 mi = 0u; mi < WM; mi++) {
-#pragma unroll
-        for (u32 ni = 0u; ni < WN; ni++) acc[mi][ni] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-    }
+    v8f acc[WM][WN] = {};
 
     u32 lane16 = lane & 15u;
     for (u32 g = g0; g < g1; g++) {
@@ -456,12 +436,7 @@ TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other,
         if constexpr (!IS_MXFP8) {
             wmma_blk_k32<WM, WN, BM, BN, HI_LO>(s_xh, s_xl, s_w, wm_id, wn_id, lane16, acc);
         } else {
-            v8f tmp[WM][WN];
-#pragma unroll
-            for (u32 mi = 0u; mi < WM; mi++) {
-#pragma unroll
-                for (u32 ni = 0u; ni < WN; ni++) tmp[mi][ni] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-            }
+            v8f tmp[WM][WN] = {};
             wmma_blk_k32<WM, WN, BM, BN, HI_LO>(s_xh, s_xl, s_w, wm_id, wn_id, lane16, tmp);
 #pragma unroll
             for (u32 ni = 0u; ni < WN; ni++) {
@@ -548,25 +523,132 @@ TESSERA_FN float gemv_mxfp8_row(const float* x, const u8* wr, u32 ng, u32 lane, 
     return wave_sum(sum);
 }
 
+template <u32 NT>
+TESSERA_FN void gemv_bf16_narrow_run(const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode,
+                                     float a, float b) {
+    constexpr u32 NW = NT / 32u;
+    u32 row = blockIdx.x;
+    if (row >= n) return;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    const u16* wr = w + u64(row) * k;
+    float sum = 0.0f;
+    for (u32 kk = tid * 8u; kk < k; kk += NT * 8u) {
+        uint4 wv = *reinterpret_cast<const uint4*>(wr + kk);
+        sum += dot8_bf16(wv, x + kk);
+    }
+    sum = wave_sum(sum);
+    __shared__ float partial[NW];
+    if (lane == 0u) partial[warp] = sum;
+    prim::block_sync();
+    if (tid == 0u) {
+        float total = 0.0f;
+#pragma unroll
+        for (u32 i = 0u; i < NW; i++) total += partial[i];
+        y[row] = apply_gemv_act(total, mode, a, b);
+    }
+}
+
+template <u32 M_TILE, u32 RN, bool SPLIT>
+TESSERA_FN void rocm_mm_bf16_mv_run(const float* x, const u16* w, const float* other,
+                                    const u8* bias_p, float* y, u32 m, u32 n, u32 k, u32 mode,
+                                    u32 ks) {
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, bx = blockIdx.x;
+    u32 bn0 = SPLIT ? bx / ks : bx, split = SPLIT ? bx - bn0 * ks : 0u;
+    u32 bn_step = SPLIT ? (gridDim.x / ks) : gridDim.x;
+    u32 k8 = k >> 3u;
+    u32 s0 = SPLIT ? (split * k8) / ks : 0u, s1 = SPLIT ? ((split + 1u) * k8) / ks : k8;
+    for (u32 bn = bn0; bn * (2u * RN) < n; bn += bn_step) {
+        u32 c0 = bn * (2u * RN) + warp * RN;
+        if (c0 >= n) return;
+        u32 cnt = (n - c0 > RN) ? RN : (n - c0);
+        float acc[M_TILE][RN] = {};
+        for (u32 idx = s0 + lane; idx < s1; idx += 32u) {
+            u32 kk = idx << 3u;
+            if constexpr (M_TILE <= 4u) {
+                float4 x0[M_TILE], x1[M_TILE];
+#pragma unroll
+                for (u32 mi = 0u; mi < M_TILE; mi++) {
+                    const float* xp = x + u64(mi) * k + kk;
+                    x0[mi] = *reinterpret_cast<const float4*>(xp);
+                    x1[mi] = *reinterpret_cast<const float4*>(xp + 4u);
+                }
+#pragma unroll
+                for (u32 r = 0u; r < RN; r++) {
+                    if (r < cnt) {
+                        float wf[8];
+                        unpack8_bf16(*reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk), wf);
+#pragma unroll
+                        for (u32 mi = 0u; mi < M_TILE; mi++) {
+                            acc[mi][r] = fma8(acc[mi][r], wf, x0[mi], x1[mi]);
+                        }
+                    }
+                }
+            } else {
+                float wf[RN][8];
+#pragma unroll
+                for (u32 r = 0u; r < RN; r++) {
+                    if (r < cnt) {
+                        unpack8_bf16(*reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk),
+                                     wf[r]);
+                    }
+                }
+#pragma unroll
+                for (u32 mi = 0u; mi < M_TILE; mi++) {
+                    if (mi < m) {
+                        const float* xp = x + u64(mi) * k + kk;
+                        float4 x0 = *reinterpret_cast<const float4*>(xp);
+                        float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
+#pragma unroll
+                        for (u32 r = 0u; r < RN; r++) {
+                            if (r < cnt) acc[mi][r] = fma8(acc[mi][r], wf[r], x0, x1);
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (u32 r = 0u; r < RN; r++) {
+            if (r >= cnt) continue;
+            u32 col = c0 + r;
+            float bv =
+                (!SPLIT && lane == 0u && mode != 0u) ? load_mm_bias(mode, other, bias_p, col) : 0.0f;
+#pragma unroll
+            for (u32 mi = 0u; mi < M_TILE; mi++) {
+                if (mi >= m) continue;
+                float v = wave_sum(acc[mi][r]);
+                if (lane != 0u) continue;
+                u64 idx = u64(mi) * n + col;
+                if constexpr (SPLIT) {
+                    y[(u64(split) * m + mi) * n + col] = v;
+                } else {
+                    y[idx] = (mode == 0u) ? v : mm_act_val(v, mode & 15u, bv, other, idx);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
     const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode, float a, float b) {
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
-    u32 base = blockIdx.x * 16u + warp * 8u;
-    for (u32 off = 0u; off < 8u; off += 4u) {
-        u32 r0 = base + off;
-        if (r0 >= n) return;
-        u32 cnt = n - r0;
-        if (cnt > 4u) cnt = 4u;
-        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (u32 r0 = blockIdx.x * 8u + warp * 4u; r0 < n; r0 += gridDim.x * 8u) {
+        u32 cnt = (n - r0 > 4u) ? 4u : (n - r0);
+        float s[4] = {};
         for (u32 kk = lane * 8u; kk < k; kk += 256u) {
             const float* xp = x + kk;
+            float4 x0 = *reinterpret_cast<const float4*>(xp);
+            float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
 #pragma unroll
             for (u32 r = 0u; r < 4u; r++) {
                 if (r < cnt) {
-                    s[r] += dot8_bf16(*reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk), xp);
+                    float wf[8];
+                    unpack8_bf16(*reinterpret_cast<const uint4*>(w + u64(r0 + r) * k + kk), wf);
+                    s[r] = fma8(s[r], wf, x0, x1);
                 }
             }
         }
@@ -580,27 +662,12 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_bf16(
 
 extern "C" __global__ __launch_bounds__(256) void rocm_gemv_bf16_narrow(
     const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode, float a, float b) {
-    u32 row = blockIdx.x;
-    if (row >= n) return;
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    const u16* wr = w + u64(row) * k;
-    float sum = 0.0f;
-    for (u32 kk = tid * 8u; kk < k; kk += 2048u) {
-        uint4 wv = *reinterpret_cast<const uint4*>(wr + kk);
-        sum += dot8_bf16(wv, x + kk);
-    }
-    sum = wave_sum(sum);
-    __shared__ float partial[8];
-    if (lane == 0u) partial[warp] = sum;
-    prim::block_sync();
-    if (tid == 0u) {
-        float total = 0.0f;
-#pragma unroll
-        for (u32 i = 0u; i < 8u; i++) total += partial[i];
-        y[row] = apply_gemv_act(total, mode, a, b);
-    }
+    gemv_bf16_narrow_run<256u>(x, w, y, n, k, mode, a, b);
+}
+
+extern "C" __global__ __launch_bounds__(128) void rocm_gemv_bf16_narrow4(
+    const float* x, const u16* w, float* y, u32 n, u32 k, u32 mode, float a, float b) {
+    gemv_bf16_narrow_run<128u>(x, w, y, n, k, mode, a, b);
 }
 
 extern "C" __global__ __launch_bounds__(64) void rocm_gemv_int4(
@@ -639,6 +706,24 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_mxfp8(
         if (lane == 0u) y[row] = s;
     }
 }
+
+#define ROCM_MM_BF16_MV_PAIR(NAME, SK_NAME, MT, RN)                                          \
+    extern "C" __global__ __launch_bounds__(64) void NAME(                                   \
+        const float* x, const u16* w, const float* other, const u8* bias_p, float* y, u32 m, \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                    \
+        rocm_mm_bf16_mv_run<MT, RN, false>(x, w, other, bias_p, y, m, n, k, mode, ks);       \
+    }                                                                                        \
+    extern "C" __global__ __launch_bounds__(64) void SK_NAME(                                \
+        const float* x, const u16* w, const float* other, const u8* bias_p, float* y, u32 m, \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                    \
+        rocm_mm_bf16_mv_run<MT, RN, true>(x, w, other, bias_p, y, m, n, k, mode, ks);        \
+    }
+
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv2, rocm_mm_bf16_mv2_sk, 2u, 4u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv3, rocm_mm_bf16_mv3_sk, 3u, 4u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv4, rocm_mm_bf16_mv4_sk, 4u, 4u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv8, rocm_mm_bf16_mv8_sk, 8u, 2u)
+#undef ROCM_MM_BF16_MV_PAIR
 
 #define ROCM_MM_BF16_DEF(NAME, BM, BN, NT, SPLIT, MINW)                                   \
     extern "C" __global__ __launch_bounds__(NT)                                           \
