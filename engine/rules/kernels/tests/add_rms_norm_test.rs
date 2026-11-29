@@ -348,4 +348,52 @@ fn plus_one_rms_parity() {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), "block_add_norm1_save");
     });
+    // Grouped reshaped (1 + w) RMS norm, standalone and fused add.
+    use tessera_graph::DimName::Heads;
+    #[derive(Weights)]
+    struct GroupedWeight {
+        #[shape(Heads * Hidden)]
+        w: tessera_trace::Vector,
+    }
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Heads, 4),
+        Dim::fixed(Hidden, 128),
+    ]);
+    let gw: GroupedWeight = declare(&m);
+    let ty = TensorType::new([Rows, Heads, Hidden], DType::F32);
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty: ty.clone(),
+        }],
+    );
+    let r = x.rms(1e-5).reshape(vec![Rows.into(), Heads * Hidden]);
+    let g = m.finish([(Role::Logits, &r.add(&r.mul_vector(&gw.w)))]);
+    assert_parity(&g, 4, &device, 1e-4, |plan| {
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].kernel.name(), "lane_norm1");
+    });
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Heads, 4),
+        Dim::fixed(Hidden, 1536),
+    ]);
+    let gw: GroupedWeight = declare(&m);
+    let port = || Port {
+        role: Role::Logits,
+        ty: ty.clone(),
+    };
+    let [x, a] = m.entry(EntryKind::Forward, [port(), port()]);
+    let h = x.add(&a);
+    let r = h.rms(1e-5).reshape(vec![Rows.into(), Heads * Hidden]);
+    let g = m.finish([
+        (Role::Logits, &r.add(&r.mul_vector(&gw.w))),
+        (Role::Logits, &h),
+    ]);
+    assert_parity(&g, 2, &device, 1e-4, |plan| {
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].kernel.name(), "block_add_norm1_save");
+    });
 }

@@ -2,7 +2,7 @@
 
 use crate::{AHEAD, WIDE};
 use tessera_codegen::prelude::*;
-use tessera_graph::{Order, Stage};
+use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{
     Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
@@ -270,6 +270,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     #[build] center: bool,
     #[build] weighted: bool,
     #[build] plus_one: bool,
+    #[build] w_groups: u32,
     #[build] biased: bool,
     #[build] save_sum: bool,
     #[build] reload_sum: bool,
@@ -294,6 +295,11 @@ fn rms_norm_lanes<const WIDE: u32>(
         return;
     }
     let at = row as u64 * width as u64;
+    let w_at = if w_groups > 1 {
+        (row % w_groups) as u64 * width as u64
+    } else {
+        0u64
+    };
     let mut in_at = at;
     if strided_in {
         in_at = row as u64 * in_stride as u64 + in_off as u64;
@@ -437,7 +443,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                     bias,
                     out,
                     at + i as u64,
-                    i as u64,
+                    w_at + i as u64,
                     vals[idx],
                     vals[idx + 1],
                     vals[idx + 2],
@@ -481,8 +487,22 @@ fn rms_norm_lanes<const WIDE: u32>(
                 s.w -= mean;
             }
             scale_store4(
-                w, bias, out, off, i as u64, s.x, s.y, s.z, s.w, inv, w_form, bias_form, out_form,
-                weighted, plus_one, biased,
+                w,
+                bias,
+                out,
+                off,
+                w_at + i as u64,
+                s.x,
+                s.y,
+                s.z,
+                s.w,
+                inv,
+                w_form,
+                bias_form,
+                out_form,
+                weighted,
+                plus_one,
+                biased,
             );
         }
     }
@@ -511,7 +531,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     load = norm_load,
     load_key = tessera_lower::load_key((
         self.rows, self.width, self.eps.to_bits(),
-        (self.weighted, self.plus_one, self.block, self.strided_in()),
+        (self.weighted, self.plus_one, self.w_groups, self.block, self.strided_in()),
         self.warps, self.cache_trips, self.ahead,
         (self.x_form.name(), self.w_form.name(), self.out_form.name()),
     )),
@@ -523,6 +543,7 @@ pub(crate) struct LaneNorm {
     pub eps: f32,
     pub weighted: bool,
     pub plus_one: bool,
+    pub w_groups: u32,
     pub block: bool,
     pub warps: u32,
     pub cache_trips: u32,
@@ -601,6 +622,7 @@ pub(crate) struct RowSpec {
     pub center: bool,
     pub weighted: bool,
     pub plus_one: bool,
+    pub w_groups: u32,
     pub keep_w: bool,
     pub biased: bool,
     pub save_sum: bool,
@@ -642,6 +664,7 @@ impl RowSpec {
             center: false,
             weighted,
             plus_one: false,
+            w_groups: 1,
             keep_w: weighted,
             biased: false,
             save_sum: false,
@@ -673,6 +696,7 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         s.center,
         s.weighted,
         s.plus_one,
+        s.w_groups,
         s.biased,
         s.save_sum,
         s.reload_sum,
@@ -767,10 +791,15 @@ fn norm_source(k: &LaneNorm) -> Source {
     let body = norm_body(k);
     let base = k.name();
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead);
+    let grp = if k.w_groups > 1 {
+        format!("_g{}", k.w_groups)
+    } else {
+        String::new()
+    };
     let st = if k.strided_in() { "_strided" } else { "" };
     let entry = match (k.x_form.name(), k.w_form.name(), k.out_form.name()) {
-        ("f32", "f32", "f32") => format!("plan_{base}{tag}{st}"),
-        (x, w, o) => format!("plan_{base}{tag}{st}_{x}_{w}_{o}"),
+        ("f32", "f32", "f32") => format!("plan_{base}{tag}{grp}{st}"),
+        (x, w, o) => format!("plan_{base}{tag}{grp}{st}_{x}_{w}_{o}"),
     };
     Source::named(body, entry)
 }
@@ -795,7 +824,7 @@ pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Opti
         reads.push(s.in_bias_form.bytes(s.width) as f64);
     }
     if s.weighted {
-        reads.push(s.w_form.bytes(s.width) as f64);
+        reads.push(s.w_form.bytes(s.width * s.w_groups as usize) as f64);
     }
     if s.biased {
         reads.push(s.bias_form.bytes(s.width) as f64);
@@ -831,8 +860,8 @@ pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Opti
     })
 }
 
-/// Matches `r + r * gain` where `r = rms(x, eps)`.
-pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usize)> {
+/// Matches `r + r * gain` where `r` is `rms(x, eps)`.
+pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usize, u32)> {
     let node = tree.node(at);
     let Term::Stage(Stage::Add) = &node.term else {
         return None;
@@ -840,12 +869,16 @@ pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usiz
     let [a, b] = node.args.as_slice() else {
         return None;
     };
-    let (len, width) = (tree.elements(at), *node.shape.last()?);
+    let (len, full_w) = (tree.elements(at), *node.shape.last()?);
     for &(r, m) in &[(*a, *b), (*b, *a)] {
-        let Term::Stage(Stage::Rms { eps }) = &tree.node(r).term else {
+        let r_base = match &tree.node(r).term {
+            Term::Op(Op::View(View::Reshape(_))) => *tree.node(r).args.first()?,
+            _ => r,
+        };
+        let Term::Stage(Stage::Rms { eps }) = &tree.node(r_base).term else {
             continue;
         };
-        let [x] = tree.node(r).args.as_slice() else {
+        let [x] = tree.node(r_base).args.as_slice() else {
             continue;
         };
         let m_node = tree.node(m);
@@ -855,15 +888,21 @@ pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usiz
         let [u, v] = m_node.args.as_slice() else {
             continue;
         };
-        let gain = if *u == r && tree.elements(*v) == width {
+        let gain = if *u == r && tree.elements(*v) == full_w {
             *v
-        } else if *v == r && tree.elements(*u) == width {
+        } else if *v == r && tree.elements(*u) == full_w {
             *u
         } else {
             continue;
         };
-        if tree.elements(*x) == len && *tree.node(*x).shape.last()? == width {
-            return Some((*x, gain, *eps, len, width));
+        let width = *tree.node(*x).shape.last()?;
+        if width > 0
+            && tree.elements(*x) == len
+            && full_w.is_multiple_of(width)
+            && (len / width).is_multiple_of(full_w / width)
+        {
+            let groups = u32::try_from(full_w / width).ok()?;
+            return Some((*x, gain, *eps, len, width, groups));
         }
     }
     None
@@ -873,6 +912,7 @@ fn norm_spec(k: &LaneNorm) -> RowSpec {
     RowSpec {
         keep_w: true,
         plus_one: k.plus_one,
+        w_groups: k.w_groups,
         strided_in: k.strided_in(),
         ..RowSpec::base(
             k.width,
@@ -893,14 +933,14 @@ fn norm_load(k: &LaneNorm, _: usize) -> Option<Load> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (x, w, eps, weighted, plus_one, len, width) =
-        if let Some((x, g, eps, len, width)) = rms_plus_one(tree, at) {
-            (x, Some(g), eps, true, true, len, width)
+    let (x, w, eps, weighted, plus_one, w_groups, len, width) =
+        if let Some((x, g, eps, len, width, groups)) = rms_plus_one(tree, at) {
+            (x, Some(g), eps, true, true, groups, len, width)
         } else {
             let site: sites::Stage = tree.site(at)?;
             let (eps, weighted) = site.rms()?;
             let w = site.operand.map(|(o, _)| o);
-            (site.x, w, eps, weighted, false, site.len, site.width)
+            (site.x, w, eps, weighted, false, 1, site.len, site.width)
         };
     if !width.is_multiple_of(WIDE as usize) {
         return None;
@@ -917,6 +957,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         eps,
         weighted,
         plus_one,
+        w_groups,
         block,
         warps: cfg.warps(width),
         cache_trips: cfg.cache_trips,

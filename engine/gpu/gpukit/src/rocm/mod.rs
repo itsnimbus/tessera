@@ -2,6 +2,8 @@
 
 mod context;
 mod e4m3_cache;
+#[cfg(test)]
+mod e4m3_cache_test;
 pub mod hip;
 
 pub use crate::launch::{KernelArgs, launch_1d};

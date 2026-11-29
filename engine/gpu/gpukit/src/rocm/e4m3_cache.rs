@@ -10,8 +10,7 @@ use crate::api::{Api, Call, Handle, Kernel, Kind, LaunchSpec};
 use crate::launch::KernelArgs;
 
 const TRELLIS_PAGED: u32 = 0x8000_0000;
-const MAX_RESERVE: u64 = 12 << 30;
-const RETRY_FREE_MIN: usize = 16 << 20;
+const RESERVE_DIV: u64 = 8;
 
 /// Maps compute-bound `rocm_pick_pf{64,128}_pmcgx` entries to cache slots.
 fn pf_slot(name: &str) -> Option<usize> {
@@ -22,19 +21,22 @@ fn pf_slot(name: &str) -> Option<usize> {
     }
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct CacheKey {
-    w_ptr: u64,
-    n: u32,
-    k: u32,
-    count: u32,
-    bits: u32,
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct CacheKey {
+    pub(super) w_ptr: u64,
+    pub(super) n: u32,
+    pub(super) k: u32,
+    pub(super) count: u32,
+    pub(super) bits: u32,
 }
 
 #[derive(Clone, Copy)]
-struct CachedBuf {
-    ptr: u64,
-    w_end: u64,
+pub(super) struct CachedBuf {
+    pub(super) ptr: u64,
+    pub(super) w_end: u64,
+    pub(super) bytes: u64,
+    pub(super) last_used: u64,
+    pub(super) pinned: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +56,8 @@ pub(crate) struct E4m3Cache {
 struct State {
     prep_stream: usize,
     prep_dirty: bool,
+    clock: u64,
+    used_bytes: u64,
     allocs: HashMap<u64, usize>,
     pinned: HashMap<u64, (u64, usize)>,
     modules: HashMap<usize, Option<ModuleFns>>,
@@ -66,6 +70,8 @@ impl Default for E4m3Cache {
             inner: Mutex::new(State {
                 prep_stream: 0,
                 prep_dirty: false,
+                clock: 0,
+                used_bytes: 0,
                 allocs: HashMap::new(),
                 pinned: HashMap::new(),
                 modules: HashMap::new(),
@@ -118,8 +124,7 @@ impl State {
                 (false, Some(buf)) => key.w_ptr < end && start < buf.w_end,
                 (false, None) => key.w_ptr >= start && key.w_ptr < end,
             };
-            let clear_neg = is_free && val.is_none() && size >= RETRY_FREE_MIN;
-            if hit || clear_neg {
+            if hit {
                 drop_keys.push(key);
             }
         }
@@ -129,6 +134,7 @@ impl State {
         }
         for key in drop_keys {
             if let Some(Some(buf)) = self.entries.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(buf.bytes);
                 api.free(buf.ptr);
             }
         }
@@ -186,9 +192,41 @@ fn mem_info(api: &Runtime) -> Option<(u64, u64)> {
     (code == 0).then_some((free as u64, total as u64))
 }
 
-fn fits_budget(need: u64, free: u64, total: u64) -> bool {
-    let reserve = (total / 4).min(MAX_RESERVE);
-    free >= need.saturating_add(reserve)
+pub(super) fn reserve_bytes(total: u64) -> u64 {
+    total / RESERVE_DIV
+}
+
+pub(super) fn fits_budget(need: u64, free: u64, total: u64) -> bool {
+    free >= need.saturating_add(reserve_bytes(total))
+}
+
+/// Picks oldest non-pinned entries totaling at least `deficit` bytes.
+pub(super) fn lru_victims(
+    entries: &HashMap<CacheKey, Option<CachedBuf>>,
+    deficit: u64,
+) -> Option<Vec<CacheKey>> {
+    if deficit == 0 {
+        return Some(Vec::new());
+    }
+    let mut cands: Vec<(u64, CacheKey, u64)> = Vec::new();
+    for (&key, val) in entries {
+        if let Some(buf) = val
+            && !buf.pinned
+        {
+            cands.push((buf.last_used, key, buf.bytes));
+        }
+    }
+    cands.sort_unstable_by_key(|&(stamp, _, _)| stamp);
+    let mut victims = Vec::new();
+    let mut freed = 0u64;
+    for (_, key, bytes) in cands {
+        victims.push(key);
+        freed = freed.saturating_add(bytes);
+        if freed >= deficit {
+            return Some(victims);
+        }
+    }
+    None
 }
 
 impl E4m3Cache {
@@ -236,6 +274,7 @@ impl E4m3Cache {
                     api.free(buf.ptr);
                 }
             }
+            s.used_bytes = 0;
             if s.prep_stream != 0 {
                 api.destroy(Kind::Stream, s.prep_stream as Handle);
                 s.prep_stream = 0;
@@ -286,14 +325,22 @@ impl E4m3Cache {
             count,
             bits,
         };
+        let capturing = !Runtime::capturing().with(std::cell::Cell::get).is_null();
         let (pf_fn, e4m3_ptr) = {
             let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(fns) = s.resolve_fns(api, kernel.module_raw()) else {
                 return Ok(false);
             };
-            if let Some(entry) = s.entries.get(&key).copied() {
+            let stamp = s.clock.wrapping_add(1);
+            if let Some(entry) = s.entries.get_mut(&key) {
                 match entry {
-                    Some(buf) => (fns.pf[slot], buf.ptr),
+                    Some(buf) => {
+                        buf.last_used = stamp;
+                        buf.pinned |= capturing;
+                        let ptr = buf.ptr;
+                        s.clock = stamp;
+                        (fns.pf[slot], ptr)
+                    }
                     None => return Ok(false),
                 }
             } else {
@@ -315,19 +362,35 @@ impl E4m3Cache {
                     .saturating_mul(n as u64)
                     .saturating_mul(k as u64);
                 let Some((free, total)) = mem_info(api) else {
-                    s.entries.insert(key, None);
                     return Ok(false);
                 };
-                if !fits_budget(need, free, total) {
-                    s.entries.insert(key, None);
+                let res = reserve_bytes(total);
+                if need.saturating_add(res) > total {
                     return Ok(false);
                 }
+                if !fits_budget(need, free, total) {
+                    let deficit = need.saturating_add(res).saturating_sub(free);
+                    let Some(victims) = lru_victims(&s.entries, deficit) else {
+                        return Ok(false);
+                    };
+                    if s.prep_dirty && s.prep_stream != 0 {
+                        api.wait(s.prep_stream as Handle)?;
+                        s.prep_dirty = false;
+                    }
+                    if !capturing {
+                        api.wait(spec.stream)?;
+                    }
+                    for vk in victims {
+                        if let Some(Some(buf)) = s.entries.remove(&vk) {
+                            s.used_bytes = s.used_bytes.saturating_sub(buf.bytes);
+                            api.free(buf.ptr);
+                        }
+                    }
+                }
                 let Ok(need_usize) = usize::try_from(need) else {
-                    s.entries.insert(key, None);
                     return Ok(false);
                 };
                 let Ok(ptr) = api.alloc(need_usize) else {
-                    s.entries.insert(key, None);
                     return Ok(false);
                 };
                 let mut dec_args = KernelArgs::new();
@@ -352,14 +415,25 @@ impl E4m3Cache {
                     return Err(e);
                 }
                 s.prep_dirty = true;
+                s.clock = stamp;
+                s.used_bytes = s.used_bytes.saturating_add(need);
                 let raw_end = key.w_ptr.saturating_add(trellis_max_bytes(key));
                 let w_end = s.owner_end(key.w_ptr).map_or(raw_end, |e| raw_end.min(e));
-                s.entries.insert(key, Some(CachedBuf { ptr, w_end }));
+                s.entries.insert(
+                    key,
+                    Some(CachedBuf {
+                        ptr,
+                        w_end,
+                        bytes: need,
+                        last_used: stamp,
+                        pinned: capturing,
+                    }),
+                );
                 (fns.pf[slot], ptr)
             }
         };
         // Non-captured launches run immediately and must wait on prep.
-        if Runtime::capturing().with(std::cell::Cell::get).is_null() {
+        if !capturing {
             self.sync_prep(api)?;
         }
         let prev = args.set_ptr_at(1, e4m3_ptr).expect("weight arg");

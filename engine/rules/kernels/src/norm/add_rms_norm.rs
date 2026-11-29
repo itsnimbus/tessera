@@ -29,7 +29,7 @@ norm_knobs!("add_rms_norm");
     load_key = tessera_lower::load_key((
         (
             self.rows, self.width, self.eps.to_bits(), self.add3,
-            self.weighted, self.plus_one, self.save_sum,
+            self.weighted, self.plus_one, self.w_groups, self.save_sum,
         ),
         (self.block, self.warps, self.cache_trips, self.ahead),
         (
@@ -46,6 +46,7 @@ pub(crate) struct AddLaneNorm {
     pub add3: bool,
     pub weighted: bool,
     pub plus_one: bool,
+    pub w_groups: u32,
     pub save_sum: bool,
     pub block: bool,
     pub warps: u32,
@@ -127,6 +128,7 @@ fn add_norm_spec(k: &AddLaneNorm) -> RowSpec {
         add2: true,
         add3: k.add3,
         plus_one: k.plus_one,
+        w_groups: k.w_groups,
         save_sum: k.save_sum,
         reload_sum: k.reload_sum(),
         ..RowSpec::base(
@@ -156,6 +158,11 @@ fn add_norm_source(k: &AddLaneNorm) -> Source {
     let body = add_norm_body(k);
     let base = k.name();
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead);
+    let grp = if k.w_groups > 1 {
+        format!("_g{}", k.w_groups)
+    } else {
+        String::new()
+    };
     let mut forms = vec![k.a_form.name(), k.b_form.name()];
     if k.add3 {
         forms.push(k.c_form.name());
@@ -168,8 +175,8 @@ fn add_norm_source(k: &AddLaneNorm) -> Source {
         forms.push(k.sum_form.name());
     }
     let entry = match forms.iter().all(|&f| f == "f32") {
-        true => format!("plan_{base}{tag}"),
-        false => format!("plan_{base}{tag}_{}", forms.join("_")),
+        true => format!("plan_{base}{tag}{grp}"),
+        false => format!("plan_{base}{tag}{grp}_{}", forms.join("_")),
     };
     Source::named(body, entry)
 }
@@ -192,14 +199,14 @@ pub(crate) fn add_operands(tree: &Tree, t: T, len: usize) -> Option<(T, T)> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (sum, w, eps, weighted, plus_one, len, width) =
-        if let Some((x, g, eps, len, width)) = rms_plus_one(tree, at) {
-            (x, Some(g), eps, true, true, len, width)
+    let (sum, w, eps, weighted, plus_one, w_groups, len, width) =
+        if let Some((x, g, eps, len, width, groups)) = rms_plus_one(tree, at) {
+            (x, Some(g), eps, true, true, groups, len, width)
         } else {
             let site: sites::Stage = tree.site(at)?;
             let (eps, weighted) = site.rms()?;
             let w = site.operand.map(|(o, _)| o);
-            (site.x, w, eps, weighted, false, site.len, site.width)
+            (site.x, w, eps, weighted, false, 1, site.len, site.width)
         };
     if !width.is_multiple_of(WIDE as usize) {
         return None;
@@ -224,6 +231,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             add3,
             weighted,
             plus_one,
+            w_groups,
             save_sum,
             block,
             warps,

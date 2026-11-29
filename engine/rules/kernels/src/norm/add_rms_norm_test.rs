@@ -11,6 +11,7 @@ fn sum_form_key_order() {
         add3: false,
         weighted: false,
         plus_one: false,
+        w_groups: 1,
         save_sum: true,
         block: true,
         warps: 8,
