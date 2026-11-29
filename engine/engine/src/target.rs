@@ -197,6 +197,7 @@ impl Hooks for Engine {
         fn slots(&self) -> usize = slots;
         fn words(&self) -> Option<usize> = words;
         fn stateful(&self) -> bool = stateful;
+        fn moe_profile(&self) -> Option<crate::MoeProfile> = moe;
         fn exact_tail_slack(&self) -> usize = ring_slack;
         fn tap_width(&self) -> Option<usize> = taps;
     }

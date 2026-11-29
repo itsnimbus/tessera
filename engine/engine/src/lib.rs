@@ -46,8 +46,8 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use spec_len::{CostModel, SpecLen};
 pub use speculate::{Drafter, SpecStats, Speculate};
-pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{Error, Event, Place, Read, Reason, Request, Row, Sink};
+pub(crate) use tessera_engine_hooks::{Hooks, MoeProfile};
 
 // The front end reaches the engine crates only through these.
 pub use tessera_device_grid::{arx, p2p, sums, whole};
@@ -180,6 +180,8 @@ pub struct Engine {
     disk: Option<tessera_kv::DiskKv>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
+    /// Sparse MoE profile from the lowered plan, if any.
+    moe: Option<MoeProfile>,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
     /// Max tokens past a boundary before sliding rings wrap.
@@ -398,6 +400,7 @@ impl Engine {
                 lanes::Lanes::new(page, table.len, slots, pages)
             }
         });
+        let moe = MoeProfile::from_plan(&graph, &plan);
         let mut runner = run(plan)?;
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
@@ -456,6 +459,7 @@ impl Engine {
             disk: None,
             pending_copies: Vec::new(),
             stateful,
+            moe,
             ring_chunk,
             ring_slack,
             verified: None,

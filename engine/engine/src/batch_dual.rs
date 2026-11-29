@@ -9,16 +9,10 @@ use crate::mtp_draft::{MtpDrafter, flush_mtp, take_cols};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
-use interleave::{Cooldown, Interleave, Work};
 use std::collections::VecDeque;
-use tessera_engine_hooks::Kept;
-use tessera_engine_hooks::Sink;
+use tessera_engine_hooks::interleave::{Cooldown, Interleave, Work};
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, Head, Hooks, Request, Row, TapsBuf, TapsIn};
-
-mod interleave;
-#[cfg(test)]
-mod interleave_test;
+use tessera_engine_hooks::{Error, Head, Hooks, Kept, Request, Row, Sink, TapsBuf, TapsIn};
 
 /// Context rows retained per slot for DFlash tail promotion.
 pub(crate) const DFLASH_TAIL_WIN: usize = 128;
@@ -634,6 +628,7 @@ impl<'a> BatchDFlash<'a> {
         }
         let wants = self.drafter.draft_wants();
         let max_rows = self.draft_ctx.max(self.drafter.slots() * self.block);
+        let mut drafted = Vec::with_capacity(jobs.len());
         let mut i = 0;
         while i < jobs.len() {
             let mut end = i;
@@ -659,15 +654,42 @@ impl<'a> BatchDFlash<'a> {
                 .collect();
             let outs = self.drafter.run_taps_batch(&tap_jobs, wants)?;
             let results = self.drafter.read_draft_batch(&outs, chunk.len())?;
-            for (job, (mut drafts, lp)) in chunk.iter().zip(results) {
-                let avail = drafts.len().min(job.avail);
-                let item = &mut self.active[job.active_idx];
-                let k = item.spec.choose(lp.as_deref(), avail, drafts.len());
-                drafts.truncate(k);
-                item.seq.drafts = drafts;
-                item.last_lp = lp;
+            for (job, (tokens, lp)) in chunk.iter().zip(results) {
+                let avail = tokens.len().min(job.avail);
+                drafted.push((job.active_idx, avail, tokens, lp));
             }
             i = end;
+        }
+        let moe = self.core.target.moe_profile();
+        let adaptive = self.spec_len.is_adaptive();
+        let ks: Vec<usize> = if (self.active.len() > 1 && (moe.is_some() || adaptive))
+            || (adaptive && moe.is_some())
+        {
+            let mut base_rows = 0;
+            for (idx, item) in self.active.iter().enumerate() {
+                if !drafted.iter().any(|(j, _, _, _)| *j == idx) {
+                    base_rows += 1 + item.seq.drafts.len();
+                }
+            }
+            let max_len = drafted.iter().map(|d| d.2.len()).max().unwrap_or(0);
+            let inputs: Vec<_> = drafted
+                .iter()
+                .map(|(idx, avail, _, lp)| (&self.active[*idx].spec, lp.as_deref(), *avail))
+                .collect();
+            SpecLen::choose_batch(&inputs, base_rows, max_len, moe)
+        } else {
+            drafted
+                .iter()
+                .map(|(idx, avail, tok, lp)| {
+                    self.active[*idx]
+                        .spec
+                        .choose(lp.as_deref(), *avail, tok.len())
+                })
+                .collect()
+        };
+        for ((idx, _, mut tokens, lp), k) in drafted.into_iter().zip(ks) {
+            tokens.truncate(k);
+            (self.active[idx].seq.drafts, self.active[idx].last_lp) = (tokens, lp);
         }
         Ok(())
     }

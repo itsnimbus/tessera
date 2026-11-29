@@ -6,10 +6,16 @@ use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
 pub mod guide;
+pub mod interleave;
+#[cfg(test)]
+mod interleave_test;
 pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+pub mod moe;
+#[cfg(test)]
+mod moe_test;
 mod place;
 pub mod sample;
 #[cfg(test)]
@@ -19,6 +25,7 @@ mod taps;
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::Kept;
 pub use lanes::Lanes;
+pub use moe::{BatchSlot, MoeProfile, choose_batch};
 pub use place::{Place, open_rank, stored_device};
 pub use sample::Sampler;
 pub use taps::{TapsBuf, TapsIn, VerifyOut};
@@ -165,6 +172,10 @@ pub trait Hooks {
     fn edits_fit(&self, n: usize) -> bool;
     /// Whether slots carry state that a kept prefix cannot restore.
     fn stateful(&self) -> bool;
+    /// Sparse MoE routing and weight-traffic profile, if applicable.
+    fn moe_profile(&self) -> Option<MoeProfile> {
+        None
+    }
     /// Whether finished slots can adopt an exact tail in place.
     fn exact_tail_reusable(&self) -> bool {
         false

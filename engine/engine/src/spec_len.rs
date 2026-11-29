@@ -2,6 +2,7 @@
 
 use length::{ADAPTIVE, FIXED, LENGTHS};
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::{BatchSlot, MoeProfile, choose_batch};
 
 mod length;
 
@@ -298,15 +299,19 @@ impl SpecLen {
         (self.bk[j][b] + self.prior * pool) / (self.bn[j][b] + self.prior)
     }
 
+    /// Marginal acceptance gains for positions `1..=k`.
+    fn marginals(&self, lp: Option<&[f32]>, k: usize) -> Vec<f64> {
+        let (mut out, mut s) = (Vec::with_capacity(k), 1.0);
+        for j in 1..=k.min(MAX_K) {
+            s *= self.cond(j, lp.and_then(|arr| arr.get(j - 1).copied()));
+            out.push(s);
+        }
+        out
+    }
+
     /// Expected committed tokens `E(k)` and tokens per ms.
     pub fn ratio(&self, k: usize, lp: Option<&[f32]>, drafted: usize) -> (f64, f64) {
-        let mut e = 1.0;
-        let mut s = 1.0;
-        for j in 1..=k.min(MAX_K) {
-            let l = lp.and_then(|arr| arr.get(j - 1).copied());
-            s *= self.cond(j, l);
-            e += s;
-        }
+        let e = 1.0 + self.marginals(lp, k).into_iter().sum::<f64>();
         let ms = self.cost.verify_ms(k + 1) + self.cost.draft_ms(drafted.max(k));
         (e, e / ms)
     }
@@ -319,6 +324,42 @@ impl SpecLen {
     /// Picks draft count `k` to verify from `n` drafts.
     pub fn choose(&self, lp: Option<&[f32]>, n: usize, drafted: usize) -> usize {
         self.pick(lp, n, drafted).0
+    }
+
+    /// Picks per-slot draft counts for a batched verify launch.
+    pub fn choose_batch(
+        slots: &[(&SpecLen, Option<&[f32]>, usize)],
+        base_rows: usize,
+        drafted: usize,
+        moe: Option<MoeProfile>,
+    ) -> Vec<usize> {
+        let Some(&(first, _, _)) = slots.first() else {
+            return Vec::new();
+        };
+        let items: Vec<BatchSlot> = slots
+            .iter()
+            .map(|&(s, lp, avail)| {
+                let limit = avail.min(s.max_k);
+                BatchSlot {
+                    limit,
+                    marginals: s.marginals(lp, limit),
+                    allow_zero: s.allow_zero,
+                }
+            })
+            .collect();
+        let lv = if first.is_adaptive() {
+            first.levels()
+        } else {
+            &DEFAULT_LEVELS
+        };
+        let c = first.cost;
+        choose_batch(
+            &items,
+            lv,
+            base_rows,
+            (c.base_ms, c.per_row_ms, c.draft_ms(drafted)),
+            moe,
+        )
     }
 
     /// Best `(k, tokens_per_ms)` across allowed levels up to `n`.

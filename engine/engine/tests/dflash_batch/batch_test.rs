@@ -356,11 +356,16 @@ fn inkling2_batch_dflash_stateful() {
         while b.step().unwrap() {}
         collect_ids(&rx.try_iter().collect::<Vec<_>>())
     };
-    let prompts: &[(&[u32], usize)] = &[(&[1, 3, 5, 2], 7), (&[4, 9, 2, 6, 1], 9), (&[7, 2, 8], 6)];
+    let prompts: &[(&[u32], usize)] = &[
+        (&[1, 3, 5, 2], 7),
+        (&[4, 9, 2, 6, 1], 9),
+        (&[7, 2, 8], 6),
+        (&[5, 1, 6, 3], 8),
+    ];
     let want: Vec<Vec<u32>> = prompts.iter().map(|&(p, m)| plain_one(p, m)).collect();
     for paged in [false, true] {
         let recipe = paged_recipe(paged);
-        for slice in [&prompts[..1], prompts] {
+        for slice in [&prompts[..1], &prompts[..2], prompts] {
             let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
             let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
             assert_eq!(run_batch_reqs(&mut te, &mut dr, slice), want[..slice.len()]);
@@ -368,15 +373,12 @@ fn inkling2_batch_dflash_stateful() {
         let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
         let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
         let mut batch = make_batch(&mut te, &mut dr, Some(6), true);
-        let base = [1u32, 3, 5, 2, 7];
+        let (base, diverged) = ([1u32, 3, 5, 2, 7], [1, 3, 11, 2, 7]);
         let (ids1, kept1) = run_reuse_seq(&mut batch, &[(&base, 4)]);
         let longer = [&base[..], &ids1[0][..], &[9]].concat();
-        let diverged = [1, 3, 11, 2, 7];
         let (ids2, kept2) = run_reuse_seq(&mut batch, &[(&longer, 4), (&diverged, 4)]);
-        assert_eq!((kept1[0], kept2[1]), (0, 0));
-        assert!(kept2[0] >= base.len() + ids1[0].len() - 1);
+        assert!(kept1[0] == 0 && kept2[1] == 0 && kept2[0] >= base.len() + ids1[0].len() - 1);
         assert_eq!(ids1[0], plain_one(&base, 4));
-        assert_eq!(ids2[0], plain_one(&longer, 4));
-        assert_eq!(ids2[1], plain_one(&diverged, 4));
+        assert_eq!(ids2, vec![plain_one(&longer, 4), plain_one(&diverged, 4)]);
     }
 }
