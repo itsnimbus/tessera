@@ -9,7 +9,7 @@ use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
-const ROCM_SMEM: usize = 10 * 1024;
+const ROCM_SMEM: usize = 17 * 1024;
 const MAX_GROUP_EXPERTS: usize = 2047;
 const GROUP_SMEM: usize = (MAX_GROUP_EXPERTS + 1) * 2 * 4;
 const ROCM_MOE: &str = include_str!("rocm_moe.cu");
@@ -23,14 +23,34 @@ fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
     rows.min(rows / bm + count + 1)
 }
 
-fn picked_name(bm: usize, turned: bool) -> &'static str {
-    match (bm, turned) {
-        (0, true) => "rocm_picked_trellis_t",
-        (0, false) => "rocm_picked_trellis",
-        (4, true) => "rocm_picked_trellis_grp_t",
-        (4, false) => "rocm_picked_trellis_grp",
-        (_, true) => "rocm_picked_pf_t",
-        (_, false) => "rocm_picked_pf",
+fn pick_ks(rows: usize, n: usize, k: usize, bm: usize) -> usize {
+    let ibs = k / BLOCK;
+    let groups = rows * (n / BLOCK);
+    if bm >= 16 || ibs <= 1 || groups >= 256 {
+        return 1;
+    }
+    let want = 400usize.div_ceil(groups.max(1)).min(ibs).min(8);
+    let mut best = 1;
+    for d in 2..=want {
+        if ibs.is_multiple_of(d) {
+            best = d;
+        }
+    }
+    best
+}
+
+fn picked_name(bm: usize, ks: usize, turned: bool) -> &'static str {
+    match (bm, ks > 1, turned) {
+        (0, false, true) => "rocm_picked_trellis_t",
+        (0, false, false) => "rocm_picked_trellis",
+        (0, true, true) => "rocm_picked_trellis_sk_t",
+        (0, true, false) => "rocm_picked_trellis_sk",
+        (4, false, true) => "rocm_picked_trellis_grp_t",
+        (4, false, false) => "rocm_picked_trellis_grp",
+        (4, true, true) => "rocm_picked_trellis_grp_sk_t",
+        (4, true, false) => "rocm_picked_trellis_grp_sk",
+        (_, _, true) => "rocm_picked_pf_t",
+        (_, _, false) => "rocm_picked_pf",
     }
 }
 
@@ -71,7 +91,7 @@ fn prep_smem(bm: usize) -> usize {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.site.form.suffixed(picked_name(self.bm, self.site.turned)),
+    name = self.site.form.suffixed(picked_name(self.bm, self.ks, self.site.turned)),
     sizes = [self.site.rows, self.site.n, self.site.k],
     work = self.site.rows * self.site.n * self.site.k,
     accepts = picked_accepts,
@@ -90,6 +110,7 @@ fn prep_smem(bm: usize) -> usize {
         self.site.post,
         self.site.form.name(),
         self.bm,
+        self.ks,
     )),
     unproven,
 )]
@@ -98,6 +119,7 @@ struct RocmPickedTrellis {
     bits: u32,
     book: u32,
     bm: usize,
+    ks: usize,
 }
 
 fn picked_accepts(k: &RocmPickedTrellis, input: usize, form: &dyn Stored) -> bool {
@@ -114,10 +136,17 @@ fn picked_accepts(k: &RocmPickedTrellis, input: usize, form: &dyn Stored) -> boo
 }
 
 fn load(k: &RocmPickedTrellis, _: usize) -> Option<Load> {
-    if k.bm == 0 {
-        return Some(k.site.load(BLOCK, THREADS));
-    }
     let s = k.site;
+    if k.bm == 0 {
+        let mut l = s.load(BLOCK, THREADS);
+        l.group_bytes = ROCM_SMEM as f64;
+        if k.ks > 1 {
+            l.threads *= k.ks;
+            l.trips = ((s.k / BLOCK) / k.ks).max(1) as f64;
+            l.written *= k.ks as f64;
+        }
+        return Some(l);
+    }
     let tiles = max_pick_tiles(s.rows, s.count, k.bm);
     let out = s.rows * s.n;
     let mut reads = if k.bm == 4 {
@@ -128,7 +157,10 @@ fn load(k: &RocmPickedTrellis, _: usize) -> Option<Load> {
             (4 * (1 + 3 * tiles + s.rows)) as f64,
         ];
         if s.turned {
-            r.extend([(4 * active * s.k) as f64, (4 * active * s.n) as f64]);
+            r.push((4 * active * s.k) as f64);
+            if k.ks == 1 {
+                r.push((4 * active * s.n) as f64);
+            }
         }
         r
     } else {
@@ -143,17 +175,19 @@ fn load(k: &RocmPickedTrellis, _: usize) -> Option<Load> {
         }
         r
     };
-    if s.post == 1 {
-        reads.push((4 * s.n) as f64);
-    } else if s.post == 2 || s.post == 4 {
-        reads.push((4 * out) as f64);
+    if k.ks == 1 {
+        if s.post == 1 {
+            reads.push((4 * s.n) as f64);
+        } else if s.post == 2 || s.post == 4 {
+            reads.push((4 * out) as f64);
+        }
     }
     Some(Load {
-        threads: (s.n / BLOCK) * tiles * THREADS,
+        threads: (s.n / BLOCK) * k.ks * tiles * THREADS,
         group: THREADS,
-        trips: (s.k / BLOCK) as f64,
+        trips: ((s.k / BLOCK) / k.ks).max(1) as f64,
         reads,
-        written: (4 * out) as f64,
+        written: (4 * k.ks * out) as f64,
         flight: 1024.0,
         group_bytes: rocm_smem(k.bm) as f64,
         ..Load::default()
@@ -167,7 +201,7 @@ fn launches(k: &RocmPickedTrellis, step: &Step) -> Vec<Launch> {
         k.site.rows
     };
     let shape = Shape::Grid {
-        across: k.site.n / BLOCK,
+        across: (k.site.n / BLOCK) * k.ks,
         down,
         threads: THREADS,
     };
@@ -194,6 +228,94 @@ fn launches(k: &RocmPickedTrellis, step: &Step) -> Vec<Launch> {
         k.site.args(step, k.bits, k.book)
     };
     args.push(Arg::value(&k.site.cap));
+    if k.bm < 16 {
+        args.push(Arg::count(k.ks));
+    }
+    vec![Launch { args, shape }]
+}
+
+/// Reduces split-K picked partials and applies rotated epilogue.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "rocm_picked_reduce",
+    sizes = [self.site.rows, self.site.n, self.ks],
+    work = self.site.rows * self.site.n * self.ks,
+    accepts = reduce_accepts,
+    emits = self.site.emits(form),
+    needs = rocm_needs(0, 32, false),
+    order = Order::PerConfig,
+    source = Source::rocm(rocm_moe_source(), "rocm_pick_reduce"),
+    launches = reduce_launches,
+    load = reduce_load,
+    load_key = tessera_lower::load_key((
+        self.site.rows,
+        self.site.n,
+        self.site.count,
+        self.site.turned,
+        self.site.post,
+        self.ks,
+    )),
+    unproven,
+)]
+struct RocmPickReduce {
+    site: Coded,
+    ks: usize,
+}
+
+fn reduce_accepts(_: &RocmPickReduce, input: usize, form: &dyn Stored) -> bool {
+    if input == 1 {
+        return form.name() == "u32";
+    }
+    form.name() == "f32"
+}
+
+fn reduce_load(r: &RocmPickReduce, _: usize) -> Option<Load> {
+    let s = r.site;
+    let out = s.rows * s.n;
+    let mut reads = vec![(4 * r.ks * out) as f64, (4 * s.rows) as f64];
+    if s.turned {
+        reads.push((4 * out) as f64);
+    }
+    if s.post == 1 {
+        reads.push((4 * s.n) as f64);
+    } else if s.post == 2 || s.post == 4 {
+        reads.push((4 * out) as f64);
+    }
+    Some(Load {
+        threads: (s.n / BLOCK) * s.rows * 32,
+        group: 32,
+        trips: r.ks as f64,
+        reads,
+        written: (4 * out) as f64,
+        flight: 256.0,
+        ..Load::default()
+    })
+}
+
+fn reduce_launches(r: &RocmPickReduce, step: &Step) -> Vec<Launch> {
+    let s = r.site;
+    let shape = Shape::Grid {
+        across: s.n / BLOCK,
+        down: s.rows,
+        threads: 32,
+    };
+    let sv = step.read(if s.turned { 2 } else { 0 });
+    let extra = step.read(if matches!(s.post, 1 | 2 | 4) { 3 } else { 0 });
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        sv,
+        extra,
+        step.out(),
+        Arg::count(s.rows),
+        Arg::count(s.n),
+        Arg::count(s.count),
+        Arg::count(s.first),
+        Arg::count(r.ks),
+        Arg::count(usize::from(s.turned)),
+        Arg::value(&s.post),
+        Arg::value(&s.cap),
+    ];
     vec![Launch { args, shape }]
 }
 
@@ -347,6 +469,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bits,
         book,
         bm: 0,
+        ks: 1,
     };
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= 64 && site.rows >= site.count * 2 {
         let bm = if site.rows > site.count * 12 { 32 } else { 16 };
@@ -383,9 +506,21 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(kernel, pf_reads, site.rows * site.n),
         ]);
     }
+    let reduce_draft = |part: usize, ks: usize| {
+        let mut red_reads = vec![Read::Draft(part), Read::Node(reads[2])];
+        if site.turned {
+            red_reads.push(Read::Node(reads[4]));
+        }
+        if matches!(site.post, 1 | 2 | 4) {
+            red_reads.push(Read::Node(reads[5]));
+        }
+        Draft::new(RocmPickReduce { site, ks }, red_reads, site.rows * site.n)
+    };
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= 16 {
         let bm = 4;
+        let ks = pick_ks(site.rows, site.n, site.k, bm);
         kernel.bm = bm;
+        kernel.ks = ks;
         let tiles = max_pick_tiles(site.rows, site.count, bm);
         let group = RocmPickGroup {
             rows: site.rows,
@@ -395,12 +530,23 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let mut grp_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
         grp_reads[2] = Read::Draft(0);
-        return Some(vec![
+        let mut drafts = vec![
             Draft::new(group, [Read::Node(reads[2])], 1 + 3 * tiles + site.rows),
-            Draft::new(kernel, grp_reads, site.rows * site.n),
-        ]);
+            Draft::new(kernel, grp_reads, ks * site.rows * site.n),
+        ];
+        if ks > 1 {
+            drafts.push(reduce_draft(1, ks));
+        }
+        return Some(drafts);
     }
-    Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
+    let ks = pick_ks(site.rows, site.n, site.k, 0);
+    kernel.ks = ks;
+    let red = (ks > 1).then(|| reduce_draft(0, ks));
+    let mut drafts = vec![Draft::new(kernel, reads, ks * site.rows * site.n)];
+    if let Some(d) = red {
+        drafts.push(d);
+    }
+    Some(drafts)
 }
 
 rocm_rule!("rocm_picked_trellis", propose_rocm);

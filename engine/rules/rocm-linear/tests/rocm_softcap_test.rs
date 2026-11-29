@@ -190,13 +190,13 @@ fn rdna3_mix_dev() -> Device {
 fn rocm_softcap_selection() {
     let dev = rdna3_mix_dev();
     let g = inkling_moe_graph([128, 8, 2304, 1152], 4.0, 25.0);
-    for (m, want_n, want_prep, want_prefix) in [
-        (1u64, 4usize, 0usize, "rocm_picked_trellis_t"),
-        (2, 5, 0, "rocm_picked_trellis_grp_t"),
-        (4, 5, 0, "rocm_picked_trellis_grp_t"),
-        (32, 8, 3, "rocm_picked_pf_t"),
-        (256, 8, 3, "rocm_picked_pf_t"),
-        (600, 8, 3, "rocm_picked_pf_t"),
+    for (m, want_n, want_prep, want_red, want_prefix) in [
+        (1u64, 7usize, 0usize, 3usize, "rocm_picked_trellis_sk_t"),
+        (2, 7, 0, 2, "rocm_picked_trellis_grp"),
+        (4, 5, 0, 0, "rocm_picked_trellis_grp_t"),
+        (32, 8, 3, 0, "rocm_picked_pf_t"),
+        (256, 8, 3, 0, "rocm_picked_pf_t"),
+        (600, 8, 3, 0, "rocm_picked_pf_t"),
     ] {
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -213,6 +213,14 @@ fn rocm_softcap_selection() {
         assert_eq!(
             prep_count, want_prep,
             "m={m}: expected {want_prep} rocm_picked_prep, got {names:?}"
+        );
+        let red_count = names
+            .iter()
+            .filter(|&&nm| nm == "rocm_picked_reduce")
+            .count();
+        assert_eq!(
+            red_count, want_red,
+            "m={m}: expected {want_red} rocm_picked_reduce, got {names:?}"
         );
         let pick_count = names
             .iter()
