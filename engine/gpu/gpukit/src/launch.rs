@@ -122,6 +122,30 @@ impl KernelArgs {
         self.args.iter_mut().map(Arg::as_mut_ptr).collect()
     }
 
+    #[cfg(feature = "rocm")]
+    pub(crate) fn ptr_at(&self, index: usize) -> Option<u64> {
+        match self.args.get(index) {
+            Some(Arg::Pointer(p)) => Some(*p),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "rocm")]
+    pub(crate) fn u32_at(&self, index: usize) -> Option<u32> {
+        match self.args.get(index) {
+            Some(Arg::Value { words, len }) if *len == 4 => Some(words[0] as u32),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "rocm")]
+    pub(crate) fn set_ptr_at(&mut self, index: usize, ptr: u64) -> Option<u64> {
+        match self.args.get_mut(index) {
+            Some(Arg::Pointer(slot)) => Some(std::mem::replace(slot, ptr)),
+            _ => None,
+        }
+    }
+
     /// Each argument in order, for binding by index.
     pub fn bound(&self) -> impl Iterator<Item = Bound<'_>> {
         self.args.iter().map(|a| match a {

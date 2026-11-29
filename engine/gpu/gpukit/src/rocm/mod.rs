@@ -1,6 +1,7 @@
 //! ROCm backend. HIP and hiprtc load at runtime with dlopen.
 
 mod context;
+mod e4m3_cache;
 pub mod hip;
 
 pub use crate::launch::{KernelArgs, launch_1d};

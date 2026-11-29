@@ -354,3 +354,161 @@ fn rocm_softcap_prefill_parity() {
         (100, 4.5, 22.0),
     ]);
 }
+
+#[cfg(feature = "rocm")]
+#[test]
+fn rocm_e4m3_pf_parity() {
+    use tessera_gpukit::device::Device as _;
+    use tessera_gpukit::launch::{KernelArgs, launch_grid};
+    use tessera_gpukit::rocm::cached_context;
+    use tessera_lower::Source;
+
+    if picked() != Some(Backend::Rocm) {
+        return;
+    }
+    let ctx = cached_context().unwrap();
+    let g = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
+    let plan = lower(
+        &g,
+        0,
+        &[(Rows, 16)],
+        &Device::default().on(ctx.platform()).pinned(mix_pins()),
+    )
+    .unwrap();
+    let text = plan
+        .steps
+        .iter()
+        .find_map(|s| match s.kernel.source() {
+            Source::Fixed { text, entry, .. } if entry.starts_with("rocm_pick_pf") => {
+                Some(text[Backend::Rocm])
+            }
+            _ => None,
+        })
+        .expect("rocm_pick_pf step");
+    let k_grp = ctx.compile(text, "rocm_pick_group").unwrap();
+    let k_prep = ctx.compile(text, "rocm_pick_prep").unwrap();
+    let [ex, n, k] = [8usize, 256, 256];
+    let mut rng = Noise(0xE433_CAFE);
+    let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let make_uni = |bits: usize, r: &mut Noise| {
+        let raw: Vec<u8> = (0..ex * k * n * bits / 8)
+            .map(|_| (r.word() & 0xFF) as u8)
+            .collect();
+        trellis::packed(k, n, 2, &raw)
+    };
+
+    for (bits, bytes) in [
+        (0u32, pack_mix(ex, k, n, &widths, &mut rng).0),
+        (2, make_uni(2, &mut rng)),
+        (3, make_uni(3, &mut rng)),
+        (4, make_uni(4, &mut rng)),
+    ] {
+        let dw = ctx.alloc(bytes.len()).unwrap();
+        let adj = ctx.alloc(4096).unwrap();
+        ctx.upload(dw, &bytes).unwrap();
+        let su: Vec<f32> = (0..ex * k)
+            .map(|_| if rng.word() & 1 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let sv: Vec<f32> = (0..ex * n)
+            .map(|_| if rng.word() & 1 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let dsu = ctx.alloc(su.len() * 4).unwrap();
+        let dsv = ctx.alloc(sv.len() * 4).unwrap();
+        ctx.upload(dsu, &f32_bytes(&su)).unwrap();
+        ctx.upload(dsv, &f32_bytes(&sv)).unwrap();
+
+        for (bm, pm_entry, gen_entry) in [
+            (16usize, "rocm_pick_pf16_pmcgx", "rocm_pick_pf16_gen"),
+            (32, "rocm_pick_pf32_pmcgx", "rocm_pick_pf32_gen"),
+            (64, "rocm_pick_pf64_pmcgx", "rocm_pick_pf64_gen"),
+            (128, "rocm_pick_pf128_pmcgx", "rocm_pick_pf128_gen"),
+        ] {
+            let rows = bm * ex - 7;
+            let mt = rows.min(rows / bm + ex + 1);
+            let mlen = 2 + 4 * mt + rows;
+            let pre_len = rows.min(rows / 16 + ex) * 16 * k;
+            let xv: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
+            let ids: Vec<u32> = (0..rows)
+                .map(|r| (rng.word() as usize + r) as u32 % ex as u32)
+                .collect();
+            let dx = ctx.alloc(xv.len() * 4).unwrap();
+            let dids = ctx.alloc(rows * 4).unwrap();
+            let dmeta = ctx.alloc(mlen * 4).unwrap();
+            let dpre = ctx.alloc(pre_len * 2).unwrap();
+            let do_cache = ctx.alloc(rows * n * 4).unwrap();
+            let do_ref = ctx.alloc(rows * n * 4).unwrap();
+            ctx.upload(dx, &f32_bytes(&xv)).unwrap();
+            ctx.upload(dids, &u32_bytes(&ids)).unwrap();
+
+            let mut ga = KernelArgs::new();
+            ga.device_ptr(dids)
+                .device_ptr(dmeta)
+                .u32(rows as u32)
+                .u32(ex as u32)
+                .u32(0)
+                .u32(bm as u32);
+            launch_grid(ctx, &k_grp, 1, 1, 256, 0, &mut ga).unwrap();
+
+            let mut pa = KernelArgs::new();
+            pa.device_ptr(dx)
+                .device_ptr(dmeta)
+                .device_ptr(dsu)
+                .device_ptr(dpre)
+                .u32(rows as u32)
+                .u32(k as u32)
+                .u32(ex as u32)
+                .u32(1)
+                .u32(bm as u32)
+                .u32(1);
+            launch_grid(ctx, &k_prep, k / 128, mt, 256, 0, &mut pa).unwrap();
+
+            let k_pm = ctx.compile(text, pm_entry).unwrap();
+            let k_gen = ctx.compile(text, gen_entry).unwrap();
+            let run_pf = |kern, out| {
+                let mut a = KernelArgs::new();
+                a.device_ptr(dpre)
+                    .device_ptr(dw)
+                    .device_ptr(dmeta)
+                    .device_ptr(dsv)
+                    .device_ptr(dsv)
+                    .device_ptr(out)
+                    .u32(rows as u32)
+                    .u32(n as u32)
+                    .u32(k as u32)
+                    .u32(ex as u32)
+                    .u32(bits)
+                    .u32(2)
+                    .u32(1)
+                    .u32(0)
+                    .f32(0.0);
+                launch_grid(ctx, kern, n / 128, mt, 256, 0, &mut a).unwrap();
+            };
+            run_pf(&k_pm, do_cache);
+            let graph = ctx
+                .capture(|| -> Result<(), tessera_gpukit::Error> {
+                    run_pf(&k_pm, do_cache);
+                    Ok(())
+                })
+                .unwrap();
+            ctx.zero(adj, 4096).unwrap();
+            ctx.replay(&graph).unwrap();
+            run_pf(&k_gen, do_ref);
+            ctx.synchronize().unwrap();
+
+            let mut got = vec![0u8; rows * n * 4];
+            let mut want = vec![0u8; rows * n * 4];
+            ctx.download(do_cache, &mut got).unwrap();
+            ctx.download(do_ref, &mut want).unwrap();
+            assert_eq!(got, want, "bits={bits} bm={bm}: E4M3 cache mismatch");
+
+            for p in [dx, dids, dmeta, dpre, do_cache, do_ref] {
+                ctx.free(p);
+            }
+        }
+        for p in [adj, dw, dsu, dsv] {
+            ctx.free(p);
+        }
+    }
+}

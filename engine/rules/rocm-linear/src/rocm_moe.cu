@@ -491,11 +491,10 @@ TESSERA_FN bool rocm_pick_start(const u8* w, const u32* ids, float* out, u32 row
     return true;
 }
 
-// Loads one grouped work tile and zeros off-rank rows.
+// Loads grouped work tile header and zeros off-rank rows.
 template <u32 BM>
-TESSERA_FN bool rocm_pf_start(const u8* w, const u32* meta, float* out, u32 rows, u32 n, u32 k,
-                              u32 count, u32 bits, u32 ks, u32* row_ids, u32& ob, u32& split,
-                              u32& e, u32& ek, u32& nr, u32& st, const u8*& mat) {
+TESSERA_FN bool rocm_pf_tile_init(const u32* meta, float* out, u32 rows, u32 n, u32 count, u32 ks,
+                                  u32* row_ids, u32& ob, u32& split, u32& e, u32& nr, u32& st) {
     u32 bx = blockIdx.x;
     ob = (ks > 1u) ? (bx / ks) : bx;
     split = (ks > 1u) ? (bx - ob * ks) : 0u;
@@ -516,9 +515,221 @@ TESSERA_FN bool rocm_pf_start(const u8* w, const u32* meta, float* out, u32 rows
     if (tid < nr) row_ids[tid] = order[start + tid];
     prim::block_sync();
     e = b;
-    if (bits != 0u && tid == 0u && ob == 0u && split == 0u) trellis::note_hit(w, e);
+    return true;
+}
+
+// Loads one grouped work tile and resolves its trellis matrix.
+template <u32 BM>
+TESSERA_FN bool rocm_pf_start(const u8* w, const u32* meta, float* out, u32 rows, u32 n, u32 k,
+                              u32 count, u32 bits, u32 ks, u32* row_ids, u32& ob, u32& split,
+                              u32& e, u32& ek, u32& nr, u32& st, const u8*& mat) {
+    if (!rocm_pf_tile_init<BM>(meta, out, rows, n, count, ks, row_ids, ob, split, e, nr, st)) {
+        return false;
+    }
+    if (bits != 0u && threadIdx.x == 0u && ob == 0u && split == 0u) trellis::note_hit(w, e);
     mat = rocm_picked_mat(w, n, k, bits, e, ek);
     return true;
+}
+
+// Encodes one E4M3-rounded f16 bit pattern to an E4M3 byte.
+TESSERA_FN u32 rocm_f16_to_e4m3(u32 h) {
+    u32 s = (h >> 8u) & 0x80u, mag = h & 0x7FFFu;
+    if (__builtin_expect(mag >= 0x2400u, 1)) return s | (((mag >> 7u) - 0x40u) & 0x7Fu);
+    float f = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(mag)));
+    return s | (static_cast<u32>(f * 512.0f + 0.5f) & 7u);
+}
+
+// Packs two E4M3-rounded f16 values into two E4M3 bytes.
+TESSERA_FN u16 rocm_pack_e4m3x2(u32 h2) {
+    return static_cast<u16>(rocm_f16_to_e4m3(h2 & 0xFFFFu) | (rocm_f16_to_e4m3(h2 >> 16u) << 8u));
+}
+
+// Expands two E4M3 bytes selected by `sel` into exact f16x2.
+TESSERA_FN u32 rocm_e4m3x2_f16x2(u32 w, u32 sel) {
+    u32 p = __builtin_amdgcn_perm(0u, w, sel);
+    u32 h = ((p << 8u) & 0x80008000u) | ((p << 7u) & 0x3FFF3FFFu);
+    trellis::f16x2 v = __builtin_bit_cast(trellis::f16x2, h) *
+                       (trellis::f16x2){static_cast<_Float16>(256.0f), static_cast<_Float16>(256.0f)};
+    return __builtin_bit_cast(u32, v);
+}
+
+// Unpacks 16 tile-packed E4M3 weights into one f16x16 fragment.
+TESSERA_FN trellis::f16x16 rocm_unpack_e4m3(uint4 q) {
+    u32 out[8] = {
+        rocm_e4m3x2_f16x2(q.x, 0x04010400u), rocm_e4m3x2_f16x2(q.x, 0x04030402u),
+        rocm_e4m3x2_f16x2(q.y, 0x04010400u), rocm_e4m3x2_f16x2(q.y, 0x04030402u),
+        rocm_e4m3x2_f16x2(q.z, 0x04010400u), rocm_e4m3x2_f16x2(q.z, 0x04030402u),
+        rocm_e4m3x2_f16x2(q.w, 0x04010400u), rocm_e4m3x2_f16x2(q.w, 0x04030402u),
+    };
+    return __builtin_bit_cast(trellis::f16x16, out);
+}
+
+struct alignas(16) rocm_dec_smem {
+    u32 wtiles[2][2048];
+    u16 tile[8][16][8];
+};
+
+// Decodes one expert's 128-col trellis strip into tile-packed E4M3.
+template <u32 K>
+TESSERA_FN void rocm_dec_e4m3_body(rocm_dec_smem& sm, const u8* w, const u8* mat, u8* dst, u32 n,
+                                   u32 k, u32 e, u32 ob) {
+    constexpr u32 TW = 8u * K;
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, g = lane >> 2u, p = lane & 3u;
+    rocm_walk wk = rocm_walk_init<K>(w, mat, n, k, ob);
+    trellis::word_map wm = trellis::map_word<K>(lane);
+    u8* dst_base = dst + (u64(e) * (n >> 7u) + ob) * u64(k >> 4u) * 2048u;
+    u32 nw[8];
+    if (wk.blk_per > 0u) {
+        trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
+        trellis::blk_store<K>(nw, tid, sm.wtiles[0]);
+        prim::block_sync();
+    }
+    for (u32 ib = 0u; ib < wk.blk_per; ib++) {
+        u32 cur = ib & 1u, nxt = cur ^ 1u;
+        if (ib + 1u < wk.blk_per) {
+            wk.gb += wk.sG;
+            trellis::blk_load<K>(wk.gb, tid, wk.aligned, nw);
+        }
+#pragma clang loop unroll(disable)
+        for (u32 u = 0u; u < 8u; u++) {
+            u32 raw = (K == 4u || lane < TW) ? sm.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
+            u32 fa[4];
+            trellis::decode_word<K, trellis::BOOK_PMCGX>(raw, wm, fa);
+            sm.tile[j][g][p] = rocm_pack_e4m3x2(fa[0]);
+            sm.tile[j][g + 8u][p] = rocm_pack_e4m3x2(fa[1]);
+            sm.tile[j][g][p + 4u] = rocm_pack_e4m3x2(fa[2]);
+            sm.tile[j][g + 8u][p + 4u] = rocm_pack_e4m3x2(fa[3]);
+            asm volatile("" ::: "memory");
+            if (lane < 16u) {
+                uint4 q = *reinterpret_cast<const uint4*>(sm.tile[j][lane]);
+                *reinterpret_cast<uint4*>(dst_base + u64(ib * 8u + u) * 2048u + u64(j) * 256u +
+                                          lane * 16u) = q;
+            }
+        }
+        if (ib + 1u < wk.blk_per) {
+            trellis::blk_store<K>(nw, tid, sm.wtiles[nxt]);
+            prim::block_sync();
+        }
+    }
+}
+
+template <u32 NT>
+struct alignas(16) rocm_pf_e4m3_smem {
+    float out[(NT > 1u ? 32u : 16u)][128];
+};
+
+// Inner K-loop for 2-N-tile E4M3 WMMA prefill.
+template <u32 NH, bool FULL>
+TESSERA_FN void rocm_e4m3_kloop(const u8* wp, const _Float16* pre_p, u32 ibs, u64 ib_stride,
+                                u32 my_rem, trellis::v8f (&acc0)[NH], trellis::v8f (&acc1)[NH]) {
+    for (u32 ib = 0u; ib < ibs; ib++) {
+#pragma clang loop unroll(disable)
+        for (u32 u = 0u; u < 8u; u++) {
+            const u8* wu = wp + u64(u) * 2048u;
+            trellis::f16x16 wf0 = rocm_unpack_e4m3(*reinterpret_cast<const uint4*>(wu));
+            trellis::f16x16 wf1 = rocm_unpack_e4m3(*reinterpret_cast<const uint4*>(wu + 256u));
+            const _Float16* xp = pre_p + u * 256u;
+#pragma unroll
+            for (u32 ti = 0u; ti < NH; ti++) {
+                if (FULL || ti < my_rem) {
+                    trellis::f16x16 xh =
+                        *reinterpret_cast<const trellis::f16x16*>(xp + u64(ti) * 2048u);
+                    acc0[ti] = trellis::wmma_f16(acc0[ti], xh, wf0);
+                    acc1[ti] = trellis::wmma_f16(acc1[ti], xh, wf1);
+                }
+            }
+        }
+        wp += 8u * 2048u;
+        pre_p += ib_stride;
+    }
+}
+
+// Grouped prefill WMMA body over tile-packed E4M3 weights.
+template <u32 NT>
+TESSERA_FN void rocm_pf_e4m3_body(rocm_pf_e4m3_smem<NT>& sm, const u32* row_ids, const u16* pre,
+                                  const u8* w_e4m3, const float* sv, const float* extra, float* out,
+                                  u32 n, u32 k, u32 post, float cap, u32 e, u32 ob, u32 st,
+                                  u32 total_sub, u32 nr) {
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, ibs = k >> 7u;
+    u64 w_off = ((u64(e) * (n >> 7u) + ob) * (k >> 4u)) * 2048u + (lane & 15u) * 16u;
+    u64 ib_stride = u64(total_sub) * 2048u;
+    if constexpr (NT == 1u) {
+        const u8* wp = w_e4m3 + w_off + u64(j) * 256u;
+        const _Float16* pre_p =
+            reinterpret_cast<const _Float16*>(pre) + u64(st) * 2048u + (lane & 15u) * 16u;
+        trellis::v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (u32 ib = 0u; ib < ibs; ib++) {
+#pragma clang loop unroll(disable)
+            for (u32 u = 0u; u < 8u; u++) {
+                trellis::f16x16 wf =
+                    rocm_unpack_e4m3(*reinterpret_cast<const uint4*>(wp + u64(u) * 2048u));
+                trellis::f16x16 xh = *reinterpret_cast<const trellis::f16x16*>(pre_p + u * 256u);
+                acc = trellis::wmma_f16(acc, xh, wf);
+            }
+            wp += 8u * 2048u;
+            pre_p += ib_stride;
+        }
+        u32 base = (ob << 7u) + (lane << 2u);
+        float sc[4], ex1[4];
+        trellis::load4(sv + u64(e) * n + base, sc);
+        if (post == 1u) trellis::load4(extra + base, ex1);
+        prim::block_sync();
+#pragma unroll
+        for (u32 el = 0u; el < 8u; el++) sm.out[2u * el + (lane >> 4u)][j * 16u + (lane & 15u)] = acc[el];
+        prim::block_sync();
+        for (u32 r = j; r < nr; r += 8u) {
+            float v[4];
+            trellis::load4(&sm.out[r][lane << 2u], v);
+            rocm_post_store<true>(v, sc, ex1, extra, out, n, post, cap, row_ids[r], base);
+        }
+        return;
+    } else {
+        constexpr u32 NH = NT / 2u;
+        u32 wn = j & 3u, wm = j >> 2u, rem_t = (nr + 15u) >> 4u, my_base = wm * NH;
+        trellis::v8f acc0[NH], acc1[NH];
+#pragma unroll
+        for (u32 ti = 0u; ti < NH; ti++) {
+            acc0[ti] = (trellis::v8f){0, 0, 0, 0, 0, 0, 0, 0};
+            acc1[ti] = (trellis::v8f){0, 0, 0, 0, 0, 0, 0, 0};
+        }
+        if (my_base < rem_t) {
+            u32 my_rem = rem_t - my_base;
+            const u8* wp = w_e4m3 + w_off + u64(wn * 2u) * 256u;
+            const _Float16* pre_p = reinterpret_cast<const _Float16*>(pre) +
+                                    u64(st + my_base) * 2048u + (lane & 15u) * 16u;
+            if (my_rem >= NH) rocm_e4m3_kloop<NH, true>(wp, pre_p, ibs, ib_stride, my_rem, acc0, acc1);
+            else rocm_e4m3_kloop<NH, false>(wp, pre_p, ibs, ib_stride, my_rem, acc0, acc1);
+        }
+        u32 base = (ob << 7u) + (lane << 2u);
+        float sc[4], ex1[4];
+        trellis::load4(sv + u64(e) * n + base, sc);
+        if (post == 1u) trellis::load4(extra + base, ex1);
+#pragma unroll
+        for (u32 q = 0u; q < NH; q++) {
+            u32 r0 = q * 16u;
+            if (r0 >= nr) break;
+            prim::block_sync();
+            if (my_base + q < rem_t) {
+                const trellis::v8f a0 = acc0[q], a1 = acc1[q];
+#pragma unroll
+                for (u32 el = 0u; el < 8u; el++) {
+                    u32 sr = wm * 16u + 2u * el + (lane >> 4u), sc0 = wn * 32u + (lane & 15u);
+                    sm.out[sr][sc0] = a0[el];
+                    sm.out[sr][sc0 + 16u] = a1[el];
+                }
+            }
+            prim::block_sync();
+#pragma unroll
+            for (u32 r = j; r < 32u; r += 8u) {
+                u32 rt = (r < 16u) ? (r0 + r) : ((NH + q) * 16u + (r - 16u));
+                if (rt < nr) {
+                    float v[4];
+                    trellis::load4(&sm.out[r][lane << 2u], v);
+                    rocm_post_store<true>(v, sc, ex1, extra, out, n, post, cap, row_ids[rt], base);
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -742,6 +953,40 @@ ROCM_PF_GEN_DEF(rocm_pick_pf16_gen, 1u)
 ROCM_PF_GEN_DEF(rocm_pick_pf32_gen, 2u)
 ROCM_PF_GEN_DEF(rocm_pick_pf64_gen, 4u)
 ROCM_PF_GEN_DEF(rocm_pick_pf128_gen, 8u)
+// Decodes PMCGX trellis experts into tile-packed E4M3 weights.
+extern "C" __global__ __launch_bounds__(256) void rocm_decode_e4m3(
+    const u8* w, u8* dst, u32 n, u32 k, u32 count, u32 bits) {
+    __shared__ rocm_dec_smem sm;
+    u32 ob = blockIdx.x, e = blockIdx.y;
+    if (ob >= (n >> 7u) || e >= count) return;
+    u32 ek;
+    const u8* mat = rocm_picked_mat(w, n, k, bits, e, ek);
+    if (ek == 2u) rocm_dec_e4m3_body<2u>(sm, w, mat, dst, n, k, e, ob);
+    else if (ek == 3u) rocm_dec_e4m3_body<3u>(sm, w, mat, dst, n, k, e, ob);
+    else rocm_dec_e4m3_body<4u>(sm, w, mat, dst, n, k, e, ob);
+}
+
+#define ROCM_PF_E4M3_DEF(NAME, NT)                                                             \
+    extern "C" __global__ __launch_bounds__(256) void NAME(                                    \
+        const u16* pre, const u8* w_e4m3, const u32* meta, const float* sv, const float* extra,\
+        float* out, u32 rows, u32 n, u32 k, u32 count, u32, u32, u32, u32 post, float cap) {   \
+        __shared__ rocm_pf_e4m3_smem<NT> sm; __shared__ u32 row_ids[16u * NT];                 \
+        u32 ob, split, e, nr, st;                                                              \
+        if (!rocm_pf_tile_init<16u * NT>(meta, out, rows, n, count, 1u, row_ids, ob, split, e, nr, st)) return; \
+        if constexpr (NT == 8u) {                                                              \
+            if (nr <= 64u) {                                                                   \
+                rocm_pf_e4m3_body<4u>(reinterpret_cast<rocm_pf_e4m3_smem<4u>&>(sm), row_ids, pre, w_e4m3, sv, extra, out, n, k, post, cap, e, ob, st, meta[1], nr); \
+                return;                                                                        \
+            }                                                                                  \
+        }                                                                                      \
+        rocm_pf_e4m3_body<NT>(sm, row_ids, pre, w_e4m3, sv, extra, out, n, k, post, cap, e, ob, st, meta[1], nr); \
+    }
+
+ROCM_PF_E4M3_DEF(rocm_pick_pf16_e4m3, 1u)
+ROCM_PF_E4M3_DEF(rocm_pick_pf32_e4m3, 2u)
+ROCM_PF_E4M3_DEF(rocm_pick_pf64_e4m3, 4u)
+ROCM_PF_E4M3_DEF(rocm_pick_pf128_e4m3, 8u)
+#undef ROCM_PF_E4M3_DEF
 #undef CALL_PF_1u
 #undef CALL_PF_2u
 #undef CALL_PF_4u

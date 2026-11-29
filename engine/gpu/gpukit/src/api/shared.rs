@@ -434,11 +434,19 @@ impl<A: Api> Device for Context<A> {
     }
 
     fn alloc(&self, size: usize) -> Result<u64, Error> {
-        self.locked(|a| a.alloc(size))
+        self.locked(|a| {
+            let ptr = a.alloc(size)?;
+            a.on_alloc(&self.0.own, ptr, size);
+            Ok(ptr)
+        })
     }
 
     fn alloc_kept(&self, size: usize) -> Result<u64, Error> {
-        self.locked(|a| a.alloc_kept(&self.0.own, self.0.device, size))
+        self.locked(|a| {
+            let ptr = a.alloc_kept(&self.0.own, self.0.device, size)?;
+            a.on_alloc(&self.0.own, ptr, size);
+            Ok(ptr)
+        })
     }
 
     fn free_memory(&self) -> Option<u64> {
@@ -458,7 +466,10 @@ impl<A: Api> Device for Context<A> {
     }
 
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
-        self.locked(|a| a.upload(ptr, bytes))
+        self.locked(|a| {
+            a.on_write(&self.0.own, ptr, bytes.len());
+            a.upload(ptr, bytes)
+        })
     }
 
     fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
@@ -471,6 +482,7 @@ impl<A: Api> Device for Context<A> {
         }
         self.locked(|a| {
             for &(ptr, bytes) in spans {
+                a.on_write(&self.0.own, ptr, bytes.len());
                 a.upload_async(ptr, bytes, std::ptr::null_mut())?;
             }
             a.synchronize()
@@ -499,11 +511,17 @@ impl<A: Api> Device for Context<A> {
             self.download(src, &mut tmp)?;
             return self.upload(dst, &tmp);
         }
-        self.locked(|a| a.copy_d2d(dst, src, size))
+        self.locked(|a| {
+            a.on_write(&self.0.own, dst, size);
+            a.copy_d2d(dst, src, size)
+        })
     }
 
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
-        self.locked(|a| a.zero(ptr, size))
+        self.locked(|a| {
+            a.on_write(&self.0.own, ptr, size);
+            a.zero(ptr, size)
+        })
     }
 
     fn compile(&self, source: &str, entry: &str) -> Result<Kernel<A>, Error> {

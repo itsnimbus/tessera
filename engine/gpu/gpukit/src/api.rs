@@ -125,6 +125,15 @@ pub struct ContextConfig {
     pub device_ordinal: usize,
 }
 
+/// Grid, block, shared memory, and stream for one launch.
+#[derive(Clone, Copy)]
+pub struct LaunchSpec {
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub shared_bytes: u32,
+    pub stream: Handle,
+}
+
 /// One backend's driver calls.
 pub trait Api: Sync + Sized + 'static {
     /// Device state beyond the shared parts.
@@ -166,10 +175,32 @@ pub trait Api: Sync + Sized + 'static {
     fn load(&self, image: &[u8]) -> Result<Handle, Error>;
     fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error>;
     fn launch(&self, call: &Call) -> Result<(), Error>;
+    /// Launches `kernel` with mutable argument inspection hook.
+    fn launch_with(
+        &self,
+        _own: &Self::Own,
+        kernel: &Kernel<Self>,
+        spec: LaunchSpec,
+        args: &mut KernelArgs,
+    ) -> Result<(), Error> {
+        let mut params = args.pointers();
+        self.launch(&Call {
+            kernel: kernel.raw,
+            grid: spec.grid,
+            block: spec.block,
+            shared_bytes: spec.shared_bytes,
+            stream: spec.stream,
+            params: params.as_mut_ptr(),
+        })
+    }
     fn alloc(&self, size: usize) -> Result<u64, Error>;
     fn alloc_kept(&self, _own: &Self::Own, _device: c_int, size: usize) -> Result<u64, Error> {
         self.alloc(size)
     }
+    fn on_alloc(&self, _own: &Self::Own, _ptr: u64, _size: usize) {}
+    fn on_pin(&self, _own: &Self::Own, _host: u64, _dev: u64, _size: usize) {}
+    fn on_unpin(&self, _own: &Self::Own, _host: u64) {}
+    fn on_write(&self, _own: &Self::Own, _ptr: u64, _size: usize) {}
     fn free(&self, ptr: u64);
     fn free_ptr(&self, _own: &Self::Own, _device: c_int, ptr: u64) {
         self.free(ptr);
@@ -467,6 +498,7 @@ impl<A: Api> Context<A> {
     /// Copies pinned `bytes` to the device on the active lane.
     pub fn queue_upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
         self.locked(|a| {
+            a.on_write(&self.0.own, ptr, bytes.len());
             let stream = self.stream_of(a, A::active_lane().with(Cell::get))?;
             a.upload_async(ptr, bytes, stream)
         })
@@ -585,12 +617,17 @@ impl<A: Api> Context<A> {
     /// Pinned host memory the device maps: (host, device).
     pub fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
         let _policy = crate::numa::prefer(self.0.numa_node);
-        self.locked(|a| a.host_alloc(size))
+        self.locked(|a| {
+            let (host, dev) = a.host_alloc(size)?;
+            a.on_pin(&self.0.own, host, dev, size);
+            Ok((host, dev))
+        })
     }
 
     pub fn unpin(&self, host: u64) {
         let _hold = self.hold();
         if self.set_current().is_ok() {
+            self.0.api.on_unpin(&self.0.own, host);
             self.0.api.host_free(host);
         }
     }
@@ -674,16 +711,18 @@ impl<A: Api> Launch for Context<A> {
     ) -> Result<(), Error> {
         self.locked(|api| {
             Self::opt_in(api, kernel, shared_bytes)?;
-            let mut params = args.pointers();
             let stream = self.stream_of(api, A::active_lane().with(Cell::get))?;
-            api.launch(&Call {
-                kernel: kernel.raw,
-                grid: [grid.0, grid.1, grid.2],
-                block: [block.0, block.1, block.2],
-                shared_bytes,
-                stream,
-                params: params.as_mut_ptr(),
-            })
+            api.launch_with(
+                &self.0.own,
+                kernel,
+                LaunchSpec {
+                    grid: [grid.0, grid.1, grid.2],
+                    block: [block.0, block.1, block.2],
+                    shared_bytes,
+                    stream,
+                },
+                args,
+            )
         })
     }
 
@@ -789,6 +828,17 @@ pub struct Kernel<A: Api> {
     name: String,
     /// Highest dynamic shared size already opted into.
     shared: Arc<AtomicU32>,
+}
+
+#[cfg(feature = "rocm")]
+impl<A: Api> Kernel<A> {
+    pub(crate) fn module_raw(&self) -> Handle {
+        self._module.raw
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 impl<A: Api> Clone for Kernel<A> {

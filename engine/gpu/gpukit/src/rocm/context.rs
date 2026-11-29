@@ -3,11 +3,13 @@
 use std::ffi::c_int;
 use std::sync::OnceLock;
 
+use super::e4m3_cache::E4m3Cache;
 use super::hip::{self, Runtime};
-use crate::api::{self, Api, Call, Handle};
+use crate::api::{self, Api, Call, Handle, Kernel, LaunchSpec};
 use crate::backend::Backend;
 use crate::cache;
 use crate::device::Device;
+use crate::launch::KernelArgs;
 use crate::platform::{Asked, Platform};
 use crate::{Error, Limits};
 
@@ -20,6 +22,7 @@ pub type Context = api::Context<Runtime>;
 pub struct Own {
     lanes: OnceLock<usize>,
     platform: OnceLock<Platform>,
+    e4m3: E4m3Cache,
 }
 
 impl Context {
@@ -40,6 +43,7 @@ impl Context {
         let own = Own {
             lanes: OnceLock::new(),
             platform: OnceLock::new(),
+            e4m3: E4m3Cache::default(),
         };
         let pci = runtime
             .device_name(
@@ -229,6 +233,52 @@ impl Api for Runtime {
     fn launch(&self, call: &Call) -> Result<(), Error> {
         let code = unsafe { api::plain(self.hip_module_launch_kernel, call) };
         self.check(code, "hipModuleLaunchKernel")
+    }
+
+    fn launch_with(
+        &self,
+        own: &Own,
+        kernel: &Kernel<Self>,
+        spec: LaunchSpec,
+        args: &mut KernelArgs,
+    ) -> Result<(), Error> {
+        if own.e4m3.try_launch(self, kernel, spec, args)? {
+            return Ok(());
+        }
+        let mut params = args.pointers();
+        self.launch(&Call {
+            kernel: kernel.raw,
+            grid: spec.grid,
+            block: spec.block,
+            shared_bytes: spec.shared_bytes,
+            stream: spec.stream,
+            params: params.as_mut_ptr(),
+        })
+    }
+
+    fn on_alloc(&self, own: &Own, ptr: u64, size: usize) {
+        own.e4m3.on_alloc(ptr, size);
+    }
+
+    fn free_ptr(&self, own: &Own, _device: c_int, ptr: u64) {
+        own.e4m3.on_free(self, ptr);
+        self.free(ptr);
+    }
+
+    fn on_pin(&self, own: &Own, host: u64, dev: u64, size: usize) {
+        own.e4m3.on_pin(host, dev, size);
+    }
+
+    fn on_unpin(&self, own: &Own, host: u64) {
+        own.e4m3.on_unpin(self, host);
+    }
+
+    fn on_write(&self, own: &Own, ptr: u64, size: usize) {
+        own.e4m3.on_write(self, ptr, size);
+    }
+
+    fn close(&self, own: &Own) {
+        own.e4m3.close(self);
     }
 
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
