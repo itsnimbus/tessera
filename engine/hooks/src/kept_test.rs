@@ -118,3 +118,34 @@ fn tail_cow_adopt() {
             .is_empty()
     );
 }
+
+#[test]
+fn exact_tail_adopt() {
+    let mut dense = Kept::new(2, 32);
+    let (d0, skip) = dense.admit_exact(&[1, 2, 3], 2).unwrap();
+    assert_eq!(skip, 0);
+    dense.finish_exact(d0, vec![1, 2, 3]);
+    let (d1, skip) = dense.admit_exact(&[1, 2, 3, 4], 3).unwrap();
+    assert_eq!((d1, skip), (d0, 3));
+    dense.finish_exact(d1, vec![1, 2, 3, 4]);
+    // Shorter prefix never rewinds an exact tail.
+    let (_, miss) = dense.admit_exact(&[1, 2, 3], 2).unwrap();
+    assert_eq!(miss, 0);
+
+    let mut paged = Kept::paged(2, 64, 8, 16);
+    let mut lanes = Lanes::new(16, 8, 2, 8);
+    let (s0, _) = paged.admit_exact(&[1, 2, 3, 4], 3).unwrap();
+    let (s1, _) = paged.admit_exact(&[9, 8, 7], 2).unwrap();
+    let r0: Vec<Row> = (0..4).map(|p| row(s0, p)).collect();
+    let r1: Vec<Row> = (0..3).map(|p| row(s1, p)).collect();
+    paged.grow_rows(&r0, &mut lanes).unwrap();
+    paged.grow_rows(&r1, &mut lanes).unwrap();
+    paged.finish_exact(s0, vec![1, 2, 3, 4]);
+    paged.finish_exact(s1, vec![9, 8, 7]);
+    // Out-of-order continuations adopt their own physical slots.
+    let (a0, k0) = paged.admit_exact(&[1, 2, 3, 4, 5], 4).unwrap();
+    assert_eq!((a0, k0), (s0, 4));
+    let (a1, k1) = paged.admit_exact(&[9, 8, 7, 6], 3).unwrap();
+    assert_eq!((a1, k1), (s1, 3));
+    assert_eq!(paged.totals().hits, 2);
+}

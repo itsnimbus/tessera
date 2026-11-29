@@ -281,6 +281,58 @@ fn stateful_skips_no_prefix() {
     assert_eq!(collect_ids(&events), collect_ids(&want));
 }
 
+/// Stateful sconv+SWA models adopt exact-tail slots in place.
+#[test]
+fn exact_tail_reuses() {
+    use tessera_lower::kept as layout;
+    use tessera_models::inkling2::{self, Plain};
+    let c = inkling2::Config::small();
+    let g = inkling2::stepper::<Plain>(&c);
+    let w = float_weights(&g, 41);
+    let settings = host_settings();
+    let layouts: [&'static dyn layout::Layout; 2] = [layout::DENSE, &layout::PAGED16];
+    for kept in layouts {
+        let recipe = tessera_engine::Recipe {
+            kept,
+            ..tessera_engine::Recipe::default()
+        };
+        let mut engine = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
+        engine.load(&w).unwrap();
+        assert!(engine.stateful());
+        assert!(engine.exact_tail_reusable());
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        batch.reuse();
+        let base = vec![1u32, 3, 5, 2, 7];
+        let first = collect_ids(&answer(&mut batch, base.clone()));
+        let fed_len = base.len() + first.len() - 1;
+        let mut longer = [&base[..], &first[..]].concat();
+        longer.push(9);
+        let events = answer(&mut batch, longer.clone());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Kept(k) if *k == fed_len))
+        );
+        assert_eq!(batch.totals().unwrap().hits, 1);
+
+        let mut fresh = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
+        fresh.load(&w).unwrap();
+        let want = answer(&mut Batch::new(&mut fresh, Box::new(Fair)), longer);
+        assert_eq!(collect_ids(&events), collect_ids(&want));
+
+        // Modified prefix safely misses without corrupting output.
+        let mut diverged = base.clone();
+        diverged[2] = 11;
+        let miss = answer(&mut batch, diverged.clone());
+        assert!(!miss.iter().any(|e| matches!(e, Event::Kept(_))));
+        assert_eq!(batch.totals().unwrap().hits, 1);
+        let mut fresh2 = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
+        fresh2.load(&w).unwrap();
+        let want2 = answer(&mut Batch::new(&mut fresh2, Box::new(Fair)), diverged);
+        assert_eq!(collect_ids(&miss), collect_ids(&want2));
+    }
+}
+
 fn bits(floats: &[f32]) -> Vec<u32> {
     floats.iter().map(|x| x.to_bits()).collect()
 }

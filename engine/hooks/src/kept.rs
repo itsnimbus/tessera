@@ -37,6 +37,8 @@ pub struct Kept {
     page: usize,
     /// Each slot's live run.
     runs: Vec<Option<RunId>>,
+    /// Retained exact-tail runs pinned to their physical slots.
+    exact: Vec<Option<(RunId, Vec<u32>)>>,
     /// Paged: the free slots.
     free: Vec<u32>,
     /// Paged: the pages each slot's lane names.
@@ -55,6 +57,7 @@ impl Kept {
             context,
             page: 0,
             runs: vec![None; slots],
+            exact: vec![None; slots],
             free: Vec::new(),
             laned: None,
             shared: false,
@@ -127,6 +130,109 @@ impl Kept {
     /// As `admit`, dropping one trailing row for shifted MTP KV.
     pub fn admit_shifted(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
         self.admit_drop(prompt, limit, 1)
+    }
+
+    /// Adopts a free slot only on exact tail match.
+    pub fn admit_exact(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
+        let worst = self.context;
+        if self.laned.is_none() {
+            while let Some((s, skip)) = self.best_exact_dense(prompt, limit) {
+                let (run, _) = self.exact[s].take().expect("matched exact slot");
+                if let Ok(adopted) = self.pool.adopt(run, skip, worst) {
+                    let slot = self.pool.pages(adopted).ok()?[0];
+                    self.runs[slot as usize] = Some(adopted);
+                    self.count(skip);
+                    return Some((slot, skip));
+                }
+            }
+            let run = self.pool.reserve(TAG, 1, worst).ok()?;
+            let slot = self.pool.pages(run).ok()?[0];
+            if let Some((old, _)) = self.exact[slot as usize].take() {
+                let _ = self.pool.release(old);
+            }
+            self.runs[slot as usize] = Some(run);
+            self.count(0);
+            return Some((slot, 0));
+        }
+        if self.free.is_empty() {
+            return None;
+        }
+        let need = match self.shared {
+            true => prompt.len().max(1).min(worst),
+            false => worst,
+        };
+        while let Some((idx, skip)) = self.best_exact_paged(prompt, limit) {
+            let slot = self.free[idx];
+            let (run, _) = self.exact[slot as usize]
+                .take()
+                .expect("matched exact slot");
+            if let Ok(adopted) = self.pool.adopt(run, skip, need) {
+                self.free.remove(idx);
+                self.runs[slot as usize] = Some(adopted);
+                if let Some(laned) = &mut self.laned {
+                    laned[slot as usize] = 0;
+                }
+                self.count(skip);
+                return Some((slot, skip));
+            }
+        }
+        let idx = self.pick_miss_slot();
+        let slot = self.free[idx];
+        if let Some((old, _)) = self.exact[slot as usize].take() {
+            let _ = self.pool.release(old);
+        }
+        let run = self.pool.reserve(TAG, 0, need).ok()?;
+        self.free.remove(idx);
+        self.runs[slot as usize] = Some(run);
+        if let Some(laned) = &mut self.laned {
+            laned[slot as usize] = 0;
+        }
+        self.count(0);
+        Some((slot, 0))
+    }
+
+    fn best_exact_dense(&self, prompt: &[u32], limit: usize) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (s, entry) in self.exact.iter().enumerate() {
+            let Some((_, hist)) = entry else {
+                continue;
+            };
+            let len = hist.len();
+            if len == 0 || len > limit || !prompt.starts_with(hist) {
+                continue;
+            }
+            if best.is_none_or(|(_, b)| len > b) {
+                best = Some((s, len));
+            }
+        }
+        best
+    }
+
+    fn best_exact_paged(&self, prompt: &[u32], limit: usize) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, &slot) in self.free.iter().enumerate() {
+            let Some((_, hist)) = &self.exact[slot as usize] else {
+                continue;
+            };
+            let len = hist.len();
+            if len == 0 || len > limit || !prompt.starts_with(hist) {
+                continue;
+            }
+            if best.is_none_or(|(_, b)| len >= b) {
+                best = Some((idx, len));
+            }
+        }
+        best
+    }
+
+    /// Prefers an unused slot over a warm exact tail.
+    fn pick_miss_slot(&self) -> usize {
+        for idx in (0..self.free.len()).rev() {
+            if self.exact[self.free[idx] as usize].is_none() {
+                return idx;
+            }
+        }
+        0
     }
 
     fn admit_drop(&mut self, prompt: &[u32], limit: usize, drop: usize) -> Option<(u32, usize)> {
@@ -396,20 +502,33 @@ impl Kept {
         self.pool.pages(run).ok()
     }
 
-    /// Keeps a slot's rows under their tokens.
-    pub fn finish(&mut self, slot: u32, history: Vec<u32>) {
-        let Some(run) = self.runs[slot as usize].take() else {
-            return;
-        };
+    fn retain_slot(&mut self, slot: u32, rows: usize) -> Option<RunId> {
+        let run = self.runs[slot as usize].take()?;
+        self.exact[slot as usize] = None;
         if self.laned.is_some() {
             self.free.push(slot);
         }
-        let rows = history.len();
         let grown = rows > 0 && self.pool.grow(run, rows).is_ok_and(|c| c.is_empty());
         if grown && self.pool.retain(run).is_ok() {
+            return Some(run);
+        }
+        let _ = self.pool.release(run);
+        None
+    }
+
+    /// Keeps a slot's rows under their tokens.
+    pub fn finish(&mut self, slot: u32, history: Vec<u32>) {
+        let rows = history.len();
+        if let Some(run) = self.retain_slot(slot, rows) {
             self.index.keep(run, history, rows);
-        } else {
-            let _ = self.pool.release(run);
+        }
+    }
+
+    /// Keeps a slot's rows pinned for exact-tail adoption.
+    pub fn finish_exact(&mut self, slot: u32, history: Vec<u32>) {
+        let rows = history.len();
+        if let Some(run) = self.retain_slot(slot, rows) {
+            self.exact[slot as usize] = Some((run, history));
         }
     }
 }

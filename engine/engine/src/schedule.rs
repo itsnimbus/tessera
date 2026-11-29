@@ -184,6 +184,11 @@ impl Engine {
     pub fn memory(&self) -> u64 {
         self.runner.platform().memory
     }
+
+    /// Whether finished slots can adopt an exact tail in place.
+    pub fn exact_tail_reusable(&self) -> bool {
+        self.stateful && self.ple.is_none()
+    }
 }
 
 /// Answers a batch gave up when its engine closed.
@@ -215,6 +220,8 @@ pub struct Batch<'a> {
     free: Vec<u32>,
     /// Set when finished answers keep their rows.
     kept: Option<Kept>,
+    /// Set when `reuse()` explicitly enabled prefix caching.
+    reuse_exact: bool,
     /// The most rows one step feeds.
     budget: usize,
     /// Waiting answers stay waiting.
@@ -317,11 +324,12 @@ impl<'a> Batch<'a> {
             reading: Vec::new(),
             free,
             kept: None,
+            reuse_exact: false,
             budget,
             closed: false,
         };
         if shared {
-            batch.reuse();
+            batch.init_kept();
         }
         batch
     }
@@ -365,13 +373,24 @@ impl<'a> Batch<'a> {
         self.engine.bytes()
     }
 
-    /// Finished answers keep rows. Set it before any step.
-    pub fn reuse(&mut self) {
+    fn init_kept(&mut self) {
         let (slots, context) = (self.engine.slots, self.engine.context);
         self.kept = Some(match &self.engine.lanes {
             Some(lanes) => Kept::paged(slots, context, lanes.pages(), lanes.page),
             None => Kept::new(slots, context),
         });
+    }
+
+    fn exact_reuse(&self) -> bool {
+        self.reuse_exact && self.engine.exact_tail_reusable()
+    }
+
+    /// Finished answers keep rows. Set it before any step.
+    pub fn reuse(&mut self) {
+        self.reuse_exact = true;
+        if self.kept.is_none() {
+            self.init_kept();
+        }
     }
 
     /// The kept rows' totals. None without `reuse`.
@@ -450,15 +469,17 @@ impl<'a> Batch<'a> {
         {
             let _ = self.grow_kv_pool(need);
         }
+        let exact = self.exact_reuse();
         let request = &self.waiting.front()?.0;
         // A read feeds its first read row at least.
         let fed = request.reads.first().map(|r| r.row as usize);
-        let limit = if self.engine.stateful() {
+        let limit = if self.engine.stateful() && !exact {
             0
         } else {
             fed.unwrap_or(request.tokens.len() - 1)
         };
         let (slot, skip) = match &mut self.kept {
+            Some(kept) if exact => kept.admit_exact(&request.tokens, limit)?,
             Some(kept) => kept.admit(&request.tokens, limit)?,
             None => (self.free.pop()?, 0),
         };
@@ -467,6 +488,9 @@ impl<'a> Batch<'a> {
 
     /// Restores extra prefix pages from the KV store past `skip`.
     fn restore_disk(&mut self, slot: u32, tokens: &[u32], skip: usize) -> Result<usize, Error> {
+        if self.engine.stateful() {
+            return Ok(skip);
+        }
         self.engine
             .restore_kv(self.kept.as_mut(), slot, tokens, skip, true)
     }
@@ -482,11 +506,13 @@ impl<'a> Batch<'a> {
             {
                 let _ = self.grow_kv_pool(need);
             }
-            let limit = match self.engine.stateful() {
+            let exact = self.exact_reuse();
+            let limit = match self.engine.stateful() && !exact {
                 true => 0,
                 false => tokens.len().saturating_sub(1),
             };
             let placed = match &mut self.kept {
+                Some(kept) if exact => kept.admit_exact(&tokens, limit),
                 Some(kept) => kept.admit(&tokens, limit),
                 None => self.free.pop().map(|slot| (slot, 0)),
             };
@@ -637,17 +663,32 @@ impl<'a> Batch<'a> {
         true
     }
 
+    fn release_slot(&mut self, slot: u32, history: Vec<u32>) {
+        if !self.engine.stateful() {
+            self.engine
+                .spill_kv(self.kept.as_ref(), slot, &history, true);
+        }
+        let exact = self.exact_reuse();
+        match &mut self.kept {
+            Some(kept) if exact => kept.finish_exact(slot, history),
+            Some(kept) => {
+                let kept_hist = if self.engine.stateful() {
+                    Vec::new()
+                } else {
+                    history
+                };
+                kept.finish(slot, kept_hist);
+            }
+            None => self.free.push(slot),
+        }
+    }
+
     /// Queues an answer to feed again from its first token.
     fn pause(&mut self, mut seq: Seq) {
         let mut all = std::mem::take(&mut seq.history);
         let kept_tokens = all.clone();
         all.extend(seq.pending.drain(..));
-        self.engine
-            .spill_kv(self.kept.as_ref(), seq.slot, &kept_tokens, true);
-        match &mut self.kept {
-            Some(kept) => kept.finish(seq.slot, kept_tokens),
-            None => self.free.push(seq.slot),
-        }
+        self.release_slot(seq.slot, kept_tokens);
         seq.pending = all.into();
         seq.fed = 0;
         self.paused.push_front(seq);
@@ -655,19 +696,7 @@ impl<'a> Batch<'a> {
 
     /// Frees an answer's slot, or keeps its rows.
     fn retire(&mut self, seq: Seq) {
-        self.engine
-            .spill_kv(self.kept.as_ref(), seq.slot, &seq.history, true);
-        match &mut self.kept {
-            Some(kept) => {
-                let history = if self.engine.stateful() {
-                    Vec::new()
-                } else {
-                    seq.history
-                };
-                kept.finish(seq.slot, history);
-            }
-            None => self.free.push(seq.slot),
-        }
+        self.release_slot(seq.slot, seq.history);
         self.maybe_shrink_kv_pool();
     }
 
