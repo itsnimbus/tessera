@@ -34,14 +34,19 @@ fn decode_entry(width: usize, kv_form: &str, grouped: bool) -> Option<&'static s
     match (grouped, width, kv_form) {
         (false, 64, "f32") => Some("rocm_dec_sunk_64_f32"),
         (false, 64, "bf16") => Some("rocm_dec_sunk_64_bf16"),
+        (false, 64, "fp8") => Some("rocm_dec_sunk_64_fp8"),
         (false, 128, "f32") => Some("rocm_dec_sunk_128_f32"),
         (false, 128, "bf16") => Some("rocm_dec_sunk_128_bf16"),
+        (false, 128, "fp8") => Some("rocm_dec_sunk_128_fp8"),
         (false, 256, "f32") => Some("rocm_dec_sunk_256_f32"),
         (false, 256, "bf16") => Some("rocm_dec_sunk_256_bf16"),
+        (false, 256, "fp8") => Some("rocm_dec_sunk_256_fp8"),
         (true, 64, "f32") => Some("rocm_dec_grp_64_f32"),
         (true, 64, "bf16") => Some("rocm_dec_grp_64_bf16"),
+        (true, 64, "fp8") => Some("rocm_dec_grp_64_fp8"),
         (true, 128, "f32") => Some("rocm_dec_grp_128_f32"),
         (true, 128, "bf16") => Some("rocm_dec_grp_128_bf16"),
+        (true, 128, "fp8") => Some("rocm_dec_grp_128_fp8"),
         _ => None,
     }
 }

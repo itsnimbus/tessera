@@ -186,14 +186,19 @@ fn rocm_decode_entries() {
     for entry in [
         "rocm_dec_sunk_64_f32",
         "rocm_dec_sunk_64_bf16",
+        "rocm_dec_sunk_64_fp8",
         "rocm_dec_sunk_128_f32",
         "rocm_dec_sunk_128_bf16",
+        "rocm_dec_sunk_128_fp8",
         "rocm_dec_sunk_256_f32",
         "rocm_dec_sunk_256_bf16",
+        "rocm_dec_sunk_256_fp8",
         "rocm_dec_grp_64_f32",
         "rocm_dec_grp_64_bf16",
+        "rocm_dec_grp_64_fp8",
         "rocm_dec_grp_128_f32",
         "rocm_dec_grp_128_bf16",
+        "rocm_dec_grp_128_fp8",
         "rocm_dec_merge",
     ] {
         assert!(src.contains(entry), "missing {entry}");
@@ -223,6 +228,25 @@ fn rocm_decode_selection() {
             "rows={rows}: expected fused single step"
         );
         assert_eq!(plan.steps[0].kernel.name(), "rocm_decode_sunk");
+    }
+    // FP8 kept KV selects fp8 decode kernels.
+    let fp8 = tessera_lower::form::named("fp8").unwrap();
+    let fp8_dev = dev.clone().pinned(tessera_lower::Pins::default().kept(fp8));
+    for (rows, want) in [(1u64, "rocm_dec_sunk_128_fp8"), (8, "rocm_dec_grp_128_fp8")] {
+        let plan = lower(
+            &kept_graph(Mask::Causal),
+            0,
+            &[(Context, 512), (Rows, rows)],
+            &fp8_dev,
+        )
+        .unwrap();
+        assert!(
+            plan.steps.iter().any(|s| matches!(
+                s.kernel.source(),
+                tessera_lower::Source::Fixed { entry, .. } if entry == want
+            )),
+            "rows={rows}: expected {want}"
+        );
     }
 
     // Long context -> split-K + merge, including batched verify m=8/16/32.

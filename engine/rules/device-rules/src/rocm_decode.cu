@@ -60,10 +60,22 @@ TESSERA_FN u32 dec_kept_row(u32 slot, u32 pos, u32 mode, u32 param,
     return (table[u64(slot) * param + (pos >> pshift)] << pshift) | (pos & pmask);
 }
 
-template <u32 CW, bool BF16>
+TESSERA_FN _Float16 dec_e4m3_f16(u32 x) {
+    u32 s = (x & 0x80u) << 8u;
+    u32 m = x & 0x7fu;
+    _Float16 norm = __builtin_bit_cast(_Float16, static_cast<u16>(s | ((m << 7u) + 0x2000u)));
+    _Float16 sub = __builtin_bit_cast(_Float16, static_cast<u16>(s | 0x1800u)) * static_cast<_Float16>(m);
+    return (m < 8u) ? sub : norm;
+}
+
+template <u32 CW, u32 KV_FMT>
 TESSERA_FN void dec_load(const u8* buf, u64 off, float dst[CW]) {
     if constexpr (CW == 2u) {
-        if constexpr (BF16) {
+        if constexpr (KV_FMT == 2u) {
+            u16 w = *reinterpret_cast<const u16*>(buf + off);
+            dst[0] = static_cast<float>(dec_e4m3_f16(w & 0xffu));
+            dst[1] = static_cast<float>(dec_e4m3_f16(w >> 8u));
+        } else if constexpr (KV_FMT == 1u) {
             u32 w = *reinterpret_cast<const u32*>(buf + (off << 1u));
             dst[0] = __uint_as_float(w << 16u);
             dst[1] = __uint_as_float(w & 0xffff0000u);
@@ -73,7 +85,13 @@ TESSERA_FN void dec_load(const u8* buf, u64 off, float dst[CW]) {
             dst[1] = v.y;
         }
     } else {
-        if constexpr (BF16) {
+        if constexpr (KV_FMT == 2u) {
+            u32 w = *reinterpret_cast<const u32*>(buf + off);
+            dst[0] = static_cast<float>(dec_e4m3_f16(w & 0xffu));
+            dst[1] = static_cast<float>(dec_e4m3_f16((w >> 8u) & 0xffu));
+            dst[2] = static_cast<float>(dec_e4m3_f16((w >> 16u) & 0xffu));
+            dst[3] = static_cast<float>(dec_e4m3_f16(w >> 24u));
+        } else if constexpr (KV_FMT == 1u) {
             uint2 w = *reinterpret_cast<const uint2*>(buf + (off << 1u));
             dst[0] = __uint_as_float(w.x << 16u);
             dst[1] = __uint_as_float(w.x & 0xffff0000u);
@@ -178,7 +196,7 @@ TESSERA_FN void dec_empty(
     }
 }
 
-template <u32 D, bool KV_BF16>
+template <u32 D, u32 KV_FMT>
 TESSERA_FN void dec_sunk_body(
     const float* q,
     const u8* k_buf,
@@ -280,7 +298,7 @@ TESSERA_FN void dec_sunk_body(
             float kv[NC][CW];
             #pragma unroll
             for (u32 c = 0u; c < NC; c++) {
-                dec_load<CW, KV_BF16>(k_buf, kv_base + u64(c * 128u + lane * CW), kv[c]);
+                dec_load<CW, KV_FMT>(k_buf, kv_base + u64(c * 128u + lane * CW), kv[c]);
             }
 
             bool has_rel = (rel_win > 0u) && (t <= pos) && ((pos - t) < rel_win);
@@ -330,7 +348,7 @@ TESSERA_FN void dec_sunk_body(
             float vv[NC][CW];
             #pragma unroll
             for (u32 c = 0u; c < NC; c++) {
-                dec_load<CW, KV_BF16>(v_buf, kv_base + u64(c * 128u + lane * CW), vv[c]);
+                dec_load<CW, KV_FMT>(v_buf, kv_base + u64(c * 128u + lane * CW), vv[c]);
             }
             #pragma unroll
             for (u32 g = 0u; g < GC; g++) {
@@ -425,7 +443,7 @@ TESSERA_FN f16x16 dec_grp_vf(const DecGrpSmem<D>& sm, u32 dt, u32 nt, u32 col16)
     return __builtin_bit_cast(f16x16, bits);
 }
 
-template <u32 D, bool KV_BF16, bool IS_V>
+template <u32 D, u32 KV_FMT, bool IS_V>
 TESSERA_FN void dec_grp_stage_kv(
     DecGrpSmem<D>& sm,
     const u8* buf,
@@ -452,7 +470,7 @@ TESSERA_FN void dec_grp_stage_kv(
             u32 row = dec_kept_row(
                 slot, t0 + kr, kept_mode, kept_param, page_shift, page_mask, page_table);
             u64 off = (u64(row) * kv_heads + kvh) * u64(D) + kc;
-            dec_load<4u, KV_BF16>(buf, off, vals);
+            dec_load<4u, KV_FMT>(buf, off, vals);
         }
         u32 p01 = dec_pack_f16(vals[0], vals[1]);
         u32 p23 = dec_pack_f16(vals[2], vals[3]);
@@ -557,7 +575,7 @@ TESSERA_FN void dec_grp_store(
 }
 
 // WMMA shared-KV split-K verify attention across up to 8 rows.
-template <u32 D, bool KV_BF16>
+template <u32 D, u32 KV_FMT>
 TESSERA_FN void dec_sunk_grp_body(
     const float* q,
     const u8* k_buf,
@@ -697,7 +715,7 @@ TESSERA_FN void dec_sunk_grp_body(
             float l_sum = 0.0f;
 
             for (u32 t0 = k_start; t0 < k_end; t0 += DEC_GRP_BK) {
-                dec_grp_stage_kv<D, KV_BF16, false>(
+                dec_grp_stage_kv<D, KV_FMT, false>(
                     sm, k_buf, run_slot, kvh, kv_heads, t0, k_end, kept_mode, kept_param,
                     page_shift, page_mask, page_table, tid);
                 dec_sync();
@@ -775,7 +793,7 @@ TESSERA_FN void dec_sunk_grp_body(
                     }
                 }
 
-                dec_grp_stage_kv<D, KV_BF16, true>(
+                dec_grp_stage_kv<D, KV_FMT, true>(
                     sm, v_buf, run_slot, kvh, kv_heads, t0, k_end, kept_mode, kept_param,
                     page_shift, page_mask, page_table, tid);
                 dec_sync();
@@ -831,7 +849,7 @@ TESSERA_FN void dec_sunk_grp_body(
 
 }  // namespace
 
-#define ROCM_DEC_ENTRY(NAME, BODY, NTHREADS, DIM, BF16)                                      \
+#define ROCM_DEC_ENTRY(NAME, BODY, NTHREADS, DIM, FMT)                                       \
 extern "C" __global__ __launch_bounds__(NTHREADS) void NAME(                                 \
     const float* q, const u8* k_buf, const u8* v_buf,                                        \
     const u32* slots, const u32* positions, const float* sinks,                              \
@@ -839,22 +857,27 @@ extern "C" __global__ __launch_bounds__(NTHREADS) void NAME(                    
     float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads, u32 splits,                    \
     u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                         \
     u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask) {                          \
-    BODY<DIM, BF16>(                                                                         \
+    BODY<DIM, FMT>(                                                                          \
         q, k_buf, v_buf, slots, positions, sinks, rel_a, rel_b, page_table, out,             \
         scale, rows, keys, heads, kv_heads, splits, before, after, sink_mode,                \
         rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask);                    \
 }
 
-ROCM_DEC_ENTRY(rocm_dec_sunk_64_f32, dec_sunk_body, 128, 64u, false)
-ROCM_DEC_ENTRY(rocm_dec_sunk_64_bf16, dec_sunk_body, 128, 64u, true)
-ROCM_DEC_ENTRY(rocm_dec_sunk_128_f32, dec_sunk_body, 128, 128u, false)
-ROCM_DEC_ENTRY(rocm_dec_sunk_128_bf16, dec_sunk_body, 128, 128u, true)
-ROCM_DEC_ENTRY(rocm_dec_sunk_256_f32, dec_sunk_body, 128, 256u, false)
-ROCM_DEC_ENTRY(rocm_dec_sunk_256_bf16, dec_sunk_body, 128, 256u, true)
-ROCM_DEC_ENTRY(rocm_dec_grp_64_f32, dec_sunk_grp_body, 64, 64u, false)
-ROCM_DEC_ENTRY(rocm_dec_grp_64_bf16, dec_sunk_grp_body, 64, 64u, true)
-ROCM_DEC_ENTRY(rocm_dec_grp_128_f32, dec_sunk_grp_body, 64, 128u, false)
-ROCM_DEC_ENTRY(rocm_dec_grp_128_bf16, dec_sunk_grp_body, 64, 128u, true)
+ROCM_DEC_ENTRY(rocm_dec_sunk_64_f32, dec_sunk_body, 128, 64u, 0u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_64_bf16, dec_sunk_body, 128, 64u, 1u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_64_fp8, dec_sunk_body, 128, 64u, 2u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_128_f32, dec_sunk_body, 128, 128u, 0u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_128_bf16, dec_sunk_body, 128, 128u, 1u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_128_fp8, dec_sunk_body, 128, 128u, 2u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_256_f32, dec_sunk_body, 128, 256u, 0u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_256_bf16, dec_sunk_body, 128, 256u, 1u)
+ROCM_DEC_ENTRY(rocm_dec_sunk_256_fp8, dec_sunk_body, 128, 256u, 2u)
+ROCM_DEC_ENTRY(rocm_dec_grp_64_f32, dec_sunk_grp_body, 64, 64u, 0u)
+ROCM_DEC_ENTRY(rocm_dec_grp_64_bf16, dec_sunk_grp_body, 64, 64u, 1u)
+ROCM_DEC_ENTRY(rocm_dec_grp_64_fp8, dec_sunk_grp_body, 64, 64u, 2u)
+ROCM_DEC_ENTRY(rocm_dec_grp_128_f32, dec_sunk_grp_body, 64, 128u, 0u)
+ROCM_DEC_ENTRY(rocm_dec_grp_128_bf16, dec_sunk_grp_body, 64, 128u, 1u)
+ROCM_DEC_ENTRY(rocm_dec_grp_128_fp8, dec_sunk_grp_body, 64, 128u, 2u)
 
 // Merges split-K partials and folds optional sinks.
 extern "C" __global__ __launch_bounds__(256) void rocm_dec_merge(

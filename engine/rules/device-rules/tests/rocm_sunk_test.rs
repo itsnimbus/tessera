@@ -136,8 +136,12 @@ fn rocm_sunk_entries() {
     for entry in [
         "rocm_flash_sunk_64_f32",
         "rocm_flash_sunk_64_bf16",
+        "rocm_flash_sunk_64_fp8",
         "rocm_flash_sunk_128_f32",
         "rocm_flash_sunk_128_bf16",
+        "rocm_flash_sunk_128_fp8",
+        "rocm_flash_sunk_64_fp8_rel",
+        "rocm_flash_sunk_128_fp8_rel",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -167,6 +171,50 @@ fn rocm_sunk_selection() {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), "flash_sunk_rocm");
     }
+    let fp8 = tessera_lower::form::named("fp8").unwrap();
+    let fp8_dev = dev.clone().pinned(tessera_lower::Pins::default().kept(fp8));
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 2),
+        Dim::bounded(Context, 128),
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Heads, 24),
+        Dim::fixed(KvHeads, 8),
+        Dim::fixed(HeadDim, 128),
+    ]);
+    let tok = |shape: Vec<tessera_graph::DimExpr>| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(shape, DType::F32),
+    };
+    let u32_row = |role| Port {
+        role,
+        ty: TensorType::new([Rows], DType::U32),
+    };
+    let [q, k, v, sl, po] = m.entry(
+        EntryKind::Step,
+        [
+            tok(vec![Rows.into(), Heads.into(), HeadDim.into()]),
+            tok(vec![Rows.into(), KvHeads.into(), HeadDim.into()]),
+            tok(vec![Rows.into(), KvHeads.into(), HeadDim.into()]),
+            u32_row(Role::Slots),
+            u32_row(Role::Positions),
+        ],
+    );
+    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
+    let (ka, va) = (k.append(&kk, [&sl, &po]), v.append(&vk, [&sl, &po]));
+    let out = m.attend_rows(
+        Mask::Causal,
+        128f32.sqrt().recip(),
+        [&q, &ka, &va],
+        [&sl, &po],
+        None,
+    );
+    let gk = m.finish([(Role::Logits, &out)]);
+    let plan = lower(&gk, 0, &[(Context, 128), (Rows, 64)], &fp8_dev).unwrap();
+    assert!(plan.steps.iter().any(|s| matches!(
+        s.kernel.source(),
+        tessera_lower::Source::Fixed { entry, .. } if entry == "rocm_flash_sunk_128_fp8"
+    )));
 
     // Decode rows < 16 must pick rocm_decode, not flash_sunk_rocm.
     let plan_dec = lower(&g_fused, 0, &[(Context, 512), (Rows, 4)], &dev).unwrap();

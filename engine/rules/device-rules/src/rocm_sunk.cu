@@ -61,9 +61,24 @@ TESSERA_FN u32 sunk_swiz(u32 d) {
     return ((d ^ (d >> 2u)) & 3u) << 3u;
 }
 
-template <bool BF16>
+TESSERA_FN _Float16 sunk_e4m3_f16(u32 x) {
+    u32 s = (x & 0x80u) << 8u;
+    u32 m = x & 0x7fu;
+    _Float16 norm = __builtin_bit_cast(_Float16, static_cast<u16>(s | ((m << 7u) + 0x2000u)));
+    _Float16 sub = __builtin_bit_cast(_Float16, static_cast<u16>(s | 0x1800u)) * static_cast<_Float16>(m);
+    return (m < 8u) ? sub : norm;
+}
+
+template <u32 KV_FMT>
 TESSERA_FN float4 sunk_load4(const u8* buf, u64 off) {
-    if constexpr (BF16) {
+    if constexpr (KV_FMT == 2u) {
+        u32 w = *reinterpret_cast<const u32*>(buf + off);
+        return make_float4(
+            static_cast<float>(sunk_e4m3_f16(w & 0xffu)),
+            static_cast<float>(sunk_e4m3_f16((w >> 8u) & 0xffu)),
+            static_cast<float>(sunk_e4m3_f16((w >> 16u) & 0xffu)),
+            static_cast<float>(sunk_e4m3_f16(w >> 24u)));
+    } else if constexpr (KV_FMT == 1u) {
         uint2 w = *reinterpret_cast<const uint2*>(buf + (off << 1u));
         return make_float4(
             __uint_as_float(w.x << 16u),
@@ -126,7 +141,7 @@ TESSERA_FN f16x16 sunk_vf(const SunkSmem<D>& sm, u32 dt, u32 nt, u32 col16) {
 }
 
 // Stages K and V together into separate LDS tiles.
-template <u32 D, bool KV_BF16>
+template <u32 D, u32 KV_FMT>
 TESSERA_FN void sunk_stage_kv(
     SunkSmem<D>& sm,
     const u8* k_buf,
@@ -155,8 +170,8 @@ TESSERA_FN void sunk_stage_kv(
             u32 row = sunk_kept(
                 slot, k0 + kr, kept_mode, kept_param, page_shift, page_mask, page_table);
             u64 off = (u64(row) * kv_heads + hkv) * u64(D) + kc;
-            kf = sunk_load4<KV_BF16>(k_buf, off);
-            vf = sunk_load4<KV_BF16>(v_buf, off);
+            kf = sunk_load4<KV_FMT>(k_buf, off);
+            vf = sunk_load4<KV_FMT>(v_buf, off);
         }
         u32 k01 = sunk_pack_f16(kf.x, kf.y);
         u32 k23 = sunk_pack_f16(kf.z, kf.w);
@@ -172,7 +187,7 @@ TESSERA_FN void sunk_stage_kv(
 }
 
 // Stages one BK=32 K tile and optional Toeplitz rel_proj rows.
-template <u32 D, bool KV_BF16>
+template <u32 D, u32 KV_FMT>
 TESSERA_FN void sunk_stage_k(
     SunkSmem<D>& sm,
     const u8* k_buf,
@@ -204,7 +219,7 @@ TESSERA_FN void sunk_stage_k(
             u32 row = sunk_kept(
                 slot, k0 + kr, kept_mode, kept_param, page_shift, page_mask, page_table);
             u64 off = (u64(row) * kv_heads + hkv) * u64(D) + kc;
-            kf = sunk_load4<KV_BF16>(k_buf, off);
+            kf = sunk_load4<KV_FMT>(k_buf, off);
         }
         u32 k01 = sunk_pack_f16(kf.x, kf.y);
         u32 k23 = sunk_pack_f16(kf.z, kf.w);
@@ -219,8 +234,8 @@ TESSERA_FN void sunk_stage_k(
             #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
                 float4 rv = (rel_mode == 1u)
-                    ? sunk_load4<true>(rel_b, base + i * 4u)
-                    : sunk_load4<false>(rel_b, base + i * 4u);
+                    ? sunk_load4<1u>(rel_b, base + i * 4u)
+                    : sunk_load4<0u>(rel_b, base + i * 4u);
                 bits[i * 2u] = sunk_pack_f16(rv.x, rv.y);
                 bits[i * 2u + 1u] = sunk_pack_f16(rv.z, rv.w);
             }
@@ -230,7 +245,7 @@ TESSERA_FN void sunk_stage_k(
 }
 
 // Stages one BK=32 V tile into swizzled LDS.
-template <u32 D, bool KV_BF16>
+template <u32 D, u32 KV_FMT>
 TESSERA_FN void sunk_stage_v(
     SunkSmem<D>& sm,
     const u8* v_buf,
@@ -257,7 +272,7 @@ TESSERA_FN void sunk_stage_v(
             u32 row = sunk_kept(
                 slot, k0 + kr, kept_mode, kept_param, page_shift, page_mask, page_table);
             u64 off = (u64(row) * kv_heads + hkv) * u64(D) + kc;
-            vf = sunk_load4<KV_BF16>(v_buf, off);
+            vf = sunk_load4<KV_FMT>(v_buf, off);
         }
         f16x2 v01 = __builtin_bit_cast(f16x2, sunk_pack_f16(vf.x, vf.y));
         f16x2 v23 = __builtin_bit_cast(f16x2, sunk_pack_f16(vf.z, vf.w));
@@ -277,14 +292,14 @@ TESSERA_FN float sunk_rel_dot(
     for (u32 i = 0u; i < 4u; i++) {
         float4 qa = *reinterpret_cast<const float4*>(rel_a + q_off + i * 4u);
         float4 kb = (rel_mode == 1u)
-            ? sunk_load4<true>(rel_b, k_off + i * 4u)
-            : sunk_load4<false>(rel_b, k_off + i * 4u);
+            ? sunk_load4<1u>(rel_b, k_off + i * 4u)
+            : sunk_load4<0u>(rel_b, k_off + i * 4u);
         sum = fmaf(qa.x, kb.x, fmaf(qa.y, kb.y, fmaf(qa.z, kb.z, fmaf(qa.w, kb.w, sum))));
     }
     return sum * SUNK_LOG2E;
 }
 
-template <u32 D, bool KV_BF16, bool HAS_REL>
+template <u32 D, u32 KV_FMT, bool HAS_REL>
 TESSERA_FN void sunk_rocm_body(
     const float* q,
     const u8* k_buf,
@@ -460,12 +475,12 @@ TESSERA_FN void sunk_rocm_body(
 
             if (!HAS_REL || (!use_toep && !block_rel)) {
                 // Fast 2-barrier path: stage K and V together.
-                sunk_stage_kv<D, KV_BF16>(
+                sunk_stage_kv<D, KV_FMT>(
                     sm, k_buf, v_buf, slot, hkv, kv_heads, k0, kv_end, kept_mode, kept_param,
                     page_shift, page_mask, page_table, tid);
                 sunk_sync();
             } else if constexpr (HAS_REL) {
-                sunk_stage_k<D, KV_BF16>(
+                sunk_stage_k<D, KV_FMT>(
                     sm, k_buf, rel_b, slot, hkv, kv_heads, k0, kv_end, kept_mode, kept_param,
                     page_shift, page_mask, page_table, use_toep, d_base, rel_win, rel_mode, tid);
                 sunk_sync();
@@ -575,7 +590,7 @@ TESSERA_FN void sunk_rocm_body(
                         }
                     }
                     sunk_sync();
-                    sunk_stage_v<D, KV_BF16>(
+                    sunk_stage_v<D, KV_FMT>(
                         sm, v_buf, slot, hkv, kv_heads, k0, kv_end, kept_mode, kept_param,
                         page_shift, page_mask, page_table, tid);
                     sunk_sync();
@@ -688,7 +703,7 @@ TESSERA_FN void sunk_rocm_body(
 
 }  // namespace
 
-#define ROCM_SUNK_ENTRY(NAME, DIM, BF16, REL)                                                 \
+#define ROCM_SUNK_ENTRY(NAME, DIM, FMT, REL)                                                  \
 extern "C" __global__ __launch_bounds__(128, 2) void NAME(                                    \
     const float* q, const u8* k_buf, const u8* v_buf,                                         \
     const u32* slots, const u32* positions, const float* sinks,                               \
@@ -696,19 +711,23 @@ extern "C" __global__ __launch_bounds__(128, 2) void NAME(                      
     float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads,                                 \
     u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                          \
     u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask) {                           \
-    sunk_rocm_body<DIM, BF16, REL>(                                                           \
+    sunk_rocm_body<DIM, FMT, REL>(                                                            \
         q, k_buf, v_buf, slots, positions, sinks, rel_a, rel_b, page_table, out,              \
         scale, rows, keys, heads, kv_heads, before, after, sink_mode,                         \
         rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask);                     \
 }
 
-ROCM_SUNK_ENTRY(rocm_flash_sunk_64_f32, 64u, false, false)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_64_bf16, 64u, true, false)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_128_f32, 128u, false, false)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_128_bf16, 128u, true, false)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_64_f32_rel, 64u, false, true)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_64_bf16_rel, 64u, true, true)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_128_f32_rel, 128u, false, true)
-ROCM_SUNK_ENTRY(rocm_flash_sunk_128_bf16_rel, 128u, true, true)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_64_f32, 64u, 0u, false)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_64_bf16, 64u, 1u, false)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_64_fp8, 64u, 2u, false)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_128_f32, 128u, 0u, false)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_128_bf16, 128u, 1u, false)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_128_fp8, 128u, 2u, false)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_64_f32_rel, 64u, 0u, true)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_64_bf16_rel, 64u, 1u, true)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_64_fp8_rel, 64u, 2u, true)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_128_f32_rel, 128u, 0u, true)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_128_bf16_rel, 128u, 1u, true)
+ROCM_SUNK_ENTRY(rocm_flash_sunk_128_fp8_rel, 128u, 2u, true)
 
 #endif  // defined(TESSERA_HIP)

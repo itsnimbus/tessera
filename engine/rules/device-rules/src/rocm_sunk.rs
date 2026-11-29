@@ -26,12 +26,16 @@ fn sunk_entry(width: usize, kv_form: &str, has_rel: bool) -> Option<&'static str
     match (width, kv_form, has_rel) {
         (64, "f32", false) => Some("rocm_flash_sunk_64_f32"),
         (64, "bf16", false) => Some("rocm_flash_sunk_64_bf16"),
+        (64, "fp8", false) => Some("rocm_flash_sunk_64_fp8"),
         (128, "f32", false) => Some("rocm_flash_sunk_128_f32"),
         (128, "bf16", false) => Some("rocm_flash_sunk_128_bf16"),
+        (128, "fp8", false) => Some("rocm_flash_sunk_128_fp8"),
         (64, "f32", true) => Some("rocm_flash_sunk_64_f32_rel"),
         (64, "bf16", true) => Some("rocm_flash_sunk_64_bf16_rel"),
+        (64, "fp8", true) => Some("rocm_flash_sunk_64_fp8_rel"),
         (128, "f32", true) => Some("rocm_flash_sunk_128_f32_rel"),
         (128, "bf16", true) => Some("rocm_flash_sunk_128_bf16_rel"),
+        (128, "fp8", true) => Some("rocm_flash_sunk_128_fp8_rel"),
         _ => None,
     }
 }
