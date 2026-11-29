@@ -60,12 +60,8 @@ fn decide_plan(
 
 impl Engine {
     fn submit_commit(&mut self, rows: usize, promote: bool) -> Result<(), Error> {
-        let plan = self.runner.plan();
-        let steps = if promote {
-            plan.promote()
-        } else {
-            plan.commit()
-        };
+        let p = self.runner.plan();
+        let steps = if promote { p.promote() } else { p.commit() };
         if steps.is_empty() {
             return Ok(());
         }
@@ -110,12 +106,10 @@ impl Engine {
         if keep.len() != v.rows {
             return Err(Error::Rows);
         }
-        if !keep.iter().any(|&k| k) {
-            return Ok(());
-        }
-        match v.solo && keep.iter().all(|&k| k) {
-            true => self.submit_commit(v.rows, true),
-            false => self.commit_masked(&v, |i| keep[i]),
+        match (keep.iter().any(|&k| k), v.solo && keep.iter().all(|&k| k)) {
+            (false, _) => Ok(()),
+            (true, true) => self.submit_commit(v.rows, true),
+            (true, false) => self.commit_masked(&v, |i| keep[i]),
         }
     }
 
@@ -158,9 +152,10 @@ impl Engine {
         };
         let roles = &[first, Role::Taps][..1 + taps as usize];
         let wants = Wants::roles(&self.graph, self.full, roles);
-        // Outputs come in the entry's order.
-        let order = &self.graph.entries[self.full].outputs;
-        let wanted = order.iter().filter(|o| roles.contains(&o.role));
+        let wanted = self.graph.entries[self.full]
+            .outputs
+            .iter()
+            .filter(|o| roles.contains(&o.role));
         let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
         let (out_at, taps_at) = (at(first), at(Role::Taps));
         let outputs = self.run_local(rows, picks, head, wants, peek)?;
@@ -265,21 +260,18 @@ impl Hooks for Engine {
             mine.extend_from_slice(&p.to_bytes());
         }
         let parts = control.exchange(&mine).map_err(RunError::from)?;
-        let first = parts.first().ok_or(RunError::OutputsDisagree)?;
-        if first.len() < 5 {
+        let first = parts
+            .first()
+            .filter(|p| p.len() >= 5)
+            .ok_or(RunError::OutputsDisagree)?;
+        let want = &first[1..5];
+        if parts[1..].iter().any(|p| p.get(1..5) != Some(want)) {
             return Err(RunError::OutputsDisagree.into());
-        }
-        let stop = first[0] != 0;
-        let want = u32::from_le_bytes(first[1..5].try_into().unwrap());
-        for p in &parts[1..] {
-            if p.len() < 5 || u32::from_le_bytes(p[1..5].try_into().unwrap()) != want {
-                return Err(RunError::OutputsDisagree.into());
-            }
         }
         if lead {
             self.gather(parts[1..].iter().map(|p| Profile::from_bytes(&p[5..])));
         }
-        Ok(stop)
+        Ok(first[0] != 0)
     }
 
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
@@ -288,9 +280,8 @@ impl Hooks for Engine {
         };
         let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
         let runner = &mut self.runner;
-        let copies = kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
-            Ok(runner.move_kv_pages(kind, pairs)?)
-        })?;
+        let copies =
+            kept.grow_rows_tiered(rows, lanes, &mut |k, p| Ok(runner.move_kv_pages(k, p)?))?;
         for &(page, copy, sparse) in &copies {
             if !runner.copy_kept_pages(page, &[copy], sparse)? {
                 return Err(Error::RowPlace);
@@ -304,12 +295,12 @@ impl Hooks for Engine {
 
     fn copy_kept_pages(
         &mut self,
-        page: usize,
-        copies: &[tessera_kv::PageCopy],
-        sparse: Option<bool>,
+        p: usize,
+        c: &[tessera_kv::PageCopy],
+        s: Option<bool>,
     ) -> Result<(), Error> {
         self.runner
-            .copy_kept_pages(page, copies, sparse)?
+            .copy_kept_pages(p, c, s)?
             .then_some(())
             .ok_or(Error::RowPlace)
     }
@@ -348,8 +339,7 @@ impl Hooks for Engine {
         rows: &[Row],
         sampling: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        let peek = self.stateful;
-        let all: Vec<u32> = (0..rows.len() as u32).collect();
+        let (peek, all) = (self.stateful, (0..rows.len() as u32).collect::<Vec<_>>());
         if !sampling {
             let (ids, taps) = self.launch_local(rows, &all, Head::Full(None), true, peek)?;
             return Ok((VerifyOut::Ids(ids), taps.expect("taps were asked for")));
@@ -369,8 +359,15 @@ impl Hooks for Engine {
         if sampler.greedy() {
             return self.step_taps_last(rows);
         }
-        let (mut logits, _, taps) = self.logits_local(rows, &[0], true, false)?;
-        let anchor = sampler.draw_row(&mut logits, None, &[]);
+        let (param, vocab) = (sample_row(sampler), self.vocab.ok_or(Error::Scores)?);
+        let (out, taps) = self.tapped(rows, &[0], (Head::Full(None), false), Role::Logits, true)?;
+        let anchor = match self.runner.sample_rows(out, vocab, &[param])? {
+            Some(ids) => ids[0],
+            None => sampler
+                .weights(&mut self.read_floats(out, vocab)?, None, &[])
+                .draw(param.unit),
+        };
+        self.report();
         Ok((anchor, taps.expect("taps were asked for")))
     }
 
@@ -419,5 +416,42 @@ impl Hooks for Engine {
         let (mut row, _, taps) = self.logits_local(rows, &last, taps, false)?;
         let mut sampler = Sampler::new(Sampling::default());
         Ok((sampler.draw_row(&mut row, Some(&rules.0), &rules.1), taps))
+    }
+}
+
+pub(crate) fn sample_row(sampler: &mut Sampler) -> tessera_run::SampleRow {
+    let c = sampler.config();
+    tessera_run::SampleRow::new(
+        c.temperature,
+        c.top_p,
+        c.min_p,
+        sampler.unit(),
+        c.top_k as u32,
+    )
+}
+
+impl Engine {
+    pub(crate) fn can_sample_rows(&self) -> bool {
+        self.vocab.is_some() && self.runner.can_sample_rows()
+    }
+
+    pub(crate) fn last_sampled(
+        &mut self,
+        rows: &[Row],
+        params: &[tessera_run::SampleRow],
+    ) -> Result<Vec<u32>, Error> {
+        let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
+        let out = self.run(
+            rows,
+            &picks,
+            Head::Full(None),
+            Wants::role(&self.graph, self.full, Role::Logits),
+        )?[0];
+        let ids = self
+            .runner
+            .sample_rows(out, vocab, params)?
+            .expect("can_sample_rows");
+        self.report();
+        Ok(ids)
     }
 }

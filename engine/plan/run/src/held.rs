@@ -19,7 +19,7 @@ pub(crate) fn alloc_buf<D: Device>(
     holds: Holds,
 ) -> Result<DeviceBuffer<D>, Error> {
     let buffer = match holds {
-        Holds::Weights if unified => DeviceBuffer::pinned(ctx, bytes)?,
+        Holds::Weights | Holds::Control if unified => DeviceBuffer::pinned(ctx, bytes)?,
         Holds::Kept => DeviceBuffer::kept(ctx, bytes)?,
         _ => DeviceBuffer::alloc(ctx, bytes)?,
     };
@@ -63,6 +63,7 @@ fn copy_span(
 pub enum Holds {
     Weights,
     Kept,
+    Control,
     Other,
 }
 
@@ -79,10 +80,12 @@ pub struct Held {
     kept_spans: HashMap<(usize, usize), usize>,
     /// The page table, when kept rows are paged.
     table: Option<usize>,
-    /// Grow-only scratch buffers in `all`, per zone.
-    scratch: HashMap<u32, Vec<usize>>,
+    /// Grow-only scratch/control buffers in `all`, per `(zone, control)`.
+    scratch: HashMap<(u32, bool), Vec<usize>>,
     /// Where each of the plan's buffers lies in `all`.
     bound: Vec<usize>,
+    /// Incremented whenever `all` or its buffer indices change.
+    epoch: u64,
 }
 
 impl Held {
@@ -90,12 +93,28 @@ impl Held {
         &self.all[self.bound[slot.buffer as usize]]
     }
 
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn bound_slots(&self) -> &[usize] {
+        &self.bound
+    }
+
+    pub(crate) fn restore_bound(&mut self, bound: Vec<usize>) {
+        self.bound = bound;
+    }
+
     /// The plan's largest scratch buffer, and the bytes it writes.
     pub(crate) fn scratch_tail(&self, plan: &Plan) -> Option<(&Buffer, usize)> {
         let mut best: Option<(&Buffer, usize)> = None;
         for (b, &need) in plan.buffers.iter().enumerate() {
             let at = self.bound[b];
-            if !self.scratch.values().any(|slots| slots.contains(&at)) {
+            let is_scratch = self
+                .scratch
+                .iter()
+                .any(|(&(_, ctrl), s)| !ctrl && s.contains(&at));
+            if !is_scratch {
                 continue;
             }
             let buf = &self.all[at];
@@ -428,33 +447,32 @@ impl Held {
             }
             let fresh = self.bind_weights(zone, plan.buffers[b], entries, &mut alloc)?;
             // Drop smaller weight arenas wholly covered by `fresh`.
-            let mut old_bufs = Vec::new();
-            for &(key, _, bytes) in entries {
-                if let Some(list) = self.weights.get(&key) {
-                    for p in list {
-                        if p.buffer != fresh
-                            && p.bytes == bytes
-                            && self.all[p.buffer].zone == zone
-                            && !old_bufs.contains(&p.buffer)
-                        {
-                            old_bufs.push(p.buffer);
-                        }
-                    }
-                }
-            }
-            for ob in old_bufs {
-                let subset = self.weights.iter().all(|(key, list)| {
-                    !list.iter().any(|p| p.buffer == ob)
-                        || list.iter().filter(|p| p.buffer == ob).all(|p| {
-                            self.weights.get(key).is_some_and(|l| {
-                                l.iter().any(|q| q.buffer == fresh && q.bytes == p.bytes)
-                            })
+            let all = &self.all;
+            let mut old_bufs: Vec<usize> = entries
+                .iter()
+                .filter_map(|&(key, _, bytes)| self.weights.get(&key).map(|l| (l, bytes)))
+                .flat_map(|(list, bytes)| {
+                    list.iter()
+                        .filter(move |p| {
+                            p.buffer != fresh && p.bytes == bytes && all[p.buffer].zone == zone
                         })
+                        .map(|p| p.buffer)
+                })
+                .collect();
+            old_bufs.sort_unstable();
+            old_bufs.dedup();
+            for ob in old_bufs {
+                let covered = self.weights.iter().all(|(key, list)| {
+                    list.iter().filter(|p| p.buffer == ob).all(|p| {
+                        self.weights[key]
+                            .iter()
+                            .any(|q| q.buffer == fresh && q.bytes == p.bytes)
+                    })
                 });
-                if subset {
-                    for list in self.weights.values_mut() {
-                        list.retain(|p| p.buffer != ob);
-                    }
+                if covered {
+                    self.weights
+                        .values_mut()
+                        .for_each(|l| l.retain(|p| p.buffer != ob));
                 }
             }
         }
@@ -492,11 +510,12 @@ impl Held {
             kept[slot.buffer as usize].push((index, slot.start()));
         }
         let mut bound = Vec::with_capacity(count);
-        let mut seen: HashMap<u32, usize> = HashMap::new();
+        let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
         let mut replaced = false;
         for (b, &bytes) in plan.buffers.iter().enumerate() {
             let zone = plan.zone(b as u32);
             let is_table = plan.table.is_some_and(|s| s.buffer as usize == b);
+            let is_ctrl = plan.inputs.iter().any(|s| s.buffer as usize == b);
             let at = if !weights[b].is_empty() {
                 self.bind_weights(zone, bytes, &weights[b], &mut alloc)?
             } else if !kept[b].is_empty() {
@@ -505,10 +524,10 @@ impl Held {
             } else if is_table {
                 self.bind_table(zone, bytes, &mut alloc)?
             } else {
-                let slot = seen.entry(zone).or_insert(0);
+                let slot = seen.entry((zone, is_ctrl)).or_insert(0);
                 let idx = *slot;
                 *slot += 1;
-                self.bind_scratch(zone, idx, bytes, &mut alloc, retired)?
+                self.bind_scratch(zone, is_ctrl, idx, bytes, &mut alloc, retired)?
             };
             bound.push(at);
         }
@@ -521,29 +540,37 @@ impl Held {
         Ok(replaced)
     }
 
-    /// Reuses a zone's `slot`-th scratch buffer, growing in place.
+    /// Reuses a zone's scratch or control buffer.
     fn bind_scratch(
         &mut self,
         zone: u32,
+        control: bool,
         slot: usize,
         bytes: usize,
         alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
         retired: &mut Vec<Buffer>,
     ) -> Result<usize, Error> {
-        let slots = self.scratch.entry(zone).or_default();
+        let holds = if control {
+            Holds::Control
+        } else {
+            Holds::Other
+        };
+        let slots = self.scratch.entry((zone, control)).or_default();
+        let want = bytes.max(LEAST).next_power_of_two();
         if let Some(&at) = slots.get(slot) {
             if self.all[at].bytes() >= bytes {
                 return Ok(at);
             }
-            // Scratch grows in steps, so a growing context reuses it.
-            let want = bytes.max(LEAST).next_power_of_two();
-            let fresh = alloc(zone, want, Holds::Other)?;
-            retired.push(std::mem::replace(&mut self.all[at], fresh));
+            retired.push(std::mem::replace(
+                &mut self.all[at],
+                alloc(zone, want, holds)?,
+            ));
+            self.epoch += 1;
             return Ok(at);
         }
-        let want = bytes.max(LEAST).next_power_of_two();
         let at = self.all.len();
-        self.all.push(alloc(zone, want, Holds::Other)?);
+        self.all.push(alloc(zone, want, holds)?);
+        self.epoch += 1;
         slots.push(at);
         Ok(at)
     }
@@ -551,28 +578,21 @@ impl Held {
     /// Moves unreferenced buffers in `all` into `retired`.
     fn compact(&mut self, retired: &mut Vec<Buffer>) {
         let mut keep = vec![false; self.all.len()];
-        for places in self.weights.values() {
-            for p in places {
-                keep[p.buffer] = true;
-            }
-        }
-        for p in self.kept.values() {
+        for p in self.weights.values().flatten().chain(self.kept.values()) {
             keep[p.buffer] = true;
         }
-        if let Some(at) = self.table {
-            keep[at] = true;
-        }
-        for slots in self.scratch.values() {
-            for &at in slots {
-                keep[at] = true;
-            }
-        }
-        for &at in &self.bound {
+        for &at in self
+            .table
+            .iter()
+            .chain(self.scratch.values().flatten())
+            .chain(&self.bound)
+        {
             keep[at] = true;
         }
         if keep.iter().all(|&k| k) {
             return;
         }
+        self.epoch += 1;
         let old = std::mem::take(&mut self.all);
         let mut remap = vec![0usize; old.len()];
         for (at, buf) in old.into_iter().enumerate() {
@@ -583,23 +603,20 @@ impl Held {
                 retired.push(buf);
             }
         }
-        for places in self.weights.values_mut() {
-            for p in places {
-                p.buffer = remap[p.buffer];
-            }
-        }
-        for p in self.kept.values_mut() {
+        for p in self
+            .weights
+            .values_mut()
+            .flatten()
+            .chain(self.kept.values_mut())
+        {
             p.buffer = remap[p.buffer];
         }
-        if let Some(at) = &mut self.table {
-            *at = remap[*at];
-        }
-        for slots in self.scratch.values_mut() {
-            for at in slots {
-                *at = remap[*at];
-            }
-        }
-        for at in &mut self.bound {
+        for at in self
+            .table
+            .iter_mut()
+            .chain(self.scratch.values_mut().flatten())
+            .chain(&mut self.bound)
+        {
             *at = remap[*at];
         }
     }
@@ -647,6 +664,7 @@ impl Held {
         }
         let at = self.all.len();
         self.all.push(buf);
+        self.epoch += 1;
         for &(key, offset, bytes) in entries {
             let list = self.weights.entry(key).or_default();
             let place = Place {
@@ -717,6 +735,7 @@ impl Held {
                 self.all.len() - 1
             }
         };
+        self.epoch += 1;
         for &(index, offset, bytes) in entries {
             self.kept.insert(
                 index,
@@ -745,7 +764,8 @@ impl Held {
             return Ok(at);
         }
         let at = self.all.len();
-        self.all.push(alloc(zone, need, Holds::Other)?);
+        self.all.push(alloc(zone, need, Holds::Control)?);
+        self.epoch += 1;
         self.table = Some(at);
         Ok(at)
     }
@@ -754,17 +774,13 @@ impl Held {
 /// Computes each kept entry's byte span within its arena.
 fn kept_spans(items: &mut [(u32, usize)], total: usize) -> Vec<(u32, usize, usize)> {
     items.sort_unstable_by_key(|&(_, offset)| offset);
-    let mut out = Vec::with_capacity(items.len());
-    for i in 0..items.len() {
-        let (index, offset) = items[i];
-        let end = if i + 1 < items.len() {
-            items[i + 1].1
-        } else {
-            total
-        };
-        out.push((index, offset, end - offset));
-    }
-    out
+    (0..items.len())
+        .map(|i| {
+            let (index, offset) = items[i];
+            let end = items.get(i + 1).map_or(total, |&(_, next)| next);
+            (index, offset, end - offset)
+        })
+        .collect()
 }
 
 /// Default pinned host staging buffer size per rank (64 MiB).
@@ -791,11 +807,6 @@ impl<D: Device> KvStage<D> {
         // SAFETY: `host` is a live `cap`-byte pinned allocation.
         unsafe { std::slice::from_raw_parts_mut(self.host as *mut u8, self.cap) }
     }
-
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: `host` is a live `cap`-byte pinned allocation.
-        unsafe { std::slice::from_raw_parts(self.host as *const u8, self.cap) }
-    }
 }
 
 impl<D: Device> Drop for KvStage<D> {
@@ -816,24 +827,24 @@ struct KeptTensor {
 
 fn kept_tensors<D: Device>(held: &Held, plan: &Plan, page: usize) -> (Vec<KeptTensor>, usize) {
     let (mut out, mut page_off) = (Vec::new(), 0usize);
-    for (&(_, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
+    for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
         if info.context <= 1 || info.page_rows as usize != page {
             continue;
         }
-        let elems = page * info.width as usize;
-        let len = slot.form.bytes(elems);
-        let linear = slot.form.offset(0) == 0 && slot.form.offset(elems) == len;
+        let (elems, form) = (page * info.width as usize, s.form);
+        let len = form.bytes(elems);
         let ptr = held
-            .get(slot)
+            .get(s)
             .backing()
             .as_any()
             .downcast_ref::<DeviceBuffer<D>>()
-            .expect("device runner holds device buffers")
+            .expect("device buffer")
             .device_ptr();
+        let linear = form.offset(0) == 0 && form.offset(elems) == len;
         out.push(KeptTensor {
-            dev_base: ptr + slot.start() as u64,
-            span: held.span(slot),
-            form: slot.form,
+            dev_base: ptr + s.start() as u64,
+            span: held.span(s),
+            form,
             elems,
             page_off,
             len,
@@ -852,7 +863,10 @@ fn fits_all(tensors: &[KeptTensor], phys: &[u32]) -> bool {
     })
 }
 
-fn page_runs(phys: &[u32]) -> Vec<(usize, u32, usize)> {
+fn page_runs(phys: &[u32], linear: bool) -> Vec<(usize, u32, usize)> {
+    if !linear {
+        return phys.iter().enumerate().map(|(i, &p)| (i, p, 1)).collect();
+    }
     let (mut out, mut i) = (Vec::new(), 0usize);
     while i < phys.len() {
         let (p0, mut len) = (phys[i], 1usize);
@@ -881,120 +895,87 @@ fn ensure_stage<'a, D: Device>(
 }
 
 impl Held {
-    /// Uploads `phys` pages packed in `src` over pinned async DMA.
-    pub(crate) fn upload_pages<D: Device>(
+    /// Transfers `phys` pages over pinned async DMA.
+    pub(crate) fn transfer_pages<D: Device>(
         &mut self,
         ctx: &'static D,
         stage: &mut Option<KvStage<D>>,
         plan: &Plan,
-        phys: &[u32],
-        page: usize,
-        src: &[u8],
+        (phys, page): (&[u32], usize),
+        upload: Option<&[u8]>,
+        mut download: Option<&mut [u8]>,
     ) -> Result<bool, Error> {
         if phys.is_empty() {
             return Ok(true);
         }
-        let (tensors, page_bytes) = kept_tensors::<D>(self, plan, page);
-        if page_bytes == 0 || src.len() != phys.len() * page_bytes || !fits_all(&tensors, phys) {
+        let len = upload.map_or_else(|| download.as_ref().map_or(0, |d| d.len()), |s| s.len());
+        let (tensors, pb) = kept_tensors::<D>(self, plan, page);
+        if pb == 0 || len != phys.len() * pb || !fits_all(&tensors, phys) {
             return Ok(false);
         }
-        let Some(buf) = ensure_stage(ctx, stage, page_bytes) else {
+        let Some(buf) = ensure_stage(ctx, stage, pb) else {
             for (i, &p) in phys.iter().enumerate() {
-                if !self.upload_page(plan, p, page, &src[i * page_bytes..(i + 1) * page_bytes])? {
+                let (a, b) = (i * pb, (i + 1) * pb);
+                let ok = match (upload, download.as_deref_mut()) {
+                    (Some(s), _) => self.upload_page(plan, p, page, &s[a..b])?,
+                    (_, Some(d)) => self.download_page(plan, p, page, &mut d[a..b])?,
+                    _ => false,
+                };
+                if !ok {
                     return Ok(false);
                 }
             }
             return Ok(true);
         };
-        let chunk = (buf.cap / page_bytes).max(1);
-        for (ci, p_chunk) in phys.chunks(chunk).enumerate() {
-            let base = ci * chunk * page_bytes;
-            let src_chunk = &src[base..base + p_chunk.len() * page_bytes];
-            let merged = page_runs(p_chunk);
-            let one: Vec<_> = p_chunk
-                .iter()
-                .enumerate()
-                .map(|(i, &p)| (i, p, 1))
-                .collect();
+        let chunk = (buf.cap / pb).max(1);
+        for (ci, pc) in phys.chunks(chunk).enumerate() {
+            let (lo, hi) = (ci * chunk * pb, (ci * chunk + pc.len()) * pb);
+            let (merged, one) = (page_runs(pc, true), page_runs(pc, false));
             let (mut spans, mut rem) = (Vec::new(), buf.bytes_mut());
             for t in &tensors {
-                for &(i0, p0, rlen) in if t.linear { &merged } else { &one } {
-                    let (dst, tail) = rem.split_at_mut(rlen * t.len);
+                for &(_, p0, rlen) in if t.linear { &merged } else { &one } {
+                    let (slot, tail) = rem.split_at_mut(rlen * t.len);
                     rem = tail;
-                    for k in 0..rlen {
-                        let at = (i0 + k) * page_bytes + t.page_off;
-                        dst[k * t.len..(k + 1) * t.len].copy_from_slice(&src_chunk[at..at + t.len]);
-                    }
-                    let dev = t.dev_base + t.form.offset(p0 as usize * t.elems) as u64;
-                    spans.push((dev, &*dst));
+                    spans.push((
+                        t.dev_base + t.form.offset(p0 as usize * t.elems) as u64,
+                        slot,
+                    ));
                 }
             }
-            ctx.upload_batch(&spans)?;
+            if let Some(s) = upload {
+                let src = &s[lo..hi];
+                walk_runs(&tensors, &merged, &one, &mut spans, pb, |sl, a, b, n| {
+                    sl[a..a + n].copy_from_slice(&src[b..b + n]);
+                });
+                let ro: Vec<_> = spans.iter().map(|(d, b)| (*d, &**b)).collect();
+                ctx.upload_batch(&ro)?;
+            } else if let Some(d) = download.as_deref_mut() {
+                ctx.download_batch(&mut spans)?;
+                let dst = &mut d[lo..hi];
+                walk_runs(&tensors, &merged, &one, &mut spans, pb, |sl, a, b, n| {
+                    dst[b..b + n].copy_from_slice(&sl[a..a + n]);
+                });
+            }
         }
         Ok(true)
     }
+}
 
-    /// Downloads `phys` pages packed into `dst` over pinned async DMA.
-    pub(crate) fn download_pages<D: Device>(
-        &self,
-        ctx: &'static D,
-        stage: &mut Option<KvStage<D>>,
-        plan: &Plan,
-        phys: &[u32],
-        page: usize,
-        dst: &mut [u8],
-    ) -> Result<bool, Error> {
-        if phys.is_empty() {
-            return Ok(true);
-        }
-        let (tensors, page_bytes) = kept_tensors::<D>(self, plan, page);
-        if page_bytes == 0 || dst.len() != phys.len() * page_bytes || !fits_all(&tensors, phys) {
-            return Ok(false);
-        }
-        let Some(buf) = ensure_stage(ctx, stage, page_bytes) else {
-            for (i, &p) in phys.iter().enumerate() {
-                let s = &mut dst[i * page_bytes..(i + 1) * page_bytes];
-                if !self.download_page(plan, p, page, s)? {
-                    return Ok(false);
-                }
+fn walk_runs(
+    t: &[KeptTensor],
+    m: &[(usize, u32, usize)],
+    o: &[(usize, u32, usize)],
+    spans: &mut [(u64, &mut [u8])],
+    pb: usize,
+    mut f: impl FnMut(&mut [u8], usize, usize, usize),
+) {
+    let mut at = 0usize;
+    for kt in t {
+        for &(i0, _, rlen) in if kt.linear { m } else { o } {
+            for k in 0..rlen {
+                f(spans[at].1, k * kt.len, (i0 + k) * pb + kt.page_off, kt.len);
             }
-            return Ok(true);
-        };
-        let chunk = (buf.cap / page_bytes).max(1);
-        for (ci, p_chunk) in phys.chunks(chunk).enumerate() {
-            let base = ci * chunk * page_bytes;
-            let dst_chunk = &mut dst[base..base + p_chunk.len() * page_bytes];
-            let merged = page_runs(p_chunk);
-            let one: Vec<_> = p_chunk
-                .iter()
-                .enumerate()
-                .map(|(i, &p)| (i, p, 1))
-                .collect();
-            {
-                let (mut spans, mut rem) = (Vec::new(), buf.bytes_mut());
-                for t in &tensors {
-                    for &(_, p0, rlen) in if t.linear { &merged } else { &one } {
-                        let (slot, tail) = rem.split_at_mut(rlen * t.len);
-                        rem = tail;
-                        let dev = t.dev_base + t.form.offset(p0 as usize * t.elems) as u64;
-                        spans.push((dev, slot));
-                    }
-                }
-                ctx.download_batch(&mut spans)?;
-            }
-            let (raw, mut cursor) = (buf.bytes(), 0usize);
-            for t in &tensors {
-                for &(i0, _, rlen) in if t.linear { &merged } else { &one } {
-                    let bytes = rlen * t.len;
-                    let src = &raw[cursor..cursor + bytes];
-                    cursor += bytes;
-                    for k in 0..rlen {
-                        let at = (i0 + k) * page_bytes + t.page_off;
-                        dst_chunk[at..at + t.len].copy_from_slice(&src[k * t.len..(k + 1) * t.len]);
-                    }
-                }
-            }
+            at += 1;
         }
-        Ok(true)
     }
 }

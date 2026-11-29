@@ -137,6 +137,11 @@ impl Sampler {
         Weights::of(cands)
     }
 
+    /// Sampling settings for this sequence.
+    pub fn config(&self) -> Sampling {
+        self.cfg
+    }
+
     /// Whether this sampler uses greedy argmax decoding.
     pub fn greedy(&self) -> bool {
         self.cfg.greedy()

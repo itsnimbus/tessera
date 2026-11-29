@@ -216,10 +216,7 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
             b.kept_bufs[slot.buffer as usize] = true;
         }
     }
-    for v in &s.inputs {
-        let slot = b.alloc_scratch(*v);
-        b.plan.inputs.push(slot);
-    }
+    b.pack_control();
     for (at, &i) in order.iter().enumerate() {
         b.step(at, i);
     }
@@ -380,6 +377,54 @@ impl Buffers<'_> {
         }
     }
 
+    /// Packs host inputs and u32 outputs per zone.
+    fn pack_control(&mut self) {
+        let mut arenas: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
+        let mut alloc = |this: &mut Self, v: Val| -> Slot {
+            let value = this.s.values[v.0 as usize];
+            let (buffer, cursor) = match arenas.get_mut(&value.zone) {
+                Some(entry) => entry,
+                None => {
+                    let buf = this.buffer(0, value.zone);
+                    arenas.entry(value.zone).or_insert((buf, 0))
+                }
+            };
+            let offset = *cursor;
+            *cursor += span(value.form.bytes(value.len));
+            let slot = Slot {
+                buffer: *buffer,
+                offset,
+                len: value.len,
+                form: value.form,
+                dims: value.dims,
+                shape: value.shape,
+            };
+            this.slots[v.0 as usize] = Some(slot);
+            slot
+        };
+        for &v in &self.s.inputs {
+            let slot = alloc(self, v);
+            self.plan.inputs.push(slot);
+        }
+        for &(v, _) in &self.s.outputs {
+            let value = self.s.values[v.0 as usize];
+            let plain_u32 = value.home == Home::Temp
+                && value.form.dtype() == DType::U32
+                && self.slots[v.0 as usize].is_none()
+                && !self
+                    .s
+                    .ops
+                    .iter()
+                    .any(|op| op.write == v && op.kernel.overwrites());
+            if plain_u32 {
+                alloc(self, v);
+            }
+        }
+        for (buffer, size) in arenas.into_values() {
+            self.plan.buffers[buffer as usize] = size;
+        }
+    }
+
     /// Sub-allocates `v` in its zone's scratch arena.
     fn alloc_scratch(&mut self, v: Val) -> Slot {
         let Value {
@@ -452,8 +497,11 @@ impl Buffers<'_> {
 
     fn free_scratch(&mut self, slot: Slot) {
         let zone = self.plan.zone(slot.buffer);
-        let arena = self.scratch.get_mut(&zone).expect("allocated in scratch");
-        arena.free(slot.offset, slot.bytes());
+        if let Some(arena) = self.scratch.get_mut(&zone)
+            && arena.buffer == slot.buffer
+        {
+            arena.free(slot.offset, slot.bytes());
+        }
     }
 
     fn release_scratch(&mut self, slot: Slot) {

@@ -34,8 +34,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 waits: std::mem::take(&mut self.waits),
                 resident: std::mem::take(&mut self.resident),
                 planned_marked: std::mem::take(&mut self.planned_marked),
+                step_marked: std::mem::take(&mut self.step_marked),
                 attrs: std::mem::take(&mut self.attrs),
                 range_dims: std::mem::take(&mut self.range_dims),
+                bound_epoch: self.base.held.epoch(),
+                bound_slots: self.base.held.bound_slots().to_vec(),
+                ptrs: self.ptrs.clone(),
             },
         );
     }
@@ -45,7 +49,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.base.swap(&mut c.plan, &mut c.launches);
         (self.kernels, self.planned, self.entries, self.uses) =
             (c.kernels, c.planned, c.entries, c.uses);
-        (self.waits, self.resident, self.planned_marked) = (c.waits, c.resident, c.planned_marked);
+        (
+            self.waits,
+            self.resident,
+            self.planned_marked,
+            self.step_marked,
+        ) = (c.waits, c.resident, c.planned_marked, c.step_marked);
         (self.attrs, self.range_dims) = (c.attrs, c.range_dims);
     }
 
@@ -81,6 +90,32 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<(), Error> {
         let pending = self.dirty || !self.retired.is_empty() || !self.evicted.is_empty();
         if !pending && plan.id != 0 && plan.id == self.base.plan.id {
+            return Ok(());
+        }
+        if !pending
+            && self.pager.is_none()
+            && self.overrides.is_none()
+            && plan.id != 0
+            && self
+                .plans
+                .get(&plan.id)
+                .is_some_and(|c| c.bound_epoch == self.base.held.epoch())
+        {
+            self.flush_stamps()?;
+            let mut c = self.plans.remove(&plan.id).expect("checked above");
+            self.base.beside = 0;
+            self.stash_plan();
+            self.base
+                .held
+                .restore_bound(std::mem::take(&mut c.bound_slots));
+            self.ptrs = std::mem::take(&mut c.ptrs);
+            self.restore_plan(c);
+            self.kv.bind(&self.base.plan);
+            if self.grid.get_mut().is_some() {
+                self.sync_grid();
+                let active = self.base.plan.clone();
+                self.ready(&active)?;
+            }
             return Ok(());
         }
         if !self.dirty {

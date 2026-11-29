@@ -93,6 +93,8 @@ pub(crate) struct Runner<D: Device> {
     kv: KvMem<D>,
     /// Per-slot device snapshots of recurrent kept state.
     state_snaps: Vec<Option<DeviceBuffer<D>>>,
+    /// Cached ROCm on-GPU sampler, opened on first sampled step.
+    sampler: Option<tessera_gpukit::sample::RocmSampler<D>>,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -171,6 +173,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             pager: None,
             kv: KvMem::default(),
             state_snaps: Vec::new(),
+            sampler: None,
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -667,6 +670,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         fn device(&self) -> String { format!("{} {}", D::BACKEND, self.ctx.name()) }
         fn platform(&self) -> tessera_gpukit::Platform { self.ctx.platform() }
         fn precision(&self) -> tessera_codegen::Precision { tessera_codegen::Precision::of(D::BACKEND) }
+        fn can_sample_rows(&self) -> bool { D::BACKEND == Backend::Rocm }
     }
 
     run_expr! {
@@ -676,6 +680,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, true, false, None).map(|_| ()) }
         fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, false, false, None).map(|_| ()) }
         fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> { self.run(steps, true, true, false, None).map(|(s, _)| s) }
+        fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
+            self.check_ready()?;
+            self.base.held.transfer_pages(self.ctx, &mut self.kv.stage, &self.base.plan, (p, g), None, Some(dst))
+        }
+        fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
+            self.check_ready()?;
+            self.base.held.transfer_pages(self.ctx, &mut self.kv.stage, &self.base.plan, (p, g), Some(src), None)
+        }
+        fn move_kv_pages(&mut self, k: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> {
+            self.check_ready()?;
+            self.kv.move_pages(&self.base.held, &self.base.plan, k, p)
+        }
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
@@ -819,30 +835,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.held_mut().upload(slot, bytes)
     }
 
-    fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
-        self.check_ready()?;
-        let (ctx, st, b) = (self.ctx, &mut self.kv.stage, &self.base);
-        b.held.download_pages(ctx, st, &b.plan, p, g, dst)
-    }
-
-    fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
-        self.check_ready()?;
-        let (ctx, st, b) = (self.ctx, &mut self.kv.stage, &mut self.base);
-        b.held.upload_pages(ctx, st, &b.plan, p, g, src)
-    }
-
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
         self.check_ready()?;
-        let plan = &self.base.plan;
-        let ok = self.kv.open_host(self.ctx, plan, pages, page, by);
+        let ok = self
+            .kv
+            .open_host(self.ctx, &self.base.plan, pages, page, by);
         self.clear_graphs()?;
         Ok(ok)
-    }
-
-    fn move_kv_pages(&mut self, kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> {
-        self.check_ready()?;
-        self.kv
-            .move_pages(&self.base.held, &self.base.plan, kind, p)
     }
 
     fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
@@ -877,5 +876,23 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             at += len;
         }
         Ok(true)
+    }
+
+    fn sample_rows(
+        &mut self,
+        slot: Slot,
+        vocab: usize,
+        params: &[crate::SampleRow],
+    ) -> Result<Option<Vec<u32>>, Error> {
+        self.check_ready()?;
+        if D::BACKEND != Backend::Rocm || slot.form.dtype() != DType::F32 {
+            return Ok(None);
+        }
+        let ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;
+        if self.sampler.is_none() {
+            self.sampler = Some(tessera_gpukit::sample::RocmSampler::open()?);
+        }
+        let s = self.sampler.as_mut().expect("opened above");
+        Ok(Some(s.draw(self.ctx, ptr, vocab, params)?))
     }
 }

@@ -241,33 +241,57 @@ fn page_stride(bytes: usize, count: usize) -> Result<Option<usize>, ()> {
     (stride * count == bytes).then_some(Some(stride)).ok_or(())
 }
 
+/// Declares one-line default trait methods on `Run`.
+macro_rules! run_defaults {
+    ($(fn $name:ident(&$s:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $(fn $name(&$s $(, $a: $t)*) $(-> $ret)? { $($body)* })*
+    };
+    (mut $(fn $name:ident(&mut $s:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $(fn $name(&mut $s $(, $a: $t)*) $(-> $ret)? { $($body)* })*
+    };
+}
+
 /// A plan with its buffers allocated and kernels compiled.
 pub trait Run {
     fn base(&self) -> &Base;
     fn base_mut(&mut self) -> &mut Base;
-    fn plan(&self) -> &Plan {
-        &self.base().plan
+    run_defaults! {
+        fn plan(&self) -> &Plan { &self.base().plan }
+        fn held(&self) -> &Held { &self.base().held }
+        fn kept_page_meta(&self, page: usize) -> Option<Vec<(u32, u32, usize, &'static str)>> { Held::kept_page_meta(self.plan(), page) }
+        fn dump(&self) -> Result<Vec<PathBuf>, Error> { Ok(Vec::new()) }
+        fn step_attrs(&self, _step: usize) -> Option<tessera_gpukit::device::KernelAttrs> { None }
+        fn address(&self, _slot: Slot) -> Option<u64> { None }
+        fn compiled(&self) -> (usize, usize) { (0, 0) }
+        fn check_ready(&self) -> Result<(), Error> { Ok(()) }
+        fn can_sample_rows(&self) -> bool { false }
     }
-    fn held(&self) -> &Held {
-        &self.base().held
-    }
-    fn held_mut(&mut self) -> &mut Held {
-        &mut self.base_mut().held
-    }
-
-    /// Paged kept-slot metadata for `page` on this runner's plan.
-    fn kept_page_meta(&self, page: usize) -> Option<Vec<(u32, u32, usize, &'static str)>> {
-        Held::kept_page_meta(self.plan(), page)
+    run_defaults! {
+        mut
+        fn held_mut(&mut self) -> &mut Held { &mut self.base_mut().held }
+        fn open_host_kv(&mut self, _n: usize, _page: usize, _by: Backed) -> Result<HostPool, Error> { Ok(HostPool::None) }
+        fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> { Ok(false) }
+        fn stage_weights(&mut self, _plan: &Plan) -> Result<(), Error> { Ok(()) }
+        fn bind(&mut self, name: DimName, value: u32) { self.base_mut().bound.insert(name, value); }
+        fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> { self.submit(steps) }
+        fn refresh(&mut self) -> Result<Vec<Reload>, Error> { Ok(Vec::new()) }
+        fn marks(&mut self, _step: usize) -> Result<Option<crate::Marks>, Error> { Ok(None) }
+        fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> { self.submit(steps).map(|_| None) }
+        fn copy_from(&mut self, _d: Slot, _o: usize, _s: u64, _b: usize) -> Result<(), Error> { Err(Error::Unaddressed(0)) }
+        fn launching(&mut self, _l: Launching) {}
+        fn persist(&mut self, _grid: Box<dyn crate::Grid>) -> Result<(), Error> { Err(Error::NoGrids) }
+        fn profiling(&mut self, on: bool) { self.base_mut().profile = on.then(Profile::default); }
+        fn take_profile(&mut self) -> Option<Profile> { self.base_mut().profile.as_mut().map(std::mem::take) }
+        fn note(&mut self, name: &str, s: f64) { if let Some(p) = self.base_mut().profile.as_mut() { p.add(name, s); } }
+        fn note_step(&mut self, i: usize, s: f64) { let b = self.base_mut(); if let Some(p) = b.profile.as_mut() { p.step(&b.plan.steps[i], s); } }
+        fn sample_rows(&mut self, _s: Slot, _v: usize, _p: &[crate::SampleRow]) -> Result<Option<Vec<u32>>, Error> { Ok(None) }
     }
 
     /// Downloads `p` physical KV pages packed into `dst`.
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let Ok(stride) = page_stride(dst.len(), p.len()) else {
-            return Ok(false);
-        };
-        let Some(stride) = stride else {
-            return Ok(true);
+        let Ok(Some(stride)) = page_stride(dst.len(), p.len()) else {
+            return Ok(p.is_empty() && dst.is_empty());
         };
         let plan = self.plan().clone();
         for (&id, chunk) in p.iter().zip(dst.chunks_exact_mut(stride)) {
@@ -281,11 +305,8 @@ pub trait Run {
     /// Uploads `p` physical KV pages packed in `src`.
     fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let Ok(stride) = page_stride(src.len(), p.len()) else {
-            return Ok(false);
-        };
-        let Some(stride) = stride else {
-            return Ok(true);
+        let Ok(Some(stride)) = page_stride(src.len(), p.len()) else {
+            return Ok(p.is_empty() && src.is_empty());
         };
         let plan = self.plan().clone();
         for (&id, chunk) in p.iter().zip(src.chunks_exact(stride)) {
@@ -340,16 +361,6 @@ pub trait Run {
         Ok(true)
     }
 
-    /// Opens a device-mapped host KV pool of `pages`.
-    fn open_host_kv(&mut self, _n: usize, _page: usize, _by: Backed) -> Result<HostPool, Error> {
-        Ok(HostPool::None)
-    }
-
-    /// Moves `(vram_phys, host_phys)` sparse KV page pairs as `kind` says.
-    fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> {
-        Ok(false)
-    }
-
     /// Saves (`save`) or restores `slot`'s recurrent kept state.
     fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
         self.check_ready()?;
@@ -388,95 +399,11 @@ pub trait Run {
         Ok(true)
     }
 
-    /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
-    /// Stages extra weight arenas from `plan` before loading.
-    fn stage_weights(&mut self, _plan: &Plan) -> Result<(), Error> {
-        Ok(())
-    }
-    /// Gives a runtime dimension its value for the next launches.
-    fn bind(&mut self, name: DimName, value: u32) {
-        self.base_mut().bound.insert(name, value);
-    }
-    /// Runs these steps in order and waits for them.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error>;
-    /// Queues these steps in order without waiting when supported.
-    fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.submit(steps)
-    }
-    /// Rereads kernel files that changed. Returns what changed.
-    fn refresh(&mut self) -> Result<Vec<Reload>, Error> {
-        Ok(Vec::new())
-    }
-    /// Writes each planned kernel's text where no file holds it.
-    fn dump(&self) -> Result<Vec<PathBuf>, Error> {
-        Ok(Vec::new())
-    }
-    /// Times `step`'s `TS_MARK()` gaps. `None` on Metal and hosts.
-    fn marks(&mut self, _step: usize) -> Result<Option<crate::Marks>, Error> {
-        Ok(None)
-    }
-    /// Compiled resource counts and occupancy for `step`, if known.
-    fn step_attrs(&self, _step: usize) -> Option<tessera_gpukit::device::KernelAttrs> {
-        None
-    }
-    /// Runs these steps as `submit` does, timed by the device.
-    fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
-        self.submit(steps).map(|_| None)
-    }
-    /// The slot's device address, where buffers have one.
-    fn address(&self, _slot: Slot) -> Option<u64> {
-        None
-    }
-    /// Copies `bytes` from device address `src_addr` into `dst`.
-    fn copy_from(
-        &mut self,
-        _dst: Slot,
-        _dst_byte_off: usize,
-        _src_addr: u64,
-        _bytes: usize,
-    ) -> Result<(), Error> {
-        Err(Error::Unaddressed(0))
-    }
-    /// How to launch from now on, where the device can.
-    fn launching(&mut self, _: Launching) {}
-    /// Runs resident steps through `grid` from now on.
-    fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
-        drop(grid);
-        Err(Error::NoGrids)
-    }
-    /// Starts or stops timing each step.
-    fn profiling(&mut self, on: bool) {
-        self.base_mut().profile = on.then(Profile::default);
-    }
-    /// The seconds gathered since the last take.
-    fn take_profile(&mut self) -> Option<Profile> {
-        self.base_mut().profile.as_mut().map(std::mem::take)
-    }
-    /// Adds `seconds` to `name`, while profiling.
-    fn note(&mut self, name: &str, seconds: f64) {
-        if let Some(p) = self.base_mut().profile.as_mut() {
-            p.add(name, seconds);
-        }
-    }
-    /// Adds `seconds` to step `i`'s row, while profiling.
-    fn note_step(&mut self, i: usize, seconds: f64) {
-        let base = self.base_mut();
-        if let Some(p) = base.profile.as_mut() {
-            p.step(&base.plan.steps[i], seconds);
-        }
-    }
-    /// Runs one step `times` over. Returns seconds per run.
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error>;
-    /// The backend and the hardware it drives.
     fn device(&self) -> String;
-    /// Steps running compiled host code, out of steps with trees.
-    fn compiled(&self) -> (usize, usize) {
-        (0, 0)
-    }
-    /// The hardware as asked, with its table row.
     fn platform(&self) -> Platform;
-    /// How the hardware's tiles round.
     fn precision(&self) -> Precision;
 
     /// This rank's part of weight `weight`, if it is split.
@@ -598,11 +525,6 @@ pub trait Run {
         for slot in slots {
             self.upload_weight(weight, slot, bytes)?;
         }
-        Ok(())
-    }
-
-    /// Fails when an incomplete replan left this runner inconsistent.
-    fn check_ready(&self) -> Result<(), Error> {
         Ok(())
     }
 
@@ -797,7 +719,10 @@ fn load_extra_packed<R: Run + ?Sized>(
     form: &'static dyn Load,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let extra: Vec<Loaded> = (r.base().extra_weights.iter())
+    let extra: Vec<Loaded> = r
+        .base()
+        .extra_weights
+        .iter()
         .filter(|l| l.weight == weight)
         .copied()
         .collect();
@@ -805,35 +730,11 @@ fn load_extra_packed<R: Run + ?Sized>(
         return Ok(());
     }
     if extra.iter().any(|l| l.part.is_some()) {
-        let what = |why: &'static str| Error::WeightParts {
-            weight,
-            form: form.name(),
-            why,
-        };
-        let split = form.split(bytes).ok_or_else(|| what("no parts"))?;
-        let codes = form.codes().ok_or_else(|| what("no codes"))?;
-        for l in extra {
-            let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
-            let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
-            let data = &split[at];
-            if into.bytes(l.slot.len) != data.len() || l.slot.form.name() != into.name() {
-                return Err(Error::WeightSize {
-                    weight,
-                    form: into.name(),
-                });
-            }
-            r.held_mut().upload_held(weight, l.part, data)?;
-        }
-        return Ok(());
+        return upload_parts(r, weight, form, bytes, &extra, true);
     }
     for l in extra {
         let slot = l.slot;
-        let same = slot.form.name() == form.name();
-        if !same && !slot.form.packs() {
-            let (form, into) = (form.name(), slot.form.name());
-            return Err(Error::WeightInto { weight, form, into });
-        }
-        if same {
+        if slot.form.name() == form.name() {
             if form.bytes(slot.len) != bytes.len() {
                 return Err(Error::WeightSize {
                     weight,
@@ -841,17 +742,23 @@ fn load_extra_packed<R: Run + ?Sized>(
                 });
             }
             r.held_mut().upload_held(weight, None, bytes)?;
-            continue;
-        }
-        let floats = form.unpack_all(bytes);
-        if floats.len() != slot.len {
-            return Err(Error::WeightSize {
+        } else if !slot.form.packs() {
+            return Err(Error::WeightInto {
                 weight,
                 form: form.name(),
+                into: slot.form.name(),
             });
+        } else {
+            let floats = form.unpack_all(bytes);
+            if floats.len() != slot.len {
+                return Err(Error::WeightSize {
+                    weight,
+                    form: form.name(),
+                });
+            }
+            r.held_mut()
+                .upload_held(weight, None, &slot.form.pack(&floats))?;
         }
-        r.held_mut()
-            .upload_held(weight, None, &slot.form.pack(&floats))?;
     }
     Ok(())
 }
@@ -864,6 +771,17 @@ fn parts<R: Run + ?Sized>(
     bytes: &[u8],
     loaded: &[Loaded],
 ) -> Result<(), Error> {
+    upload_parts(r, weight, form, bytes, loaded, false)
+}
+
+fn upload_parts<R: Run + ?Sized>(
+    r: &mut R,
+    weight: u32,
+    form: &'static dyn Load,
+    bytes: &[u8],
+    loaded: &[Loaded],
+    held: bool,
+) -> Result<(), Error> {
     let what = |why: &'static str| Error::WeightParts {
         weight,
         form: form.name(),
@@ -874,19 +792,27 @@ fn parts<R: Run + ?Sized>(
     for l in loaded {
         let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
         let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
-        let data = match l.share {
+        let data = match (!held).then_some(l.share).flatten() {
             Some(share) => share
                 .slice(into, &split[at], l.slot.len)
                 .ok_or_else(|| what("an uneven cut"))?,
             None => split[at].clone(),
         };
-        if !fits_slot(into, l.slot, &data) || l.slot.form.name() != into.name() {
+        let ok = if held {
+            into.bytes(l.slot.len) == data.len()
+        } else {
+            fits_slot(into, l.slot, &data)
+        };
+        if !ok || l.slot.form.name() != into.name() {
             return Err(Error::WeightSize {
                 weight,
                 form: into.name(),
             });
         }
-        r.held_mut().upload(l.slot, &data)?;
+        match held {
+            true => r.held_mut().upload_held(weight, l.part, &data)?,
+            false => r.held_mut().upload(l.slot, &data)?,
+        }
     }
     Ok(())
 }

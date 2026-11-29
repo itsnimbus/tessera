@@ -178,13 +178,13 @@ pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
         })
 }
 
-/// Declares single-expression methods on `Engine` or `Batch`.
+/// Declares single-expression methods on `Engine`, `Batch`, or `Seq`.
 macro_rules! one_liner {
-    ($(pub fn $name:ident(&$s:ident $(, $a:ident: $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
-        $(pub fn $name(&$s $(, $a: $t)*) -> $ret { $($body)* })*
+    ($($vis:vis fn $name:ident(&$s:ident $(, $a:ident: $t:ty)*) -> $ret:ty { $($body:tt)* })*) => {
+        $($vis fn $name(&$s $(, $a: $t)*) -> $ret { $($body)* })*
     };
-    (mut $(pub fn $name:ident(&mut $s:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
-        $(pub fn $name(&mut $s $(, $a: $t)*) $(-> $ret)? { $($body)* })*
+    (mut $($vis:vis fn $name:ident(&mut $s:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $($vis fn $name(&mut $s $(, $a: $t)*) $(-> $ret)? { $($body)* })*
     };
 }
 
@@ -367,11 +367,17 @@ impl<'a> Batch<'a> {
         pub fn bytes(&self) -> u64 { self.engine.bytes() }
         pub fn totals(&self) -> Option<Totals> { self.kept.as_ref().map(Kept::totals) }
         pub fn busy(&self) -> bool { !self.waiting.is_empty() || !self.paused.is_empty() || !self.active.is_empty() }
+        fn exact_reuse(&self) -> bool { self.reuse_exact && self.engine.exact_tail_reusable() }
     }
     one_liner! {
         mut
         pub fn admitting(&mut self, on: bool) { self.closed = !on; }
         pub fn budget(&mut self, rows: usize) { self.budget = rows; }
+        pub fn reuse(&mut self) { self.reuse_exact = true; if self.kept.is_none() { self.init_kept(); } }
+        fn finish(&mut self, i: usize) { let seq = self.active.swap_remove(i); self.retire(seq); }
+        fn retire(&mut self, seq: Seq) { self.release_slot(seq.slot, seq.history, seq.prompt_snap); self.maybe_shrink_kv_pool(); }
+        fn grow_kv_pool(&mut self, m: usize) -> Result<bool, Error> { let Some(k) = &mut self.kept else { return Ok(false); }; k.grow_pool(m, self.engine.max_pool_pages(), |t| self.engine.resize_kv_pool(t)) }
+        fn restore_disk(&mut self, s: u32, t: &[u32], skip: usize) -> Result<usize, Error> { if self.engine.stateful() { Ok(skip) } else { self.engine.restore_kv(self.kept.as_mut(), s, t, skip, true) } }
     }
 
     fn init_kept(&mut self) {
@@ -381,18 +387,6 @@ impl<'a> Batch<'a> {
             None => Kept::new(slots, ctx),
         };
         self.kept = Some(kept.with_slack(self.engine.ring_slack));
-    }
-
-    fn exact_reuse(&self) -> bool {
-        self.reuse_exact && self.engine.exact_tail_reusable()
-    }
-
-    /// Finished answers keep rows. Set it before any step.
-    pub fn reuse(&mut self) {
-        self.reuse_exact = true;
-        if self.kept.is_none() {
-            self.init_kept();
-        }
     }
 
     /// Queues an answer. An unfit prompt ends at once.
@@ -410,15 +404,6 @@ impl<'a> Batch<'a> {
             return;
         }
         self.waiting.push_back((request, sink));
-    }
-
-    fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let Some(kept) = &mut self.kept else {
-            return Ok(false);
-        };
-        kept.grow_pool(min_pages, self.engine.max_pool_pages(), |t| {
-            self.engine.resize_kv_pool(t)
-        })
     }
 
     fn maybe_shrink_kv_pool(&mut self) {
@@ -459,15 +444,6 @@ impl<'a> Batch<'a> {
             return Err(Error::RowPlace);
         }
         Ok(Some((slot, skip)))
-    }
-
-    /// Restores extra prefix pages from the KV store past `skip`.
-    fn restore_disk(&mut self, slot: u32, tokens: &[u32], skip: usize) -> Result<usize, Error> {
-        if self.engine.stateful() {
-            return Ok(skip);
-        }
-        self.engine
-            .restore_kv(self.kept.as_mut(), slot, tokens, skip, true)
     }
 
     /// Resumes paused answers, then admits waiting ones.
@@ -609,11 +585,6 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn finish(&mut self, i: usize) {
-        let seq = self.active.swap_remove(i);
-        self.retire(seq);
-    }
-
     /// Pauses the policy's victim to free shared pages.
     fn preempt(&mut self) -> bool {
         if self.active.len() <= 1 {
@@ -629,7 +600,8 @@ impl<'a> Batch<'a> {
     }
 
     fn release_slot(&mut self, slot: u32, history: Vec<u32>, prompt_snap: Option<usize>) {
-        if !self.engine.stateful() {
+        let stateful = self.engine.stateful();
+        if !stateful {
             self.engine
                 .spill_kv(self.kept.as_ref(), slot, &history, true);
         }
@@ -637,14 +609,7 @@ impl<'a> Batch<'a> {
         let written = history.len();
         match &mut self.kept {
             Some(kept) if exact => kept.finish_exact_prompt(slot, history, prompt_snap, written),
-            Some(kept) => kept.finish(
-                slot,
-                if self.engine.stateful() {
-                    vec![]
-                } else {
-                    history
-                },
-            ),
+            Some(kept) => kept.finish(slot, if stateful { vec![] } else { history }),
             None => self.free.push(slot),
         }
     }
@@ -657,12 +622,6 @@ impl<'a> Batch<'a> {
         self.release_slot(seq.slot, kept_tokens, seq.prompt_snap);
         (seq.pending, seq.fed, seq.prompt_snap) = (all.into(), 0, None);
         self.paused.push_front(seq);
-    }
-
-    /// Frees an answer's slot, or keeps its rows.
-    fn retire(&mut self, seq: Seq) {
-        self.release_slot(seq.slot, seq.history, seq.prompt_snap);
-        self.maybe_shrink_kv_pool();
     }
 
     /// One step of the policy's rows. False when nothing ran.
@@ -750,6 +709,13 @@ impl<'a> Batch<'a> {
             return Ok(true);
         }
         let picked = match (sampling || (edited && !fits), edited, self.allowed(&owners)) {
+            (true, false, None) if self.engine.can_sample_rows() => {
+                let params: Vec<_> = owners
+                    .iter()
+                    .map(|&(at, _)| crate::target::sample_row(&mut self.active[at].sampler))
+                    .collect();
+                Picked::Ids(self.engine.last_sampled(&rows, &params)?)
+            }
             (true, _, allowed) => {
                 let (mut logits, vocab) = self.engine.last_logits(&rows)?;
                 let mut weights = Vec::with_capacity(ends.len());

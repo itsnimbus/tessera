@@ -37,6 +37,7 @@ pub use rank::{Rank, Sum, sum_wire};
 pub use run::{Base, Outcome, Reload, Run};
 pub(crate) use tessera_engine_comm::{Backed, HostPool};
 pub use tessera_gpukit::device::KernelAttrs;
+pub use tessera_gpukit::sample::SampleRow;
 
 /// A failure while loading or running a plan.
 #[derive(Debug, thiserror::Error)]
