@@ -296,10 +296,13 @@ fn exact_tail_reuses() {
             kept,
             ..tessera_engine::Recipe::default()
         };
-        let mut engine = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
-        engine.load(&w).unwrap();
-        assert!(engine.stateful());
-        assert!(engine.exact_tail_reusable());
+        let open = || {
+            let mut e = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
+            e.load(&w).unwrap();
+            e
+        };
+        let mut engine = open();
+        assert!(engine.stateful() && engine.exact_tail_reusable());
         let mut batch = Batch::new(&mut engine, Box::new(Fair));
         batch.reuse();
         let base = vec![1u32, 3, 5, 2, 7];
@@ -314,10 +317,7 @@ fn exact_tail_reuses() {
                 .any(|e| matches!(e, Event::Kept(k) if *k == fed_len))
         );
         assert_eq!(batch.totals().unwrap().hits, 1);
-
-        let mut fresh = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
-        fresh.load(&w).unwrap();
-        let want = answer(&mut Batch::new(&mut fresh, Box::new(Fair)), longer);
+        let want = answer(&mut Batch::new(&mut open(), Box::new(Fair)), longer);
         assert_eq!(collect_ids(&events), collect_ids(&want));
 
         // Modified prefix safely misses without corrupting output.
@@ -326,9 +326,7 @@ fn exact_tail_reuses() {
         let miss = answer(&mut batch, diverged.clone());
         assert!(!miss.iter().any(|e| matches!(e, Event::Kept(_))));
         assert_eq!(batch.totals().unwrap().hits, 1);
-        let mut fresh2 = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
-        fresh2.load(&w).unwrap();
-        let want2 = answer(&mut Batch::new(&mut fresh2, Box::new(Fair)), diverged);
+        let want2 = answer(&mut Batch::new(&mut open(), Box::new(Fair)), diverged);
         assert_eq!(collect_ids(&miss), collect_ids(&want2));
     }
 }
@@ -415,5 +413,47 @@ fn stateful_dflash_greedy() {
             assert_eq!(collect_ids(&got), want);
             assert!(stats.steps > 0);
         }
+    }
+}
+
+/// Multi-slot `commit_rows` keeps per-slot counts and preserves idle slots.
+#[test]
+fn commit_rows_multi_slot() {
+    let mut c = Config::tiny();
+    (c.stack.max_seqs, c.stack.max_context, c.stack.taps) = (5, 24, vec![1, 2]);
+    let (g, ple) = (stepper::<Moe>(&c), make_ple_table().1);
+    let w = weights(&g, &mut Noise(7));
+    let (mut prompt, mut drafts, mut plain_rows, mut keep) = (vec![], vec![], vec![], vec![]);
+    // Four active slots (32 rows hits `conv_span`) plus idle slot.
+    for (s, k) in [(0, 1), (1, 4), (2, 8), (3, 2), (4, 0)] {
+        let base: Vec<u32> = (0..12).map(|i| (s * 3 + i + 1) % 15 + 1).collect();
+        push_rows(&mut prompt, s, &base, 0..4);
+        if k > 0 {
+            push_rows(&mut drafts, s, &base, 4..12);
+            push_rows(&mut plain_rows, s, &base, 4..4 + k);
+            keep.extend((0..8).map(|i| i < k));
+        }
+    }
+    for settings in runs() {
+        let open = || {
+            let mut e = open_target(&g, &w, 24, &settings);
+            e.set_ple(PleStore::open(ple.clone()).unwrap());
+            e.step_taps(&prompt).unwrap();
+            e
+        };
+        let (mut spec, mut plain) = (open(), open());
+        let before = bits(&spec.recurrent_state().unwrap());
+        spec.verify(&drafts).unwrap();
+        assert_eq!(bits(&spec.recurrent_state().unwrap()), before);
+        spec.commit_rows(&keep).unwrap();
+        plain.step_taps(&plain_rows).unwrap();
+        let diff = spec
+            .recurrent_state()
+            .unwrap()
+            .iter()
+            .zip(plain.recurrent_state().unwrap())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "recurrent state diff {diff}");
     }
 }

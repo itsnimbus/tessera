@@ -44,27 +44,27 @@ fn run_solo_refs(
         .collect()
 }
 
-fn run_batch_reqs(te: &mut Engine, dr: &mut Drafter, prompts: &[(&[u32], usize)]) -> Vec<Vec<u32>> {
-    let mut batch = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(3);
-    let got: Vec<Arc<Mutex<Vec<Event>>>> = prompts
-        .iter()
-        .map(|&(p, max)| {
-            let buf = Arc::new(Mutex::new(Vec::new()));
-            let sink = buf.clone();
-            batch.submit(
-                req(p, max),
-                Box::new(move |e| {
-                    sink.lock().unwrap().push(e);
-                    true
-                }),
-            );
-            buf
+fn run_batch(batch: &mut BatchDFlash<'_>, reqs: Vec<Request>) -> Vec<Vec<u32>> {
+    let rxs: Vec<_> = reqs
+        .into_iter()
+        .map(|r| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            batch.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            rx
         })
         .collect();
     while batch.step().unwrap() {}
-    got.iter()
-        .map(|b| collect_ids(&b.lock().unwrap()))
+    rxs.into_iter()
+        .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
         .collect()
+}
+
+fn run_batch_reqs(te: &mut Engine, dr: &mut Drafter, prompts: &[(&[u32], usize)]) -> Vec<Vec<u32>> {
+    let mut batch = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(3);
+    run_batch(
+        &mut batch,
+        prompts.iter().map(|&(p, m)| req(p, m)).collect(),
+    )
 }
 
 fn run_reuse_seq(
@@ -81,6 +81,22 @@ fn run_reuse_seq(
         ids.push(collect_ids(&evs));
     }
     (ids, kept)
+}
+
+fn make_batch<'a>(
+    te: &'a mut Engine,
+    dr: &'a mut Drafter,
+    chunk: Option<usize>,
+    reuse: bool,
+) -> BatchDFlash<'a> {
+    let mut batch = BatchDFlash::new(te, dr).unwrap();
+    if let Some(c) = chunk {
+        batch = batch.with_prefill_chunk(c);
+    }
+    if reuse {
+        batch.reuse();
+    }
+    batch
 }
 
 /// Runs `lead` on rank 0 with rank 1 following `BatchDFlash`.
@@ -104,14 +120,7 @@ fn with_tp_batch<R>(
             &s_f,
             (Box::new(s1), c1),
         );
-        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-        if let Some(c) = chunk {
-            batch = batch.with_prefill_chunk(c);
-        }
-        if reuse {
-            batch.reuse();
-        }
-        batch.follow().unwrap();
+        make_batch(&mut te, &mut dr, chunk, reuse).follow().unwrap();
     });
     let (mut te, mut dr) = open_tp_dflash(
         (t_graph, seeds.0),
@@ -121,16 +130,7 @@ fn with_tp_batch<R>(
         &settings,
         (Box::new(s0), c0),
     );
-    let out = {
-        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-        if let Some(c) = chunk {
-            batch = batch.with_prefill_chunk(c);
-        }
-        if reuse {
-            batch.reuse();
-        }
-        lead(&mut batch)
-    };
+    let out = lead(&mut make_batch(&mut te, &mut dr, chunk, reuse));
     te.dismiss().unwrap();
     follower.join().unwrap();
     out

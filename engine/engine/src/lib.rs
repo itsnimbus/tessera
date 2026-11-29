@@ -12,7 +12,7 @@ use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
 };
 use tessera_graph::{EntryKind, Role};
-use tessera_lower::{COMMIT, Cache, Device, PEEK, Slot, Wants};
+use tessera_lower::{Cache, Device, PEEK, Slot, Wants};
 use tessera_run::{Run, open};
 
 mod batch_dual;
@@ -182,8 +182,8 @@ pub struct Engine {
     stateful: bool,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
-    /// Rows a pending verify can promote, if any.
-    verified: Option<usize>,
+    /// Pending verify awaiting commit, if any.
+    verified: Option<target::Verified>,
     /// Takes each finished profile in place of printing it.
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
 }
@@ -515,24 +515,6 @@ impl Engine {
         self.words
     }
 
-    /// Stores state after the last verify's first `rows` rows.
-    pub fn commit(&mut self, rows: usize) -> Result<(), Error> {
-        // Only the verify just before it can be committed.
-        let Some(whole) = self.verified.take() else {
-            return Ok(());
-        };
-        let plan = self.runner.plan();
-        let steps = match rows == whole {
-            true => plan.promote(),
-            false => plan.commit(),
-        };
-        if steps.is_empty() {
-            return Ok(());
-        }
-        self.runner.bind(COMMIT, rows as u32);
-        Ok(self.runner.submit(steps)?)
-    }
-
     /// Every slot's recurrent state, one kept buffer after another.
     pub fn recurrent_state(&self) -> Result<Vec<f32>, Error> {
         let plan = self.runner.plan();
@@ -797,16 +779,21 @@ impl Engine {
         self.check_rows(rows)?;
         self.grow_solo_pool(rows)?;
         let (mut sizes, [filled, wanted]) = launch_of(rows, picks, self.slots, self.context);
-        // A promotion copies slot 0 alone.
-        let solo = rows.iter().all(|r| r.slot == 0);
-        let whole = if solo { rows.len() } else { usize::MAX };
         // A stateful verify leaves its state for `commit`.
         let peek = self.stateful && peek;
-        self.verified = peek.then_some(whole);
+        let entry = self.entry(&head)?;
+        self.verified = peek.then(|| target::Verified {
+            rows: rows.len(),
+            solo: rows.iter().all(|r| r.slot == 0),
+            slots_port: self.graph.entries[entry]
+                .inputs
+                .iter()
+                .position(|p| p.role == Role::Slots),
+            slots: rows.iter().map(|r| r.slot).collect(),
+        });
         if peek {
             sizes.push((PEEK, 1));
         }
-        let entry = self.entry(&head)?;
         let allow = entry == self.full && !peek;
         let graph = ranks::pick_graph(
             (&self.graph, &self.owned, &self.split, &self.split_owned),

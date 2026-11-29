@@ -7,8 +7,16 @@ use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row};
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut};
 use tessera_graph::Role;
-use tessera_lower::{Slot, Wants};
+use tessera_lower::{COMMIT, Slot, Wants};
 use tessera_run::{Error as RunError, Profile, Run};
+
+/// State recorded from a stateful verify awaiting commit.
+pub(crate) struct Verified {
+    pub(crate) rows: usize,
+    pub(crate) solo: bool,
+    pub(crate) slots_port: Option<usize>,
+    pub(crate) slots: Vec<u32>,
+}
 
 #[cfg(test)]
 mod vote_test;
@@ -50,11 +58,54 @@ fn decide_plan(
 }
 
 impl Engine {
-    /// A local launch picking after every row, with taps.
-    fn step_taps_local(&mut self, rows: &[Row]) -> Result<(Vec<u32>, TapsBuf), Error> {
-        let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let (ids, taps) = self.launch_local(rows, &all, Head::Full(None), true, false)?;
-        Ok((ids, taps.expect("taps were asked for")))
+    fn submit_commit(&mut self, rows: usize, promote: bool) -> Result<(), Error> {
+        let plan = self.runner.plan();
+        let steps = if promote {
+            plan.promote()
+        } else {
+            plan.commit()
+        };
+        if steps.is_empty() {
+            return Ok(());
+        }
+        self.runner.bind(COMMIT, rows as u32);
+        Ok(self.runner.submit(steps)?)
+    }
+
+    /// Stores state after the last verify's first `rows` rows.
+    pub fn commit(&mut self, rows: usize) -> Result<(), Error> {
+        let Some(v) = self.verified.take() else {
+            return Ok(());
+        };
+        self.submit_commit(rows, v.solo && rows == v.rows)
+    }
+
+    /// Stores state for each verified row where `keep[i]` is true.
+    pub fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error> {
+        let Some(v) = self.verified.take() else {
+            return Ok(());
+        };
+        if keep.len() != v.rows {
+            return Err(Error::Rows);
+        }
+        if !keep.iter().any(|&k| k) {
+            return Ok(());
+        }
+        let all = keep.iter().all(|&k| k);
+        if v.solo && all {
+            return self.submit_commit(v.rows, true);
+        }
+        if !all && !self.runner.plan().commit().is_empty() {
+            let buf = self.runner.plan().inputs[v.slots_port.ok_or(Error::RowPlace)?];
+            let bytes: Vec<u8> = v
+                .slots
+                .iter()
+                .zip(keep)
+                .flat_map(|(&s, &k)| if k { s } else { u32::MAX }.to_le_bytes())
+                .collect();
+            self.runner.held_mut().upload_at(buf, 0, &bytes)?;
+        }
+        self.submit_commit(v.rows, false)
     }
 
     /// Whether all ranks should run `with_head` instead of `headless`.
@@ -141,12 +192,16 @@ impl Hooks for Engine {
         self.stateful
     }
 
+    fn exact_tail_reusable(&self) -> bool {
+        Engine::exact_tail_reusable(self)
+    }
+
     fn tap_width(&self) -> Option<usize> {
         self.taps
     }
 
     fn draft_taps(&self) -> Result<usize, Error> {
-        if self.stateful {
+        if self.stateful && !self.exact_tail_reusable() {
             return Err(Error::Stateful);
         }
         self.taps.ok_or(Error::Taps)
@@ -233,6 +288,10 @@ impl Hooks for Engine {
         Engine::commit(self, rows)
     }
 
+    fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error> {
+        Engine::commit_rows(self, keep)
+    }
+
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
         let Some(lanes) = &mut self.lanes else {
             return Ok(());
@@ -314,12 +373,13 @@ impl Hooks for Engine {
         rows: &[Row],
         sampling: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        if !sampling {
-            let (ids, taps) = self.step_taps_local(rows)?;
-            return Ok((VerifyOut::Ids(ids), taps));
-        }
+        let peek = self.stateful;
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let (logits, vocab, taps) = self.logits_local(rows, &all, true, false)?;
+        if !sampling {
+            let (ids, taps) = self.launch_local(rows, &all, Head::Full(None), true, peek)?;
+            return Ok((VerifyOut::Ids(ids), taps.expect("taps were asked for")));
+        }
+        let (logits, vocab, taps) = self.logits_local(rows, &all, true, peek)?;
         Ok((
             VerifyOut::Logits(logits, vocab),
             taps.expect("taps were asked for"),

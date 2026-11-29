@@ -9,7 +9,7 @@ use common::{
     spec_events, step_feeds, zero_last,
 };
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};

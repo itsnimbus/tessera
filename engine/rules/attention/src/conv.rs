@@ -414,13 +414,16 @@ fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {
     if !k.span {
         return vec![launch];
     }
+    launch.args.push(Arg::count(1));
+    if k.keeping == Keeping::Commits {
+        return vec![launch];
+    }
     // Every output first: the state launch may overwrite its reads.
     let all = rows.times(k.width);
     let mut outputs = launch.clone();
     outputs.args[9] = Arg::size(all);
     outputs.shape = Shape::line(all);
-    outputs.args.push(Arg::count(0));
-    launch.args.push(Arg::count(1));
+    *outputs.args.last_mut().expect("phase arg") = Arg::count(0);
     vec![outputs, launch]
 }
 

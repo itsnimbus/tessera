@@ -123,7 +123,7 @@ impl<'a> BatchCore<'a> {
     }
 
     pub(crate) fn reuse(&mut self, slots: usize) -> bool {
-        if self.target.stateful() {
+        if self.target.stateful() && !self.target.exact_tail_reusable() {
             return false;
         }
         if self.kept.is_none() {
@@ -140,15 +140,27 @@ impl<'a> BatchCore<'a> {
         tokens: &[u32],
         skip: usize,
     ) -> Result<usize, Error> {
+        if self.target.stateful() {
+            return Ok(skip);
+        }
         self.target
             .restore_kv(self.kept.as_mut(), slot, tokens, skip, false)
     }
 
     pub(crate) fn retire(&mut self, slot: u32, history: Vec<u32>) {
-        self.target
-            .spill_kv(self.kept.as_ref(), slot, &history, false);
+        if !self.target.stateful() {
+            self.target
+                .spill_kv(self.kept.as_ref(), slot, &history, false);
+        }
         match &mut self.kept {
             Some(kept) => kept.finish(slot, history),
+            None => self.free.push(slot),
+        }
+    }
+
+    pub(crate) fn retire_exact(&mut self, slot: u32, history: Vec<u32>) {
+        match &mut self.kept {
+            Some(kept) => kept.finish_exact(slot, history),
             None => self.free.push(slot),
         }
     }
@@ -612,7 +624,9 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
 
 impl BatchMtp<'_> {
     pub(crate) fn can_reuse(&self) -> bool {
-        self.reuse && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
+        self.reuse
+            && !self.core.target.stateful()
+            && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
     }
 
     pub(crate) fn retire_slot(&mut self, slot: u32, mut history: Vec<u32>, mtp_valid: usize) {
@@ -799,15 +813,17 @@ impl BatchMtp<'_> {
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
         let mut finished: Vec<bool> = vec![false; s_count];
+        let mut keep = vec![false; rows.len()];
         for (i, &(off, k)) in spans.iter().enumerate() {
             let old_start = self.active[i].start as u32;
-            let (_, committed, done) = self.active[i].apply_verify(
+            let (accepted, committed, done) = self.active[i].apply_verify(
                 k,
                 off,
                 &mut out,
                 self.core.max_ctx,
                 &mut self.core.hash,
             );
+            keep[off..off + 1 + accepted].fill(true);
             let seq = &mut self.active[i];
             seq.history.extend_from_slice(&committed);
             if done.is_some() || (!ranked && seq.cancelled) {
@@ -827,6 +843,7 @@ impl BatchMtp<'_> {
                 });
             }
         }
+        self.core.target.commit_rows(&keep)?;
         let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
             active: survivors,

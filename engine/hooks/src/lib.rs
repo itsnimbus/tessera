@@ -165,6 +165,10 @@ pub trait Hooks {
     fn edits_fit(&self, n: usize) -> bool;
     /// Whether slots carry state that a kept prefix cannot restore.
     fn stateful(&self) -> bool;
+    /// Whether finished slots can adopt an exact tail in place.
+    fn exact_tail_reusable(&self) -> bool {
+        false
+    }
     /// Floats per tapped row, if the full entry emits taps.
     fn tap_width(&self) -> Option<usize>;
     /// Floats per tapped row, if drafts may rewind slots.
@@ -202,6 +206,11 @@ pub trait Hooks {
     fn sync(&mut self, stopped: bool, hash: u32) -> Result<bool, Error>;
     /// Stores state after the last verify's first `rows` rows.
     fn commit(&mut self, rows: usize) -> Result<(), Error>;
+    /// Stores state for each verified row where `keep[i]` is true.
+    fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error> {
+        let rows = keep.iter().take_while(|&&k| k).count();
+        self.commit(rows)
+    }
     /// Grows paged slots for `rows`, syncing host KV pages.
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
     /// Copies leading rows of shared KV pages on this runner.

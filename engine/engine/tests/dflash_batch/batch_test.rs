@@ -41,18 +41,7 @@ fn batch_dflash_tp() {
         (97, 101),
         Some(3),
         false,
-        |batch| {
-            let mut rxs = Vec::new();
-            for &(p, max) in prompts {
-                let (tx, rx) = std::sync::mpsc::channel();
-                batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-                rxs.push(rx);
-            }
-            while batch.step().unwrap() {}
-            rxs.into_iter()
-                .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-                .collect::<Vec<_>>()
-        },
+        |batch| run_batch(batch, prompts.iter().map(|&(p, m)| req(p, m)).collect()),
     );
     assert_eq!(got, want);
 }
@@ -128,16 +117,14 @@ fn dflash_sampling_seeded() {
     assert_eq!(a.len(), 8);
     // BatchDFlash with 2-rank TP agrees with single-rank sampled output.
     let got_tp = with_tp_batch((&t_graph, &d_graph), 24, (113, 127), None, false, |batch| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        batch.submit(
-            Request {
+        run_batch(
+            batch,
+            vec![Request {
                 sampling: sampled,
                 ..req(&prompt, 8)
-            },
-            Box::new(move |e| tx.send(e).is_ok()),
-        );
-        while batch.step().unwrap() {}
-        collect_ids(&rx.try_iter().collect::<Vec<_>>())
+            }],
+        )
+        .remove(0)
     });
     assert_eq!(got_tp, a);
 }
@@ -216,21 +203,14 @@ fn batch_dflash_packs_prefill() {
         ..Default::default()
     };
     let run_sampled = |batch: &mut BatchDFlash<'_>| {
-        let mut chans = Vec::new();
-        for &(p, max) in pair {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let r = Request {
+        let reqs = pair
+            .iter()
+            .map(|&(p, max)| Request {
                 sampling: sampled,
                 ..req(p, max)
-            };
-            batch.submit(r, Box::new(move |e| tx.send(e).is_ok()));
-            chans.push(rx);
-        }
-        while batch.step().unwrap() {}
-        chans
-            .into_iter()
-            .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-            .collect::<Vec<_>>()
+            })
+            .collect();
+        run_batch(batch, reqs)
     };
     let mut te = open_target(&t_graph, &tw, 32, &settings);
     let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
@@ -333,19 +313,10 @@ fn batch_dflash2_and_dspine() {
             let mut te = open_target(&t_graph, &tw, 32, &settings);
             let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
             let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-            let chans: Vec<_> = prompts
-                .iter()
-                .map(|&(p, max)| {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-                    rx
-                })
-                .collect();
-            while batch.step().unwrap() {}
-            let got: Vec<Vec<u32>> = chans
-                .into_iter()
-                .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-                .collect();
+            let got = run_batch(
+                &mut batch,
+                prompts.iter().map(|&(p, m)| req(p, m)).collect(),
+            );
             assert_eq!(got, want, "{label}");
             assert!(
                 dr.launches() < solo_launches,
@@ -353,5 +324,59 @@ fn batch_dflash2_and_dspine() {
                 dr.launches()
             );
         }
+    }
+}
+
+/// Inkling-2 `BatchDFlash` matches greedy and exact-tail reuse.
+#[test]
+fn inkling2_batch_dflash_stateful() {
+    use tessera_engine::{Batch, Fair};
+    use tessera_models::inkling2::{self, Plain};
+
+    let mut cfg = inkling2::Config::small();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (4, 32);
+    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, 16, false);
+    let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 4, 32);
+    (d_cfg.target_layers, d_cfg.valid_vocab) = (vec![2, 6, 10, 16], Some(cfg.unpadded_vocab));
+    cfg.stack.taps = d_cfg.tap_layers();
+    let (t_graph, d_graph) = (
+        inkling2::stepper::<Plain>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    );
+    let (tw, dw, settings) = (
+        weights(&t_graph, &mut Noise(173)),
+        weights(&d_graph, &mut Noise(179)),
+        host_settings(),
+    );
+    let plain_one = |p: &[u32], max: usize| {
+        let mut e = open_target(&t_graph, &tw, 32, &settings);
+        let mut b = Batch::new(&mut e, Box::new(Fair));
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.submit(req(p, max), Box::new(move |ev| tx.send(ev).is_ok()));
+        while b.step().unwrap() {}
+        collect_ids(&rx.try_iter().collect::<Vec<_>>())
+    };
+    let prompts: &[(&[u32], usize)] = &[(&[1, 3, 5, 2], 7), (&[4, 9, 2, 6, 1], 9), (&[7, 2, 8], 6)];
+    let want: Vec<Vec<u32>> = prompts.iter().map(|&(p, m)| plain_one(p, m)).collect();
+    for paged in [false, true] {
+        let recipe = paged_recipe(paged);
+        for slice in [&prompts[..1], prompts] {
+            let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
+            let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+            assert_eq!(run_batch_reqs(&mut te, &mut dr, slice), want[..slice.len()]);
+        }
+        let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
+        let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+        let mut batch = make_batch(&mut te, &mut dr, Some(6), true);
+        let base = [1u32, 3, 5, 2, 7];
+        let (ids1, kept1) = run_reuse_seq(&mut batch, &[(&base, 4)]);
+        let longer = [&base[..], &ids1[0][..], &[9]].concat();
+        let diverged = [1, 3, 11, 2, 7];
+        let (ids2, kept2) = run_reuse_seq(&mut batch, &[(&longer, 4), (&diverged, 4)]);
+        assert_eq!((kept1[0], kept2[1]), (0, 0));
+        assert!(kept2[0] >= base.len() + ids1[0].len() - 1);
+        assert_eq!(ids1[0], plain_one(&base, 4));
+        assert_eq!(ids2[0], plain_one(&longer, 4));
+        assert_eq!(ids2[1], plain_one(&diverged, 4));
     }
 }
