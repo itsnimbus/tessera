@@ -25,11 +25,21 @@ tessera_device::device_module!(pub rocm_gemv_source = Rocm("rocm_gemv.kernel", R
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GemvKind {
     Bf16,
+    /// RDNA 3/3.5 only: four rows per group.
+    Bf16R4,
+    /// RDNA 3/3.5 only: two rows per group.
+    Bf16R2,
     Bf16Narrow,
     /// RDNA 3/3.5 only: one 128-thread group per row.
     Bf16Narrow4,
     Mxfp8,
     Int4,
+}
+
+impl GemvKind {
+    fn is_bf16(self) -> bool {
+        !matches!(self, GemvKind::Mxfp8 | GemvKind::Int4)
+    }
 }
 
 /// One backend's kernel for a GEMV kind.
@@ -58,7 +68,7 @@ fn rocm_trip(float: f64, int: f64, shared: f64, e4m3: f64) -> Ops {
 fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
     use GemvKind::*;
     let (entry, name, smem, groups, trip) = match (rocm, kind) {
-        (false, Bf16) => (
+        (false, Bf16 | Bf16R4 | Bf16R2) => (
             "tessera_gemv_bf16",
             "fast_gemv_bf16",
             0,
@@ -93,13 +103,15 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
                 ..trip(80, 160, 3, 48)
             },
         ),
-        (true, Bf16) => (
-            "rocm_gemv_bf16",
-            "rocm_gemv_bf16",
-            0,
-            n.div_ceil(16),
-            rocm_trip(8.0, 4.0, 0.0, 0.0),
-        ),
+        (true, Bf16 | Bf16R4 | Bf16R2) => {
+            let (entry, rows) = match kind {
+                Bf16R4 => ("rocm_gemv_bf16_r4", 4),
+                Bf16R2 => ("rocm_gemv_bf16_r2", 2),
+                _ => ("rocm_gemv_bf16", 16),
+            };
+            let trip = rocm_trip(8.0, 4.0, 0.0, 0.0);
+            (entry, "rocm_gemv_bf16", 0, n.div_ceil(rows), trip)
+        }
         (true, Bf16Narrow) => (
             "rocm_gemv_bf16_narrow",
             "rocm_gemv_bf16",
@@ -140,9 +152,9 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
 
 fn blk_def(kind: GemvKind) -> &'static str {
     match kind {
-        GemvKind::Bf16 | GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4 => "GEMV_BF16_BLK",
         GemvKind::Mxfp8 => "GEMV_MXFP8_BLK",
         GemvKind::Int4 => "GEMV_INT4_BLK",
+        _ => "GEMV_BF16_BLK",
     }
 }
 
@@ -237,7 +249,7 @@ fn gemv_source(k: &FastGemv) -> Source {
 
 fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
     let step = match k.kind {
-        GemvKind::Bf16 => 256.0,
+        GemvKind::Bf16 | GemvKind::Bf16R4 | GemvKind::Bf16R2 => 256.0,
         GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4 => (k.warps * 256) as f64,
         GemvKind::Mxfp8 | GemvKind::Int4 => 1024.0,
     };
@@ -258,11 +270,7 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
 }
 
 fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
-    let act = matches!(
-        k.kind,
-        GemvKind::Bf16 | GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4
-    )
-    .then_some((k.mode, k.a, k.b));
+    let act = k.kind.is_bf16().then_some((k.mode, k.a, k.b));
     let mut launches = gemv_launch(k.shape().expect("a grid"), k.n, k.k, act, step);
     if act.is_some() {
         let other = step.read(if gemv_has_other(k) { 2 } else { 0 });
@@ -344,8 +352,10 @@ fn rocm_kind(
         return Some(Err("rocm_gemv requires f32 io and leaf weight".into()));
     }
     let kind = match tree.node(w).form.name() {
-        "bf16" if k.is_multiple_of(8) && n <= 64 && k >= 1024 => GemvKind::Bf16Narrow,
+        "bf16" if k.is_multiple_of(8) && n <= 128 && k >= 1024 => GemvKind::Bf16Narrow,
         "bf16" if k.is_multiple_of(8) && n <= 512 && k >= 1024 => GemvKind::Bf16Narrow4,
+        "bf16" if k.is_multiple_of(8) && k >= 256 && n <= 2048 => GemvKind::Bf16R2,
+        "bf16" if k.is_multiple_of(8) && k >= 256 && n <= 8192 => GemvKind::Bf16R4,
         "bf16" if k.is_multiple_of(8) => GemvKind::Bf16,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "int4_g32" if mode == 0 && k.is_multiple_of(32) => GemvKind::Int4,
@@ -397,10 +407,7 @@ fn check_gemv(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let bf16 = matches!(
-        kind,
-        GemvKind::Bf16 | GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4
-    );
+    let bf16 = kind.is_bf16();
     let (warps, custom_warps, min_blocks) = if rocm {
         let threads = match kind {
             GemvKind::Bf16Narrow => THREADS,

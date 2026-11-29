@@ -110,10 +110,6 @@ fn is_bf16_mv(kind: RocmMmForm, m: usize) -> bool {
     matches!(kind, RocmMmForm::Bf16) && m <= 8
 }
 
-fn mv_bn(m: usize) -> usize {
-    if m <= 4 { 8 } else { 4 }
-}
-
 fn mm_entry(kind: RocmMmForm, m: usize, n: usize, split: bool) -> &'static str {
     if !is_bf16_mv(kind, m) {
         return kind.entry(mm_bm(kind, m, n), split);
@@ -174,14 +170,15 @@ fn mm_threads(kind: RocmMmForm, m: usize, n: usize) -> usize {
     }
 }
 
-fn mv_cols(m: usize, n: usize) -> usize {
-    let base = mv_bn(m);
-    if n >= 2048 { base * 4 } else { base }
+const MV_BN: usize = 4;
+
+fn mv_cols(n: usize) -> usize {
+    if n > 8192 { MV_BN * 4 } else { MV_BN }
 }
 
 fn mm_grid(kind: RocmMmForm, m: usize, n: usize, ks: usize) -> (usize, usize) {
     if is_bf16_mv(kind, m) {
-        return (n.div_ceil(mv_cols(m, n)) * ks, 1);
+        return (n.div_ceil(mv_cols(n)) * ks, 1);
     }
     (
         n.div_ceil(mm_bn(kind, m, n)) * ks,
@@ -284,20 +281,20 @@ impl RocmSite {
     }
 }
 
-fn rocm_mv_ks(m: usize, n: usize, k: usize) -> usize {
+fn rocm_mv_ks(n: usize, k: usize) -> usize {
     let k8 = k / 8;
-    let base = n.div_ceil(mv_bn(m));
-    if k8 < 128 || base >= 96 {
+    let base = n.div_ceil(MV_BN);
+    if k8 < 128 || base >= 192 {
         return 1;
     }
-    let cap = if base >= 32 { 4 } else { 12 }.min(k8 / 32);
-    let want = 96usize.div_ceil(base).clamp(1, cap);
+    let cap = if base >= 64 { 4 } else { 12 }.min(k8 / 32);
+    let want = 192usize.div_ceil(base).clamp(1, cap);
     pick_divisor(k8, want, cap)
 }
 
 fn rocm_mm_ks(kind: RocmMmForm, m: usize, n: usize, k: usize) -> usize {
     if is_bf16_mv(kind, m) {
-        return rocm_mv_ks(m, n, k);
+        return rocm_mv_ks(n, k);
     }
     let chunks = k.div_ceil(32);
     let base = n.div_ceil(mm_bn(kind, m, n)) * m.div_ceil(mm_bm(kind, m, n));

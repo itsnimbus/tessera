@@ -446,11 +446,16 @@ TESSERA_FN void rocm_mm_bf16_mv_run(const float* x, const u16* w, const float* o
                     x0[mi] = *reinterpret_cast<const float4*>(xp);
                     x1[mi] = *reinterpret_cast<const float4*>(xp + 4u);
                 }
+                uint4 wv[RN];
+#pragma unroll
+                for (u32 r = 0u; r < RN; r++) {
+                    if (r < cnt) wv[r] = *reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk);
+                }
 #pragma unroll
                 for (u32 r = 0u; r < RN; r++) {
                     if (r < cnt) {
                         float wf[8];
-                        unpack8_bf16(*reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk), wf);
+                        unpack8_bf16(wv[r], wf);
 #pragma unroll
                         for (u32 mi = 0u; mi < M_TILE; mi++) {
                             acc[mi][r] = fma8(acc[mi][r], wf, x0[mi], x1[mi]);
@@ -516,9 +521,9 @@ TESSERA_FN void rocm_mm_bf16_mv_run(const float* x, const u16* w, const float* o
         rocm_mm_bf16_mv_run<MT, RN, true>(x, w, other, bias_p, y, m, n, k, mode, ks);        \
     }
 
-ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv2, rocm_mm_bf16_mv2_sk, 2u, 4u)
-ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv3, rocm_mm_bf16_mv3_sk, 3u, 4u)
-ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv4, rocm_mm_bf16_mv4_sk, 4u, 4u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv2, rocm_mm_bf16_mv2_sk, 2u, 2u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv3, rocm_mm_bf16_mv3_sk, 3u, 2u)
+ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv4, rocm_mm_bf16_mv4_sk, 4u, 2u)
 ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv8, rocm_mm_bf16_mv8_sk, 8u, 2u)
 #undef ROCM_MM_BF16_MV_PAIR
 
