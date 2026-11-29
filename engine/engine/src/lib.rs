@@ -792,6 +792,7 @@ impl Engine {
         let entry = self.entry(&head)?;
         self.verified = peek.then(|| target::Verified {
             rows: rows.len(),
+            filled,
             solo: rows.iter().all(|r| r.slot == 0),
             slots_port: self.graph.entries[entry]
                 .inputs

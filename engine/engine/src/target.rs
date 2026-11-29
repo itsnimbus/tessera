@@ -13,6 +13,7 @@ use tessera_run::{Error as RunError, Profile, Run};
 /// State recorded from a stateful verify awaiting commit.
 pub(crate) struct Verified {
     pub(crate) rows: usize,
+    pub(crate) filled: usize,
     pub(crate) solo: bool,
     pub(crate) slots_port: Option<usize>,
     pub(crate) slots: Vec<u32>,
@@ -72,12 +73,33 @@ impl Engine {
         Ok(self.runner.submit(steps)?)
     }
 
+    /// Masks rejected and padded slots, binding `COMMIT` to `v.filled`.
+    fn commit_masked(&mut self, v: &Verified, keep: impl Fn(usize) -> bool) -> Result<(), Error> {
+        if self.runner.plan().commit().is_empty() {
+            return Ok(());
+        }
+        let buf = self.runner.plan().inputs[v.slots_port.ok_or(Error::RowPlace)?];
+        let slot = |i| {
+            if i < v.rows && keep(i) {
+                v.slots[i]
+            } else {
+                u32::MAX
+            }
+        };
+        let bytes: Vec<u8> = (0..v.filled).flat_map(|i| slot(i).to_le_bytes()).collect();
+        self.runner.held_mut().upload_at(buf, 0, &bytes)?;
+        self.submit_commit(v.filled, false)
+    }
+
     /// Stores state after the last verify's first `rows` rows.
     pub fn commit(&mut self, rows: usize) -> Result<(), Error> {
         let Some(v) = self.verified.take() else {
             return Ok(());
         };
-        self.submit_commit(rows, v.solo && rows == v.rows)
+        match v.solo && rows == v.rows {
+            true => self.submit_commit(rows, true),
+            false => self.commit_masked(&v, |i| i < rows),
+        }
     }
 
     /// Stores state for each verified row where `keep[i]` is true.
@@ -91,21 +113,10 @@ impl Engine {
         if !keep.iter().any(|&k| k) {
             return Ok(());
         }
-        let all = keep.iter().all(|&k| k);
-        if v.solo && all {
-            return self.submit_commit(v.rows, true);
+        match v.solo && keep.iter().all(|&k| k) {
+            true => self.submit_commit(v.rows, true),
+            false => self.commit_masked(&v, |i| keep[i]),
         }
-        if !all && !self.runner.plan().commit().is_empty() {
-            let buf = self.runner.plan().inputs[v.slots_port.ok_or(Error::RowPlace)?];
-            let bytes: Vec<u8> = v
-                .slots
-                .iter()
-                .zip(keep)
-                .flat_map(|(&s, &k)| if k { s } else { u32::MAX }.to_le_bytes())
-                .collect();
-            self.runner.held_mut().upload_at(buf, 0, &bytes)?;
-        }
-        self.submit_commit(v.rows, false)
     }
 
     /// Whether all ranks should run `with_head` instead of `headless`.
@@ -140,9 +151,10 @@ impl Engine {
         first: Role,
         taps: bool,
     ) -> Result<(Slot, Option<TapsBuf>), Error> {
-        let width = match taps {
-            true => self.taps.ok_or(Error::Taps)?,
-            false => 0,
+        let width = if taps {
+            self.taps.ok_or(Error::Taps)?
+        } else {
+            0
         };
         let roles = &[first, Role::Taps][..1 + taps as usize];
         let wants = Wants::roles(&self.graph, self.full, roles);
@@ -152,12 +164,10 @@ impl Engine {
         let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
         let (out_at, taps_at) = (at(first), at(Role::Taps));
         let outputs = self.run_local(rows, picks, head, wants, peek)?;
-        let out = outputs[out_at];
-        if !taps {
-            return Ok((out, None));
-        }
-        let buf = self.taps_buf(outputs[taps_at], rows.len(), width)?;
-        Ok((out, Some(buf)))
+        let buf = taps
+            .then(|| self.taps_buf(outputs[taps_at], rows.len(), width))
+            .transpose()?;
+        Ok((outputs[out_at], buf))
     }
 
     /// Wraps a tap output slot on device or host.

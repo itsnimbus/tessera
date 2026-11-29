@@ -8,7 +8,7 @@ use tessera_graph::DimName;
 use tessera_lower::{Launch as Call, Plan};
 
 /// Most inactive plans kept ready for instant switching.
-pub(crate) const MAX_PLANS: usize = 64;
+pub(crate) const MAX_PLANS: usize = 128;
 
 /// Most `(plan, bound)` graph sets kept alive at once.
 pub(crate) const MAX_GRAPHS: usize = 256;

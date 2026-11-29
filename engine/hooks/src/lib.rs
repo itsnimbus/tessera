@@ -149,12 +149,16 @@ pub fn context_bucket(needed: usize, cap: usize) -> u64 {
 
 /// Rounds a launch row count up to compact buckets.
 pub fn row_bucket(n: usize) -> usize {
-    if n <= 24 {
+    if n <= 8 {
         n.max(1)
+    } else if n <= 16 {
+        n.div_ceil(4) * 4
     } else if n <= 64 {
         n.div_ceil(8) * 8
-    } else if n <= tessera_engine_settings::FAST_MAX_ROWS {
+    } else if n <= 256 {
         n.div_ceil(64) * 64
+    } else if n <= tessera_engine_settings::FAST_MAX_ROWS {
+        n.div_ceil(256) * 256
     } else {
         n.next_power_of_two()
     }

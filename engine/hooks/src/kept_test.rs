@@ -177,3 +177,21 @@ fn prompt_boundary_adopt() {
     let (p1, kp, rp) = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
     assert_eq!((p1, kp, rp), (p0, 5, true));
 }
+
+#[test]
+fn row_buckets_compact() {
+    use crate::row_bucket;
+    assert_eq!((row_bucket(0), row_bucket(1), row_bucket(8)), (1, 1, 8));
+    assert_eq!(
+        (row_bucket(9), row_bucket(12), row_bucket(13)),
+        (12, 12, 16)
+    );
+    assert_eq!(
+        (row_bucket(17), row_bucket(58), row_bucket(64)),
+        (24, 64, 64)
+    );
+    assert_eq!(
+        (row_bucket(65), row_bucket(257), row_bucket(512)),
+        (128, 512, 512)
+    );
+}

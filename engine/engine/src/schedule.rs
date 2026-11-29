@@ -275,31 +275,37 @@ impl Engine {
         let (sample, picks) =
             crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
-        self.replan_for(&sample, &picks, wants)?;
+        self.replan_for(&sample, &picks, wants, false)?;
         if prefill
             && sample.len() > 1
             && self.steps(&sample, &[], Wants::NONE)? <= self.steps(&sample, &picks, wants)?
         {
-            self.replan_for(&sample, &[], Wants::NONE)?;
+            self.replan_for(&sample, &[], Wants::NONE, false)?;
+        } else if !prefill && self.stateful && self.taps.is_some() {
+            let all: Vec<u32> = (0..sample.len() as u32).collect();
+            self.replan_for(&sample, &all, wants, true)?;
         }
         Ok(())
     }
 
-    fn replan_for(&mut self, sample: &[Row], picks: &[u32], wants: Wants) -> Result<(), Error> {
+    fn replan_for(
+        &mut self,
+        sample: &[Row],
+        picks: &[u32],
+        wants: Wants,
+        peek: bool,
+    ) -> Result<(), Error> {
         let (mut sizes, [filled, _]) = launch_of(sample, picks, self.slots, self.context);
+        if peek {
+            sizes.push((tessera_lower::PEEK, 1));
+        }
+        let graphs = (&self.graph, &self.owned, &self.split, &self.split_owned);
+        let graph = crate::ranks::pick_graph(graphs, &self.device, !peek, filled, &mut sizes);
         let upto = &[Context, Segments];
-        let graph = crate::ranks::pick_graph(
-            (&self.graph, &self.owned, &self.split, &self.split_owned),
-            &self.device,
-            true,
-            filled,
-            &mut sizes,
-        );
         let (plan, _) = self
             .plans
             .wanting(graph, self.full, wants, &sizes, upto, &self.device)?;
-        self.runner.replan(plan)?;
-        Ok(())
+        Ok(self.runner.replan(plan)?)
     }
 }
 

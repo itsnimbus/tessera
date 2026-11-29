@@ -325,8 +325,22 @@ pub(super) fn check_lowering(
             );
         }
     }
-    let decode = warm_rows(o.slots, extra_rows);
+    let mut decode = warm_rows(o.slots, extra_rows);
+    if let Some(extra) = extra_rows {
+        let mut n = 16usize;
+        while n < extra {
+            if !decode.contains(&n) {
+                decode.push(n);
+            }
+            n = n.saturating_mul(2);
+        }
+    }
     let mut buckets = Vec::new();
+    for short in [64usize, 256] {
+        if short < chunk {
+            buckets.push(("prefill", short, true, short));
+        }
+    }
     if chunk > 1 {
         buckets.push(("prefill", chunk, true, chunk));
     }

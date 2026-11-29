@@ -5,6 +5,7 @@ use crate::overrides::{self, Overrides};
 use crate::profile::format_attrs;
 use crate::run::{Outcome, Reload};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs};
@@ -48,8 +49,10 @@ pub(crate) fn step_attrs<D: Device>(
     kernels: &[D::Kernel],
     resident: &[bool],
     files: Option<&Overrides<D::Kernel>>,
+    ids: Option<&[usize]>,
 ) -> Vec<Option<KernelAttrs>> {
     let mut out = Vec::with_capacity(plan.steps.len());
+    let mut seen: HashMap<(usize, u32, u32), Option<KernelAttrs>> = HashMap::new();
     for i in 0..plan.steps.len() {
         let step = &plan.steps[i];
         let (threads, shared) = match step.kernel.resident().filter(|_| resident[i]) {
@@ -65,7 +68,13 @@ pub(crate) fn step_attrs<D: Device>(
                 (threads, shared)
             }
         };
-        out.push(ctx.attrs(&kernels[i], threads, shared));
+        let attr = match ids.filter(|_| files.is_none()) {
+            Some(ids) => *seen
+                .entry((ids[i], threads, shared))
+                .or_insert_with(|| ctx.attrs(&kernels[i], threads, shared)),
+            None => ctx.attrs(&kernels[i], threads, shared),
+        };
+        out.push(attr);
     }
     out
 }
@@ -106,64 +115,76 @@ pub(crate) fn log_reload(
     }
 }
 
-/// Compiled kernels, by group size and entry.
+enum Cached<T> {
+    Fixed(T, usize, bool),
+    Made(HashMap<usize, (T, usize)>),
+}
+
+/// Compiled kernels, keyed by `(entry, source_hash)`.
 pub(crate) struct Kernels<T> {
-    made: HashMap<String, T>,
-    /// With whether each was generated.
-    known: HashMap<String, (T, bool)>,
+    known: HashMap<(Arc<str>, u64), Cached<T>>,
+    next_id: usize,
 }
 
 impl<T> Default for Kernels<T> {
     fn default() -> Self {
         Self {
-            made: HashMap::new(),
             known: HashMap::new(),
+            next_id: 0,
         }
     }
 }
 
 impl<T> Kernels<T> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.made.is_empty() && self.known.is_empty()
+        self.known.is_empty()
     }
 }
 
 impl<T: Clone> Kernels<T> {
-    /// `step`'s kernel, compiled once. True when generated.
+    /// Returns `(kernel, generated, unique_id, has_marks)` for `step`.
     pub(crate) fn get(
         &mut self,
         step: &Step,
         backend: Backend,
-        fixed: impl FnOnce(&'static str, &'static str) -> Result<T, Error>,
+        fixed: impl FnOnce(&'static str, &'static str, bool) -> Result<T, Error>,
         made: impl FnOnce(&str, &str) -> Result<T, Error>,
-    ) -> Result<(T, bool), Error> {
-        // Key compiled and generated entries on source hash.
-        let (_, hash) = step.kernel.identity();
-        let key = format!("{:?}@{hash:016x}", step.kernel);
-        if let Some(found) = self.known.get(&key) {
-            return Ok(found.clone());
-        }
-        let source = step.kernel.source();
-        let found = match source {
-            Source::Fixed { .. } => {
-                let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
-                (fixed(text, entry)?, false)
-            }
-            Source::Made(body) => {
-                let group = group(step);
-                let at = format!("{}/{group}/{hash:016x}", body.entry);
-                match self.made.get(&at) {
-                    Some(compiled) => (compiled.clone(), true),
-                    None => {
-                        let text = body.text().bounded(Dialect::of(backend), Some(group));
-                        let compiled = made(&text, &body.entry)?;
-                        self.made.insert(at, compiled.clone());
-                        (compiled, true)
+    ) -> Result<(T, bool, usize, bool), Error> {
+        let key = step.kernel.identity();
+        if let Some(cached) = self.known.get(&key) {
+            match cached {
+                Cached::Fixed(k, id, marked) => return Ok((k.clone(), false, *id, *marked)),
+                Cached::Made(by_g) => {
+                    if let Some((k, id)) = by_g.get(&group(step)) {
+                        return Ok((k.clone(), true, *id, false));
                     }
                 }
             }
-        };
-        self.known.insert(key, found.clone());
-        Ok(found)
+        }
+        let (source, id) = (step.kernel.source(), self.next_id);
+        self.next_id += 1;
+        match source {
+            Source::Fixed { .. } => {
+                let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
+                let marked = text.contains("TS_MARK");
+                let kernel = fixed(text, entry, marked)?;
+                self.known
+                    .insert(key, Cached::Fixed(kernel.clone(), id, marked));
+                Ok((kernel, false, id, marked))
+            }
+            Source::Made(body) => {
+                let g = group(step);
+                let text = body.text().bounded(Dialect::of(backend), Some(g));
+                let kernel = made(&text, &body.entry)?;
+                if let Cached::Made(by_g) = self
+                    .known
+                    .entry(key)
+                    .or_insert_with(|| Cached::Made(HashMap::new()))
+                {
+                    by_g.insert(g, (kernel.clone(), id));
+                }
+                Ok((kernel, true, id, false))
+            }
+        }
     }
 }

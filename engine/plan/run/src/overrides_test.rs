@@ -195,7 +195,7 @@ fn cache_key_hash() {
             .get(
                 &step(body),
                 Backend::Cuda,
-                |_, _| {
+                |_, _, _| {
                     count += 1;
                     Ok(count)
                 },

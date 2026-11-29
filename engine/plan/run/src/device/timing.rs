@@ -555,6 +555,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 &self.kernels,
                 &self.resident,
                 self.overrides.as_ref(),
+                None,
             );
             self.sync_grid();
         }
