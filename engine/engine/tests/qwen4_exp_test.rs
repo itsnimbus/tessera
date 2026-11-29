@@ -232,22 +232,33 @@ fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
     answer_n(batch, tokens, 3)
 }
 
-/// Stateful prompts never resume from kept rows.
+fn kept_k(ev: &[Event]) -> Option<usize> {
+    ev.iter().find_map(|e| match *e {
+        Event::Kept(k) => Some(k),
+        _ => None,
+    })
+}
+
+/// Stateful PLE models reuse prompt snapshots and exact tails.
 #[test]
-fn stateful_skips_no_prefix() {
+fn stateful_ple_reuses_prefix() {
     let mut engine = ple_engine(None);
-    assert!(engine.stateful());
+    assert!(engine.stateful() && engine.exact_tail_reusable());
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
     batch.reuse();
     let base = vec![1u32, 3, 5, 2, 7];
-    let first = collect_ids(&answer(&mut batch, base.clone()));
-    let longer = [&base[..], &first[..]].concat();
-    let events = answer(&mut batch, longer.clone());
-    assert!(!events.iter().any(|e| matches!(e, Event::Kept(_))));
-    assert_eq!(batch.totals().unwrap().hits, 0);
-    let mut fresh = ple_engine(None);
-    let want = answer(&mut Batch::new(&mut fresh, Box::new(Fair)), longer);
-    assert_eq!(collect_ids(&events), collect_ids(&want));
+    answer(&mut batch, base.clone());
+    let check = |b: &mut Batch<'_>, p: Vec<u32>, min_k: usize| {
+        let ev = answer(b, p.clone());
+        assert!(kept_k(&ev).is_some_and(|k| k >= min_k));
+        let (got, mut f) = (collect_ids(&ev), ple_engine(None));
+        let exp = collect_ids(&answer(&mut Batch::new(&mut f, Box::new(Fair)), p));
+        assert_eq!(got, exp);
+        got
+    };
+    let sib = [&base[..], &[9u32, 4]].concat();
+    let out = check(&mut batch, sib.clone(), base.len());
+    check(&mut batch, [&sib[..], &out[..]].concat(), sib.len());
 }
 
 /// Stateful sconv+SWA models reuse exact tails and prompt snapshots.
@@ -310,23 +321,20 @@ fn exact_tail_reuses() {
         let longer = [&base[..], &first[..], &[9]].concat();
         let ev = answer(&mut batch, longer.clone());
         let fed = base.len() + first.len() - 1;
-        assert!(ev.iter().any(|e| matches!(e, Event::Kept(k) if *k == fed)));
+        assert_eq!(kept_k(&ev), Some(fed));
         assert_eq!(collect_ids(&ev), fresh(longer.clone(), 3));
         // Reply divergence within ring slack hits prompt boundary.
         let mut alt = [&longer[..], &collect_ids(&ev)[..]].concat();
         alt[longer.len()] = (alt[longer.len()] + 1) % 50 + 1;
         let snap = answer(&mut batch, alt.clone());
-        assert!(
-            snap.iter()
-                .any(|e| matches!(e, Event::Kept(k) if *k == longer.len()))
-        );
+        assert_eq!(kept_k(&snap), Some(longer.len()));
         assert_eq!(batch.totals().unwrap().hits, 2);
         assert_eq!(collect_ids(&snap), fresh(alt, 3));
         // Exceeding ring slack misses safely with exact parity.
         let _ = answer_n(&mut batch, base.clone(), 8);
         let over = [&base[..], &[13]].concat();
         let miss = answer(&mut batch, over.clone());
-        assert!(!miss.iter().any(|e| matches!(e, Event::Kept(_))));
+        assert_eq!(kept_k(&miss), None);
         assert_eq!(collect_ids(&miss), fresh(over, 3));
         // Guided forced prefix snapshots at prompt + forced length.
         let mut g_req = req(&base, 5);
@@ -337,11 +345,7 @@ fn exact_tail_reuses() {
         let g_out = collect_ids(&rx.try_iter().collect::<Vec<_>>());
         let g_alt = [&base[..], &[8, 10, (g_out[2] + 1) % 50 + 1]].concat();
         let g_hit = answer(&mut batch, g_alt.clone());
-        assert!(
-            g_hit
-                .iter()
-                .any(|e| matches!(e, Event::Kept(k) if *k == base.len() + 2))
-        );
+        assert_eq!(kept_k(&g_hit), Some(base.len() + 2));
         assert_eq!(collect_ids(&g_hit), fresh(g_alt, 3));
         // DFlash batch reuses prompt boundary on reply divergence.
         let (mut tgt, mut dr) = (open(), open_drafter(&d_graph, &dw, 24, 4, 0, &settings));
@@ -357,11 +361,7 @@ fn exact_tail_reuses() {
         let mut d_alt = [&base[..], &d0[..]].concat();
         d_alt[base.len()] = (d_alt[base.len()] + 1) % 50 + 1;
         let d_hit = run_df(&mut df, d_alt.clone());
-        assert!(
-            d_hit
-                .iter()
-                .any(|e| matches!(e, Event::Kept(k) if *k == base.len()))
-        );
+        assert_eq!(kept_k(&d_hit), Some(base.len()));
         assert_eq!(collect_ids(&d_hit), fresh(d_alt, 3));
     }
 }
@@ -424,8 +424,7 @@ fn stateful_dflash_greedy() {
     };
     let d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 16);
     c.stack.taps = d_cfg.tap_layers();
-    let g = stepper::<Moe>(&c);
-    let d_graph = dflash::stepper::<()>(&d_cfg);
+    let (g, d_graph) = (stepper::<Moe>(&c), dflash::stepper::<()>(&d_cfg));
     let penalties = Penalties {
         presence: 2.0,
         ..Penalties::default()
@@ -438,11 +437,11 @@ fn stateful_dflash_greedy() {
     };
     for settings in runs() {
         for guided in [false, true] {
-            let mut baseline = tapped_engine(&g, &settings);
-            let mut target = tapped_engine(&g, &settings);
+            let (mut base, mut target) =
+                (tapped_engine(&g, &settings), tapped_engine(&g, &settings));
             let dw = weights(&d_graph, &mut Noise(23));
             let mut drafter = open_drafter(&d_graph, &dw, 16, 4, 0, &settings);
-            let want = gen_ids(&mut baseline, request(guided));
+            let want = gen_ids(&mut base, request(guided));
             let mut run = Speculate::new(&mut target, &mut drafter).unwrap();
             let (got, stats) = spec_events(|emit| run.generate(request(guided), emit));
             assert_eq!(collect_ids(&got), want);
@@ -459,7 +458,6 @@ fn commit_rows_multi_slot() {
     let (g, ple) = (stepper::<Moe>(&c), make_ple_table().1);
     let w = weights(&g, &mut Noise(7));
     let (mut prompt, mut drafts, mut plain_rows, mut keep) = (vec![], vec![], vec![], vec![]);
-    // Four active slots (32 rows hits `conv_span`) plus idle slot.
     for (s, k) in [(0, 1), (1, 4), (2, 8), (3, 2), (4, 0)] {
         let base: Vec<u32> = (0..12).map(|i| (s * 3 + i + 1) % 15 + 1).collect();
         push_rows(&mut prompt, s, &base, 0..4);
@@ -482,12 +480,14 @@ fn commit_rows_multi_slot() {
         assert_eq!(bits(&spec.recurrent_state().unwrap()), before);
         spec.commit_rows(&keep).unwrap();
         plain.step_taps(&plain_rows).unwrap();
-        let diff = spec
-            .recurrent_state()
-            .unwrap()
+        let (a, b) = (
+            spec.recurrent_state().unwrap(),
+            plain.recurrent_state().unwrap(),
+        );
+        let diff = a
             .iter()
-            .zip(plain.recurrent_state().unwrap())
-            .map(|(a, b)| (a - b).abs())
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-5, "recurrent state diff {diff}");
     }

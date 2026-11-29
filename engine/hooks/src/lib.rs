@@ -192,6 +192,8 @@ pub trait Hooks {
     fn copy_state(&mut self, _slot: u32, _save: bool) -> Result<bool, Error> {
         Ok(false)
     }
+    /// Seeds `slot`'s PLE token history after prefix adoption.
+    fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
     /// Floats per tapped row, if the full entry emits taps.
     fn tap_width(&self) -> Option<usize>;
     /// Floats per tapped row, if drafts may rewind slots.

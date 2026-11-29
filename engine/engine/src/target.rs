@@ -232,6 +232,7 @@ impl Hooks for Engine {
     forward_hooks! {
         mut
         fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error>;
+        fn seed_ple(&mut self, slot: u32, prefix: &[u32]);
         fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error>;
         fn settle(&mut self) -> Result<(), Error>;
         fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;

@@ -192,12 +192,13 @@ impl Engine {
     one_liner! {
         pub fn bytes(&self) -> u64 { self.runner.held().total() }
         pub fn memory(&self) -> u64 { self.runner.platform().memory }
-        pub fn exact_tail_reusable(&self) -> bool { self.stateful && self.ple.is_none() }
+        pub fn exact_tail_reusable(&self) -> bool { self.stateful }
         pub fn exact_tail_slack(&self) -> usize { self.ring_slack }
     }
     one_liner! {
         mut
         pub fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> { Ok(self.runner.copy_state(slot, save)?) }
+        pub fn seed_ple(&mut self, slot: u32, prefix: &[u32]) { if let Some(p) = &mut self.ple { p.seed(slot, prefix); } }
         pub fn lowering_report(&mut self, rows: usize) -> Result<Report, Error> { self.explained(Launch::Decode(rows)) }
         pub fn prefill_report(&mut self, rows: usize) -> Result<Report, Error> { self.explained(Launch::Prefill(rows)) }
         pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> { self.warm_at(rows, prefill, if prefill { rows } else { 1 }) }
@@ -442,6 +443,9 @@ impl<'a> Batch<'a> {
         };
         if restored && !self.engine.copy_state(slot, false)? {
             return Err(Error::RowPlace);
+        }
+        if skip > 0 {
+            self.engine.seed_ple(slot, &tokens[..skip]);
         }
         Ok(Some((slot, skip)))
     }

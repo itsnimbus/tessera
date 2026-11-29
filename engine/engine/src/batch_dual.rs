@@ -538,6 +538,11 @@ impl<'a> BatchDFlash<'a> {
             if restored && !self.core.target.copy_state(item.slot, false)? {
                 return Err(Error::RowPlace);
             }
+            if skip > 0 {
+                self.core
+                    .target
+                    .seed_ple(item.slot, &item.request.tokens[..skip]);
+            }
             let skip = self
                 .core
                 .restore_store(item.slot, &item.request.tokens[..limit], skip)?;

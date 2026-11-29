@@ -62,34 +62,23 @@ impl PleTable {
     fn misfit(&self, row_dim: usize) -> Option<String> {
         let (heads, orders) = (self.heads(), self.multipliers.len().saturating_sub(1));
         if orders == 0 {
-            return Some(format!(
-                "{} multipliers, want 2 or more",
-                self.multipliers.len()
-            ));
-        }
-        if self.vocab_sizes.len() != heads {
-            return Some(format!(
-                "{heads} offsets but {} vocab sizes",
+            Some(format!("{} multipliers, want 2+", self.multipliers.len()))
+        } else if self.vocab_sizes.len() != heads {
+            Some(format!(
+                "{heads} offsets != {} vocabs",
                 self.vocab_sizes.len()
-            ));
-        }
-        if heads == 0 || !heads.is_multiple_of(orders) {
-            return Some(format!(
-                "{heads} heads do not split over {orders} n-gram orders"
-            ));
-        }
-        if self.vocab_sizes.iter().any(|v| *v <= 0) {
-            return Some("a head has no rows".into());
-        }
-        if let PleRowFormat::Fp8RowScale { stride } = self.format
+            ))
+        } else if heads == 0 || !heads.is_multiple_of(orders) {
+            Some(format!("{heads} heads not divisible by {orders}"))
+        } else if self.vocab_sizes.iter().any(|v| *v <= 0) {
+            Some("a head has no rows".into())
+        } else if let PleRowFormat::Fp8RowScale { stride } = self.format
             && stride < row_dim + 2
         {
-            return Some(format!(
-                "row stride {stride} smaller than row_dim + 2 ({})",
-                row_dim + 2
-            ));
+            Some(format!("stride {stride} < {}", row_dim + 2))
+        } else {
+            None
         }
-        None
     }
 }
 
@@ -134,12 +123,7 @@ impl PleConfig {
         if self.row_dim == 0 {
             return Some("PLE row_dim must be positive".into());
         }
-        for t in &self.tables {
-            if let Some(why) = t.misfit(self.row_dim) {
-                return Some(why);
-            }
-        }
-        None
+        self.tables.iter().find_map(|t| t.misfit(self.row_dim))
     }
 }
 
@@ -217,25 +201,22 @@ impl TableReader {
     }
 
     fn decode(&self, raw: &[u8], dst: &mut [f32]) {
-        match self.cfg.format {
+        let scale = match self.cfg.format {
             PleRowFormat::Bf16 => {
                 let (pairs, _) = raw[..self.row_dim * 2].as_chunks::<2>();
                 for (o, b) in dst.iter_mut().zip(pairs) {
                     *o = f32::from(Bf16(u16::from_le_bytes(*b)));
                 }
+                return;
             }
-            PleRowFormat::Fp8(scale) => {
-                for (o, &b) in dst.iter_mut().zip(&raw[..self.row_dim]) {
-                    *o = f32::from(E4M3(b)) * scale;
-                }
-            }
-            PleRowFormat::Fp8RowScale { .. } => {
-                let sb = [raw[self.row_dim], raw[self.row_dim + 1]];
-                let scale = f32::from(Bf16(u16::from_le_bytes(sb)));
-                for (o, &b) in dst.iter_mut().zip(&raw[..self.row_dim]) {
-                    *o = f32::from(E4M3(b)) * scale;
-                }
-            }
+            PleRowFormat::Fp8(s) => s,
+            PleRowFormat::Fp8RowScale { .. } => f32::from(Bf16(u16::from_le_bytes([
+                raw[self.row_dim],
+                raw[self.row_dim + 1],
+            ]))),
+        };
+        for (o, &b) in dst.iter_mut().zip(&raw[..self.row_dim]) {
+            *o = f32::from(E4M3(b)) * scale;
         }
     }
 
@@ -357,6 +338,15 @@ impl PleStore {
         self.tokens.resize_with(n, Vec::new);
         self.prev_pos.resize(n, u32::MAX);
         self.last_row.resize_with(n, || vec![0.0; width]);
+    }
+
+    /// Seeds `slot`'s token history with an adopted cached `prefix`.
+    pub fn seed(&mut self, slot: u32, prefix: &[u32]) {
+        let s = slot as usize;
+        self.ensure_slot(s);
+        self.tokens[s].clear();
+        self.tokens[s].extend(prefix.iter().map(|&t| t as i32));
+        self.prev_pos[s] = u32::MAX;
     }
 
     /// Fills `[filled, embed_dim]` embeddings for `rows`, padding tail.
