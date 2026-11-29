@@ -1,9 +1,9 @@
 //! The mean or weighted sum over one axis.
 
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, View};
-use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::{Draft, Extent, Kernel, Source, T, Term, Tree};
+use tessera_graph::{Op, Stage, View};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::{Arg, Draft, Extent, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree};
 
 /// Elements handled per thread on the vectorized path.
 const WIDE: usize = 4;
@@ -317,7 +317,7 @@ fn mix_expand_source(k: &MixExpand) -> Source {
 }
 
 /// Strips unshared reshape views above `t`.
-pub fn strip_reshapes(tree: &Tree, mut t: T) -> T {
+fn strip_reshapes(tree: &Tree, mut t: T) -> T {
     while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
         t = tree.node(t).args[0];
     }
@@ -325,7 +325,7 @@ pub fn strip_reshapes(tree: &Tree, mut t: T) -> T {
 }
 
 /// Peels an unshared depth `Concat` feeding a `Mix`.
-pub fn peel_mix_concat(
+fn peel_mix_concat(
     tree: &Tree,
     x_id: T,
     outer_len: usize,
@@ -445,3 +445,342 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 tessera_lower::rule!("mean", propose);
+
+/// Backend-agnostic parameters for a fused depth-attention residual kernel.
+#[derive(Clone, Copy, Debug)]
+pub struct AttnResSpec {
+    pub outer: Extent,
+    pub queries: usize,
+    pub prev: usize,
+    pub width: usize,
+    pub eps: f32,
+    pub scale: f32,
+    pub rms_last: bool,
+    pub q_bf16: bool,
+}
+
+impl AttnResSpec {
+    pub fn work(self) -> usize {
+        self.outer.most() * self.queries * (self.prev + 1) * self.width
+    }
+
+    pub fn load_key(self) -> u64 {
+        tessera_lower::load_key((
+            self.outer.most(),
+            self.queries,
+            self.prev,
+            self.width,
+            self.rms_last,
+            self.q_bf16,
+        ))
+    }
+
+    pub fn accepts(self, input: usize, form: &dyn Stored) -> bool {
+        match input {
+            2 if self.q_bf16 => form.name() == BF16_FORM.name(),
+            _ => form.name() == F32_FORM.name(),
+        }
+    }
+
+    pub fn launches(self, step: &Step, threads: usize) -> Vec<Launch> {
+        let shape = Shape::Grid {
+            across: self.outer.most(),
+            down: 1,
+            threads,
+        };
+        let flags = usize::from(self.rms_last) | (usize::from(self.q_bf16) << 1);
+        vec![Launch {
+            args: vec![
+                step.read(0),
+                step.read(1),
+                step.read(2),
+                step.out(),
+                Arg::size(self.outer),
+                Arg::count(self.prev),
+                Arg::count(self.width),
+                Arg::value(&self.eps),
+                Arg::value(&self.scale),
+                Arg::count(flags),
+            ],
+            shape,
+        }]
+    }
+
+    pub fn load(self, threads: usize, group_bytes: f64) -> Option<Load> {
+        let outer = self.outer.most();
+        let q_elem = if self.q_bf16 { 2 } else { 4 };
+        Some(Load {
+            threads: outer * threads,
+            group: threads,
+            trips: (self.prev + 1) as f64,
+            reads: vec![
+                (4 * outer * self.prev * self.width) as f64,
+                (4 * outer * self.width) as f64,
+                (q_elem * self.queries * self.width) as f64,
+            ],
+            written: (4 * outer * self.queries * self.width) as f64,
+            flight: 64.0,
+            group_bytes,
+            ..Load::default()
+        })
+    }
+}
+
+/// Matched depth-attention residual site feeding `Op::Mix`.
+pub struct AttnResSite {
+    pub outer: Extent,
+    pub queries: usize,
+    pub prev: usize,
+    pub width: usize,
+    pub joined: T,
+    pub last: T,
+    pub partial: Option<(T, f32)>,
+    pub query: T,
+    pub scale: f32,
+    pub q_bf16: bool,
+}
+
+impl AttnResSite {
+    /// Builds optional fused-RMS and unfused drafts for `build`.
+    pub fn drafts<K: Kernel + 'static>(&self, build: fn(AttnResSpec) -> K) -> Vec<Draft> {
+        let out_len = self.outer.most() * self.queries * self.width;
+        let mut drafts = Vec::new();
+        if let Some((partial, eps)) = self.partial {
+            let spec = AttnResSpec {
+                outer: self.outer,
+                queries: self.queries,
+                prev: self.prev,
+                width: self.width,
+                eps,
+                scale: self.scale,
+                rms_last: true,
+                q_bf16: self.q_bf16,
+            };
+            drafts.push(
+                Draft::new(build(spec), [self.joined, partial, self.query], out_len).choice(0),
+            );
+        }
+        let spec = AttnResSpec {
+            outer: self.outer,
+            queries: self.queries,
+            prev: self.prev,
+            width: self.width,
+            eps: 0.0,
+            scale: self.scale,
+            rms_last: false,
+            q_bf16: self.q_bf16,
+        };
+        drafts
+            .push(Draft::new(build(spec), [self.joined, self.last, self.query], out_len).choice(1));
+        drafts
+    }
+}
+
+fn peel_score_transpose(
+    tree: &Tree,
+    at: T,
+    outer_len: usize,
+    depth: usize,
+    queries: usize,
+) -> Option<T> {
+    if !tree.root(at)
+        && let Term::Op(Op::View(View::Permute(order))) = &tree.node(at).term
+    {
+        let src = tree.node(at).args[0];
+        let shape = &tree.node(src).shape;
+        let rank = shape.len();
+        if rank < 2
+            || order.len() != rank
+            || !(0..rank - 2).all(|i| order[i] == i as u32)
+            || order[rank - 2] != (rank - 1) as u32
+            || order[rank - 1] != (rank - 2) as u32
+            || shape[rank - 2] != depth
+            || shape[rank - 1] != queries
+            || shape[..rank - 2].iter().product::<usize>() != outer_len
+        {
+            return None;
+        }
+        return Some(strip_reshapes(tree, src));
+    }
+    if queries == 1
+        && tree.node(at).shape.last() == Some(&depth)
+        && tree.elements(at) == outer_len * depth
+    {
+        return Some(strip_reshapes(tree, at));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_scores(
+    tree: &Tree,
+    w_id: T,
+    joined: T,
+    last: T,
+    outer_len: usize,
+    prev: usize,
+    inner: usize,
+    queries: usize,
+) -> Option<(T, f32, bool)> {
+    let mut cur = strip_reshapes(tree, w_id);
+    if queries == 1
+        && !tree.root(cur)
+        && let Term::Op(Op::View(View::Slice { axis, start, .. })) = &tree.node(cur).term
+    {
+        if tree.eval(start) != Some(0) || tree.node(cur).shape[*axis as usize] != 1 {
+            return None;
+        }
+        cur = strip_reshapes(tree, tree.node(cur).args[0]);
+    }
+    if tree.root(cur) || tree.node(cur).term != Term::Stage(Stage::Softmax) {
+        return None;
+    }
+    cur = tree.node(cur).args[0];
+    let scale = match tree.node(cur).term {
+        Term::Stage(Stage::Scale(s)) if !tree.root(cur) => s,
+        _ => return None,
+    };
+    cur = peel_score_transpose(tree, tree.node(cur).args[0], outer_len, prev + 1, queries)?;
+    if tree.root(cur) || tree.node(cur).term != Term::Op(Op::View(View::Concat)) {
+        return None;
+    }
+    let c0 = tree.node(cur).args[0];
+    let c1 = tree.node(cur).args[1];
+    if tree.node(c0).shape.last() != Some(&(prev * queries))
+        || tree.node(c1).shape.last() != Some(&queries)
+    {
+        return None;
+    }
+    let s_prev = strip_reshapes(tree, c0);
+    let s_last = strip_reshapes(tree, c1);
+    if tree.root(s_prev)
+        || tree.root(s_last)
+        || tree.node(s_prev).term != Term::Op(Op::Matmul)
+        || tree.node(s_last).term != Term::Op(Op::Matmul)
+    {
+        return None;
+    }
+    if tree.elements(s_prev) != outer_len * prev * queries
+        || tree.elements(s_last) != outer_len * queries
+    {
+        return None;
+    }
+    let query = tree.node(s_prev).args[1];
+    if tree.node(s_last).args[1] != query
+        || strip_reshapes(tree, tree.node(s_prev).args[0]) != joined
+        || strip_reshapes(tree, tree.node(s_last).args[0]) != last
+        || tree.elements(query) != queries * inner
+    {
+        return None;
+    }
+    let q_bf16 = match plain(tree.node(query).form).name() {
+        "f32" => false,
+        "bf16" => true,
+        _ => return None,
+    };
+    Some((query, scale, q_bf16))
+}
+
+fn build_site(
+    tree: &Tree,
+    outer: Extent,
+    dims: [usize; 3],
+    inputs: (T, T),
+    score: (T, f32, bool),
+) -> AttnResSite {
+    let [queries, prev, width] = dims;
+    let (joined, last) = inputs;
+    let (query, scale, q_bf16) = score;
+    let partial = match tree.node(last).term {
+        Term::Stage(Stage::Rms { eps })
+            if plain(tree.node(tree.node(last).args[0]).form).name() == "f32" =>
+        {
+            Some((tree.node(last).args[0], eps))
+        }
+        _ => None,
+    };
+    AttnResSite {
+        outer,
+        queries,
+        prev,
+        width,
+        joined,
+        last,
+        partial,
+        query,
+        scale,
+        q_bf16,
+    }
+}
+
+/// Matches a fused `attn_res` depth-attention residual site at `at`.
+pub fn match_attn_res(tree: &Tree, at: T, max_prev: usize, wide: usize) -> Option<AttnResSite> {
+    let node = tree.node(at);
+    let Term::Op(Op::Mix(axis)) = node.term else {
+        return None;
+    };
+    let wt = *node.args.get(1)?;
+    let axis = axis as usize;
+    let x = tree.node(node.args[0]);
+    let Extent::Fixed(count) = x.extents[axis] else {
+        return None;
+    };
+    let inner: usize = x.shape[axis + 1..].iter().product();
+    let x_form = plain(x.form);
+    if !inner.is_multiple_of(wide)
+        || x_form.name() != "f32"
+        || plain(tree.node(wt).form).name() != "f32"
+        || writable(node.form).name() != "f32"
+    {
+        return None;
+    }
+    if axis >= 1
+        && !tree.root(node.args[0])
+        && let Term::Op(Op::View(View::Expand { axis: exp_axis, .. })) =
+            tree.node(node.args[0]).term
+        && exp_axis as usize == axis - 1
+    {
+        let queries = x.shape[axis - 1];
+        let rows_ext = match &x.extents[..axis - 1] {
+            [one] => *one,
+            _ => Extent::Fixed(x.shape[..axis - 1].iter().product()),
+        };
+        let rows_len: usize = x.shape[..axis - 1].iter().product();
+        let src = strip_reshapes(tree, tree.node(node.args[0]).args[0]);
+        if queries == 3
+            && tree.elements(src) == rows_len * count * inner
+            && let Some((a_id, b_id, count_a, count_b)) =
+                peel_mix_concat(tree, src, rows_len, count, inner, x_form)
+            && count_b == 1
+            && (1..=max_prev).contains(&count_a)
+            && let Some(score) = match_scores(tree, wt, a_id, b_id, rows_len, count_a, inner, 3)
+        {
+            return Some(build_site(
+                tree,
+                rows_ext,
+                [3, count_a, inner],
+                (a_id, b_id),
+                score,
+            ));
+        }
+        return None;
+    }
+    let outer = match &x.extents[..axis] {
+        [one] => *one,
+        _ => Extent::Fixed(x.shape[..axis].iter().product()),
+    };
+    let outer_len: usize = x.shape[..axis].iter().product();
+    let (a_id, b_id, count_a, count_b) =
+        peel_mix_concat(tree, node.args[0], outer_len, count, inner, x_form)?;
+    if count_b != 1 || !(1..=max_prev).contains(&count_a) {
+        return None;
+    }
+    let score = match_scores(tree, wt, a_id, b_id, outer_len, count_a, inner, 1)?;
+    Some(build_site(
+        tree,
+        outer,
+        [1, count_a, inner],
+        (a_id, b_id),
+        score,
+    ))
+}

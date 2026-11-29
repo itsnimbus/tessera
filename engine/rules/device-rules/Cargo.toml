@@ -9,6 +9,7 @@ description = "Device CUDA rules for attention and calibration"
 [dependencies]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]

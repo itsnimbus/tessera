@@ -1,6 +1,7 @@
 //! Device CUDA rules for attention and calibration.
 
 mod attend;
+mod attn_res;
 pub mod calib;
 #[cfg(test)]
 mod calib_test;
@@ -10,6 +11,7 @@ mod topk;
 #[cfg(test)]
 mod topk_test;
 
+pub use attn_res::attn_res_rocm_source;
 pub use packed::{packed_cuda_source, packed_rocm_source};
 pub use rocm_decode::rocm_decode_source;
 
