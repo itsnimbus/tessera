@@ -204,6 +204,7 @@ fn select_with(
     for (t, _) in &tree.outputs {
         cover.wanted[t.0 as usize].push(EDGE);
     }
+    cover.solve_bottom_up();
     // Roots get buffers. So does whatever a chosen cover reads.
     let mut own: Vec<Option<u32>> = vec![None; tree.len()];
     // A chosen cover computes the roots inside it.

@@ -350,10 +350,14 @@ pub(crate) fn spawn_worker<F>(
 ) where
     F: FnOnce() -> Result<(), String> + Send + 'static,
 {
-    let spawned = std::thread::Builder::new().name(name.clone()).spawn({
-        let (name, fault, failures) = (name.clone(), fault.clone(), failures.clone());
-        move || run_worker(&name, &model, &fault, &failures, work)
-    });
+    // Match the main thread stack for native GPU compilers.
+    let spawned = std::thread::Builder::new()
+        .name(name.clone())
+        .stack_size(8 << 20)
+        .spawn({
+            let (name, fault, failures) = (name.clone(), fault.clone(), failures.clone());
+            move || run_worker(&name, &model, &fault, &failures, work)
+        });
     if let Err(e) = spawned {
         report_fault(&fault, &failures, format!("spawn {name}: {e}"));
     }

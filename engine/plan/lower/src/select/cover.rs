@@ -174,6 +174,20 @@ impl<'a> Cover<'a> {
         best.map(|(z, _)| z)
     }
 
+    /// Solves non-leaf nodes bottom-up to bound stack depth.
+    pub(crate) fn solve_bottom_up(&mut self) {
+        let zones = self.device.zones();
+        for i in 0..self.tree.len() {
+            let t = T(i as u32);
+            if self.tree.leaf(t) {
+                continue;
+            }
+            for z in 0..zones {
+                self.solve(t, z);
+            }
+        }
+    }
+
     /// Remembers the cheapest cover of `t`'s subtree in `zone`.
     fn solve(&mut self, t: T, zone: u32) -> Option<f64> {
         let (t, z) = (t.0 as usize, zone as usize);
@@ -427,6 +441,13 @@ impl<'a> Cover<'a> {
         best.map(|b| Choice { offered, ways, ..b })
     }
 
+    /// Whether any zone found a cover for `t`.
+    fn covered(&self, t: T) -> bool {
+        self.best[t.0 as usize]
+            .iter()
+            .any(|b| matches!(b, Some(Some(_))))
+    }
+
     /// The deepest node below `root` without a proposing rule.
     pub(crate) fn uncovered(&self, root: T) -> T {
         let mut below = vec![false; self.tree.len()];
@@ -434,7 +455,7 @@ impl<'a> Cover<'a> {
         while let Some(t) = stack.pop() {
             below[t.0 as usize] = true;
             for &a in &self.tree.node(t).args {
-                if !self.tree.leaf(a) && !self.tree.root(a) {
+                if !self.tree.leaf(a) && !self.tree.root(a) && !self.covered(a) {
                     stack.push(a);
                 }
             }
