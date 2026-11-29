@@ -15,6 +15,35 @@ macro_rules! slot_scan {
         row: {$($row:tt)*},
         step: {$($step:tt)*} $(,)?
     ) => {
+        slot_scan!(
+            $(#[$doc])*
+            fn $name($($params)*),
+            [$slots, $positions, $out, $rows],
+            [$s, $r, $pos, $at, $last],
+            setup: {$($setup)*},
+            open: {$($open)*},
+            zero: {$($zero)*},
+            load: {$($load)*},
+            store: {$($store)*},
+            row: {$($row)*},
+            step: {$($step)*},
+            write: { $out[$at] = $last; },
+        );
+    };
+    (
+        $(#[$doc:meta])*
+        fn $name:ident($($params:tt)*),
+        [$slots:ident, $positions:ident, $out:ident, $rows:ident],
+        [$s:ident, $r:ident, $pos:ident, $at:ident, $last:ident],
+        setup: {$($setup:tt)*},
+        open: {$($open:tt)*},
+        zero: {$($zero:tt)*},
+        load: {$($load:tt)*},
+        store: {$($store:tt)*},
+        row: {$($row:tt)*},
+        step: {$($step:tt)*},
+        write: {$($write:tt)*} $(,)?
+    ) => {
         $(#[$doc])*
         #[kernel]
         fn $name($($params)*) {
@@ -38,13 +67,11 @@ macro_rules! slot_scan {
                     }
                     $($row)*
                     // A filler row repeats the last output.
-                    if $pos == prev {
-                        $out[$at] = $last;
-                    } else {
+                    if $pos != prev {
                         $($step)*
                         prev = $pos;
-                        $out[$at] = $last;
                     }
+                    $($write)*
                 }
             }
             if loaded != 0 {

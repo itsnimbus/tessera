@@ -2,15 +2,15 @@
 
 use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
-use tessera_graph::Op;
+use tessera_graph::{Op, Stage};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
     Arg, Backend, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape,
     Step, T, Term, Tree, source,
 };
 
-/// One thread per row suits Metal's many small cores.
-const LACKS: &[Backend] = &[Backend::Cuda, Backend::Rocm];
+/// One thread per row suits Metal and ROCm.
+const LACKS: &[Backend] = &[Backend::Cuda];
 
 /// Fewer rows scan as fast per slot.
 const SPAN_ROWS: usize = 32;
@@ -55,15 +55,18 @@ slot_scan!(
         #[form(w_form)] w: Buf<Dyn>,
         slots: Buf<U32>,
         positions: Buf<U32>,
+        res: Buf<F32>,
         mut state: BufMut<F32>,
         mut out: BufMut<F32>,
         mut keep: BufMut<F32>,
+        scale: f32,
         jobs: u32,
         rows: u32,
         #[build] width: u32,
         #[build] taps: u32,
         #[build] dilation: u32,
         #[build] dynamic: u32,
+        #[build] post: u32,
         #[build] w_form: &'static dyn Stored,
     ),
     [slots, positions, out, rows],
@@ -121,6 +124,16 @@ slot_scan!(
         hist[(hist_len - 1) as usize] = cur;
         last = sum;
     },
+    write: {
+        let mut val = last;
+        if post != 0 {
+            val = (x[at] + last) * scale;
+            if post == 2 {
+                val += res[at];
+            }
+        }
+        out[at] = val;
+    },
 );
 
 /// A channel's inputs by lag. Lag 0 is its own.
@@ -137,10 +150,13 @@ struct Lags {
 #[kernel]
 fn close_span(
     lg: &mut Lags,
+    x: Buf<F32>,
     #[form(w_form)] w: Buf<Dyn>,
+    res: Buf<F32>,
     state: BufMut<F32>,
     mut out: BufMut<F32>,
     mut keep: BufMut<F32>,
+    scale: f32,
     phase: u32,
     fresh: u32,
     s: u32,
@@ -148,6 +164,7 @@ fn close_span(
     #[build] taps: u32,
     #[build] dilation: u32,
     #[build] dynamic: u32,
+    #[build] post: u32,
     #[build] w_form: &'static dyn Stored,
 ) {
     let c = gid() % width;
@@ -168,6 +185,12 @@ fn close_span(
             sum += w[wc as u64 * taps as u64 + j as u64]
                 * lg.val[((taps - 1 - j) * dilation) as usize];
         }
+        if post != 0 {
+            sum = (x[gid() as u64] + sum) * scale;
+            if post == 2 {
+                sum += res[gid() as u64];
+            }
+        }
         out[gid() as u64] = sum;
     } else {
         for k in 0..hist_len {
@@ -183,9 +206,11 @@ fn causal_conv_span(
     #[form(w_form)] w: Buf<Dyn>,
     slots: Buf<U32>,
     positions: Buf<U32>,
+    res: Buf<F32>,
     state: BufMut<F32>,
     out: BufMut<F32>,
     keep: BufMut<F32>,
+    scale: f32,
     jobs: u32,
     rows: u32,
     phase: u32,
@@ -193,6 +218,7 @@ fn causal_conv_span(
     #[build] taps: u32,
     #[build] dilation: u32,
     #[build] dynamic: u32,
+    #[build] post: u32,
     #[build] w_form: &'static dyn Stored,
 ) {
     if gid() >= jobs || (phase == 0 && gid() / width >= rows) {
@@ -237,8 +263,8 @@ fn causal_conv_span(
                 // Position 0 starts afresh. Nothing older counts.
                 if cpos == 0 || lg.m == hist_len {
                     close_span(
-                        &mut lg, w, state, out, keep, phase, 1, s, width, taps, dilation, dynamic,
-                        w_form,
+                        &mut lg, x, w, res, state, out, keep, scale, phase, 1, s, width, taps,
+                        dilation, dynamic, post, w_form,
                     );
                     return;
                 }
@@ -255,7 +281,8 @@ fn causal_conv_span(
         }
         let fresh = if cpos == 0 { 1 } else { 0 };
         close_span(
-            &mut lg, w, state, out, keep, phase, fresh, s, width, taps, dilation, dynamic, w_form,
+            &mut lg, x, w, res, state, out, keep, scale, phase, fresh, s, width, taps, dilation,
+            dynamic, post, w_form,
         );
     }
 }
@@ -299,6 +326,7 @@ fn conv_accepts(k: &Conv, input: usize, form: &dyn Stored) -> bool {
         self.taps,
         self.dilation,
         usize::from(self.dynamic),
+        usize::from(self.post),
     ],
     work = self.rows.most() * self.width * self.taps * self.passes(),
     guess = GUESS,
@@ -315,6 +343,9 @@ pub(crate) struct ConvRows {
     taps: usize,
     dilation: usize,
     dynamic: bool,
+    /// 0: raw conv, 1: `(x + y) * scale`, 2: `+ res`.
+    post: u8,
+    scale: f32,
     keeping: Keeping,
     /// A thread per row and channel, not per slot.
     span: bool,
@@ -337,9 +368,10 @@ impl ConvRows {
     fn body(&self) -> tessera_codegen::ir::Body {
         let (width, taps) = (self.width as u32, self.taps as u32);
         let (dilation, dynamic) = (self.dilation as u32, u32::from(self.dynamic));
+        let post = u32::from(self.post);
         match self.span {
-            true => causal_conv_span_ir(width, taps, dilation, dynamic, self.w_form),
-            false => causal_conv_rows_ir(width, taps, dilation, dynamic, self.w_form),
+            true => causal_conv_span_ir(width, taps, dilation, dynamic, post, self.w_form),
+            false => causal_conv_rows_ir(width, taps, dilation, dynamic, post, self.w_form),
         }
     }
 }
@@ -357,18 +389,36 @@ fn rows_accepts(k: &ConvRows, input: usize, form: &dyn Stored) -> bool {
 
 fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {
     let jobs = k.seqs * k.width;
-    let mut launch = Launch::plain(step, &[jobs], Shape::Line(jobs));
-    let at = launch.args.len() - 1;
-    launch.args.insert(at, k.keeping.keep(step));
-    launch.args.push(Arg::size(k.keeping.rows(k.rows)));
+    let rows = k.keeping.rows(k.rows);
+    let res = if k.post == 2 {
+        step.read(4)
+    } else {
+        step.read(0)
+    };
+    let mut launch = Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            res,
+            step.read(step.reads.len() - 1),
+            step.out(),
+            k.keeping.keep(step),
+            Arg::value(&k.scale),
+            Arg::count(jobs),
+            Arg::size(rows),
+        ],
+        shape: Shape::Line(jobs),
+    };
     if !k.span {
         return vec![launch];
     }
     // Every output first: the state launch may overwrite its reads.
-    let all = k.rows.most() * k.width;
+    let all = rows.times(k.width);
     let mut outputs = launch.clone();
-    outputs.args[at + 1] = Arg::count(all);
-    outputs.shape = Shape::Line(all);
+    outputs.args[9] = Arg::size(all);
+    outputs.shape = Shape::line(all);
     outputs.args.push(Arg::count(0));
     launch.args.push(Arg::count(1));
     vec![outputs, launch]
@@ -378,16 +428,91 @@ fn rows_commit(k: &ConvRows) -> Option<KernelRef> {
     k.keeping.twin(|keeping| ConvRows { keeping, ..*k })
 }
 
-/// Long launches: every row and channel at once.
-fn propose_span(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let Term::Op(Op::Conv(c)) = tree.node(at).term else {
+/// A fused conv site: node, post mode, scale, residual.
+struct Site {
+    conv: T,
+    post: u8,
+    scale: f32,
+    res: Option<T>,
+}
+
+/// Unpacks `(x + conv(x)) * scale` on a stateful conv.
+fn scaled_conv(tree: &Tree, at: T) -> Option<(T, f32)> {
+    let node = tree.node(at);
+    let Term::Stage(Stage::Scale(scale)) = node.term else {
         return None;
     };
-    c.state?;
-    let rows = tree.node(tree.node(at).args[0]).extents[0].most();
-    if rows < SPAN_ROWS {
+    if node.form.name() != "f32" {
         return None;
     }
+    let add = node.args[0];
+    if tree.node(add).form.name() != "f32" {
+        return None;
+    }
+    let [left, right] = *tree.inner(add, &Term::Stage(Stage::Add))? else {
+        return None;
+    };
+    let pair = [(left, right), (right, left)];
+    for (x, cid) in pair {
+        let Term::Op(Op::Conv(c)) = tree.node(cid).term else {
+            continue;
+        };
+        if c.state.is_some() && tree.node(cid).args.first() == Some(&x) {
+            return Some((cid, scale));
+        }
+    }
+    None
+}
+
+/// Matches plain conv, scaled skip conv, or residual add.
+fn match_site(tree: &Tree, at: T) -> Option<Site> {
+    let node = tree.node(at);
+    if matches!(node.term, Term::Op(Op::Conv(_))) {
+        return Some(Site {
+            conv: at,
+            post: 0,
+            scale: 1.0,
+            res: None,
+        });
+    }
+    if let Some((conv, scale)) = scaled_conv(tree, at) {
+        return Some(Site {
+            conv,
+            post: 1,
+            scale,
+            res: None,
+        });
+    }
+    if node.term != Term::Stage(Stage::Add) || node.form.name() != "f32" {
+        return None;
+    }
+    let [left, right] = node.args[..] else {
+        return None;
+    };
+    for (res, inner) in [(left, right), (right, left)] {
+        if tree.root(inner) {
+            continue;
+        }
+        let rn = tree.node(res);
+        if rn.form.name() != "f32" || rn.shape != node.shape || rn.extents != node.extents {
+            continue;
+        }
+        if let Some((conv, scale)) = scaled_conv(tree, inner)
+            && res != conv
+        {
+            return Some(Site {
+                conv,
+                post: 2,
+                scale,
+                res: Some(res),
+            });
+        }
+    }
+    None
+}
+
+/// Long launches: every row and channel at once.
+fn propose_span(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     rows_drafts(tree, at, true)
 }
 
@@ -397,7 +522,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 /// The filter at `at`. A span reads rows in parallel.
 fn rows_drafts(tree: &Tree, at: T, span: bool) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
+    let site = match_site(tree, at)?;
+    let node = tree.node(site.conv);
     let Term::Op(Op::Conv(c)) = node.term else {
         return None;
     };
@@ -407,6 +533,12 @@ fn rows_drafts(tree: &Tree, at: T, span: bool) -> Option<Vec<Draft>> {
             return None;
         };
         let rows = tree.node(x).extents[0];
+        if span && rows.most() < SPAN_ROWS {
+            return None;
+        }
+        if site.post != 0 && (node.form.name() != "f32" || tree.node(x).form.name() != "f32") {
+            return None;
+        }
         let width = *node.shape.last()?;
         let taps = *tree.node(w).shape.last()?;
         let dynamic = tree.node(w).shape.len() > 2;
@@ -422,18 +554,26 @@ fn rows_drafts(tree: &Tree, at: T, span: bool) -> Option<Vec<Draft>> {
             taps,
             dilation,
             dynamic,
+            post: site.post,
+            scale: site.scale,
             keeping: Keeping::of(tree),
             span,
             w_form: plain(tree.node(w).form),
         };
-        let reads = [
+        let mut reads = vec![
             Read::Node(x),
             Read::Node(w),
             Read::Node(slots),
             Read::Node(positions),
-            Read::Kept(idx),
         ];
+        if let Some(res) = site.res {
+            reads.push(Read::Node(res));
+        }
+        reads.push(Read::Kept(idx));
         return Some(vec![Draft::new(conv, reads, rows.most() * width)]);
+    }
+    if span || site.post != 0 {
+        return None;
     }
     let [x, w] = node.args[..] else {
         return None;
