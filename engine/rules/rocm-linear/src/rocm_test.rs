@@ -178,6 +178,7 @@ fn rocm_sources_list_entries() {
         assert!(moe.contains(entry), "missing {entry}");
     }
     for bm in [16, 32, 64] {
+        assert!(moe.contains(&format!("rocm_pick_prep{bm}")));
         for kind in ["pmcgx", "gen"] {
             assert!(moe.contains(&format!("rocm_pick_pf{bm}_{kind}")));
         }
