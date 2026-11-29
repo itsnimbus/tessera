@@ -235,6 +235,10 @@ impl Api for Runtime {
         self.check(code, "hipModuleLaunchKernel")
     }
 
+    fn before_replay(&self, own: &Own) -> Result<(), Error> {
+        own.e4m3.sync_prep(self)
+    }
+
     fn launch_with(
         &self,
         own: &Own,

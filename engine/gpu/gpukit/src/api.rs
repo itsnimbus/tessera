@@ -171,6 +171,10 @@ pub trait Api: Sync + Sized + 'static {
     fn instantiate(&self, graph: Handle) -> Result<Handle, Error>;
     /// Runs a graph on the default stream.
     fn replay(&self, exec: Handle) -> Result<(), Error>;
+    /// Runs before a graph replays to drain prep work.
+    fn before_replay(&self, _own: &Self::Own) -> Result<(), Error> {
+        Ok(())
+    }
     fn destroy(&self, kind: Kind, handle: Handle);
     fn load(&self, image: &[u8]) -> Result<Handle, Error>;
     fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error>;
@@ -592,6 +596,7 @@ impl<A: Api> Context<A> {
     /// Runs a captured graph on the default stream, after copies.
     pub fn replay(&self, graph: &Graph<A>) -> Result<(), Error> {
         self.set_current()?;
+        self.0.api.before_replay(&self.0.own)?;
         self.0.api.replay(graph.exec)
     }
 

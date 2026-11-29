@@ -487,7 +487,7 @@ fn rocm_rdna3_selection() {
         for (m, want) in [
             (1u64, "rocm_picked_trellis"),
             (4, "rocm_picked_trellis"),
-            (64, "rocm_picked_pf"),
+            (128, "rocm_picked_pf"),
             (256, "rocm_picked_pf"),
             (600, "rocm_picked_pf"),
         ] {

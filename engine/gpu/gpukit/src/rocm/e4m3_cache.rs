@@ -13,13 +13,11 @@ const TRELLIS_PAGED: u32 = 0x8000_0000;
 const MAX_RESERVE: u64 = 12 << 30;
 const RETRY_FREE_MIN: usize = 16 << 20;
 
-/// Maps `rocm_pick_pf*_pmcgx` entry names to cache slot indices.
+/// Maps compute-bound `rocm_pick_pf{64,128}_pmcgx` entries to cache slots.
 fn pf_slot(name: &str) -> Option<usize> {
     match name {
-        "rocm_pick_pf16_pmcgx" => Some(0),
-        "rocm_pick_pf32_pmcgx" => Some(1),
-        "rocm_pick_pf64_pmcgx" => Some(2),
-        "rocm_pick_pf128_pmcgx" => Some(3),
+        "rocm_pick_pf64_pmcgx" => Some(0),
+        "rocm_pick_pf128_pmcgx" => Some(1),
         _ => None,
     }
 }
@@ -42,7 +40,7 @@ struct CachedBuf {
 #[derive(Clone, Copy)]
 struct ModuleFns {
     decode: Handle,
-    pf: [Handle; 4],
+    pf: [Handle; 2],
 }
 
 // Handles run only under the cache mutex and context.
@@ -55,6 +53,7 @@ pub(crate) struct E4m3Cache {
 
 struct State {
     prep_stream: usize,
+    prep_dirty: bool,
     allocs: HashMap<u64, usize>,
     pinned: HashMap<u64, (u64, usize)>,
     modules: HashMap<usize, Option<ModuleFns>>,
@@ -66,6 +65,7 @@ impl Default for E4m3Cache {
         Self {
             inner: Mutex::new(State {
                 prep_stream: 0,
+                prep_dirty: false,
                 allocs: HashMap::new(),
                 pinned: HashMap::new(),
                 modules: HashMap::new(),
@@ -123,6 +123,10 @@ impl State {
                 drop_keys.push(key);
             }
         }
+        if !drop_keys.is_empty() && self.prep_dirty && self.prep_stream != 0 {
+            let _ = api.wait(self.prep_stream as Handle);
+            self.prep_dirty = false;
+        }
         for key in drop_keys {
             if let Some(Some(buf)) = self.entries.remove(&key) {
                 api.free(buf.ptr);
@@ -137,19 +141,29 @@ impl State {
         Ok(self.prep_stream as Handle)
     }
 
+    /// Reads header flags directly from pinned host memory when mapped.
+    fn pinned_flags(&self, ptr: u64) -> Option<u32> {
+        for (&host, &(dev, size)) in &self.pinned {
+            let end = dev.saturating_add(size as u64);
+            if ptr >= dev && ptr.saturating_add(12) <= end {
+                let addr = (host + (ptr - dev) + 8) as *const u32;
+                return Some(unsafe { std::ptr::read_unaligned(addr) });
+            }
+        }
+        None
+    }
+
     fn resolve_fns(&mut self, api: &Runtime, module: Handle) -> Option<ModuleFns> {
         let key = module as usize;
         if let Some(&cached) = self.modules.get(&key) {
             return cached;
         }
-        const NAMES: [&CStr; 5] = [
+        const NAMES: [&CStr; 3] = [
             c"rocm_decode_e4m3",
-            c"rocm_pick_pf16_e4m3",
-            c"rocm_pick_pf32_e4m3",
             c"rocm_pick_pf64_e4m3",
             c"rocm_pick_pf128_e4m3",
         ];
-        let mut handles = [std::ptr::null_mut(); 5];
+        let mut handles = [std::ptr::null_mut(); 3];
         for (i, name) in NAMES.iter().enumerate() {
             let Ok(h) = api.function(module, name) else {
                 self.modules.insert(key, None);
@@ -159,7 +173,7 @@ impl State {
         }
         let fns = ModuleFns {
             decode: handles[0],
-            pf: [handles[1], handles[2], handles[3], handles[4]],
+            pf: [handles[1], handles[2]],
         };
         self.modules.insert(key, Some(fns));
         Some(fns)
@@ -213,6 +227,10 @@ impl E4m3Cache {
 
     pub(crate) fn close(&self, api: &Runtime) {
         if let Ok(mut s) = self.inner.lock() {
+            if s.prep_dirty && s.prep_stream != 0 {
+                let _ = api.wait(s.prep_stream as Handle);
+                s.prep_dirty = false;
+            }
             for (_, val) in s.entries.drain() {
                 if let Some(buf) = val {
                     api.free(buf.ptr);
@@ -223,6 +241,19 @@ impl E4m3Cache {
                 s.prep_stream = 0;
             }
         }
+    }
+
+    /// Drains async decode kernels before graph replay or use.
+    pub(crate) fn sync_prep(&self, api: &Runtime) -> Result<(), Error> {
+        let stream = {
+            let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.prep_dirty || s.prep_stream == 0 {
+                return Ok(());
+            }
+            s.prep_dirty = false;
+            s.prep_stream as Handle
+        };
+        api.wait(stream)
     }
 
     /// Launches the cached E4M3 prefill kernel when available.
@@ -267,10 +298,15 @@ impl E4m3Cache {
                 }
             } else {
                 let stream = s.prep_stream(api)?;
-                let mut hdr = [0u8; 12];
-                api.download_async(w_ptr, &mut hdr, stream)?;
-                api.wait(stream)?;
-                let flags = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                let flags = match s.pinned_flags(w_ptr) {
+                    Some(f) => f,
+                    None => {
+                        let mut hdr = [0u8; 12];
+                        api.download_async(w_ptr, &mut hdr, stream)?;
+                        api.wait(stream)?;
+                        u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]])
+                    }
+                };
                 if (flags & TRELLIS_PAGED) != 0 {
                     s.entries.insert(key, None);
                     return Ok(false);
@@ -303,26 +339,29 @@ impl E4m3Cache {
                     .u32(count)
                     .u32(bits);
                 let mut params = dec_args.pointers();
-                let res = api
-                    .launch(&Call {
-                        kernel: fns.decode,
-                        grid: [n / 128, count, 1],
-                        block: [256, 1, 1],
-                        shared_bytes: 0,
-                        stream,
-                        params: params.as_mut_ptr(),
-                    })
-                    .and_then(|()| api.wait(stream));
+                let res = api.launch(&Call {
+                    kernel: fns.decode,
+                    grid: [n / 128, count, 1],
+                    block: [256, 1, 1],
+                    shared_bytes: 0,
+                    stream,
+                    params: params.as_mut_ptr(),
+                });
                 if let Err(e) = res {
                     api.free(ptr);
                     return Err(e);
                 }
+                s.prep_dirty = true;
                 let raw_end = key.w_ptr.saturating_add(trellis_max_bytes(key));
                 let w_end = s.owner_end(key.w_ptr).map_or(raw_end, |e| raw_end.min(e));
                 s.entries.insert(key, Some(CachedBuf { ptr, w_end }));
                 (fns.pf[slot], ptr)
             }
         };
+        // Non-captured launches run immediately and must wait on prep.
+        if Runtime::capturing().with(std::cell::Cell::get).is_null() {
+            self.sync_prep(api)?;
+        }
         let prev = args.set_ptr_at(1, e4m3_ptr).expect("weight arg");
         let mut params = args.pointers();
         let res = api.launch(&Call {

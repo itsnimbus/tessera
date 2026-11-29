@@ -471,7 +471,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bm: 0,
         ks: 1,
     };
-    if site.count <= MAX_GROUP_EXPERTS && site.rows >= 64 && site.rows >= site.count * 4 {
+    if site.count <= MAX_GROUP_EXPERTS && site.rows >= 64 && site.rows >= site.count * 6 {
         let bm = if site.rows > site.count * 48 {
             128
         } else if site.rows > site.count * 24 {
