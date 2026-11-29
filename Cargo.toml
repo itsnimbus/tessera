@@ -54,6 +54,7 @@ tessera-cpu = { path = "engine/rules/cpu" }
 tessera-device = { path = "engine/rules/device" }
 tessera-device-grid = { path = "engine/rules/device-grid" }
 tessera-device-linear = { path = "engine/rules/device-linear" }
+tessera-rocm-linear = { path = "engine/rules/rocm-linear" }
 tessera-device-rules = { path = "engine/rules/device-rules" }
 tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }

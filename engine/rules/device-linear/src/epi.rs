@@ -50,7 +50,7 @@ pub(crate) fn weight_io_accepts(
     }
 }
 
-pub(crate) fn weight_x_accepts(
+pub fn weight_x_accepts(
     input: usize,
     x_bf16: bool,
     expected: &dyn Stored,
@@ -60,17 +60,17 @@ pub(crate) fn weight_x_accepts(
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Epi {
-    pub(crate) mode: u32,
-    pub(crate) other: Option<T>,
-    pub(crate) bias2: Option<T>,
-    pub(crate) y_bf16: bool,
-    pub(crate) o_bf16: bool,
-    pub(crate) y_mx8: bool,
-    pub(crate) o_mx8: bool,
+pub struct Epi {
+    pub mode: u32,
+    pub other: Option<T>,
+    pub bias2: Option<T>,
+    pub y_bf16: bool,
+    pub o_bf16: bool,
+    pub y_mx8: bool,
+    pub o_mx8: bool,
 }
 
-pub(crate) trait MmDims {
+pub trait MmDims {
     fn dims(&self) -> (usize, usize);
 }
 
@@ -90,7 +90,7 @@ pub(crate) fn is_io(form: &dyn Stored, allow_bf16_io: bool) -> bool {
     is_io_with(form, allow_bf16_io, false)
 }
 
-pub(crate) fn pick_divisor(chunks: usize, want: usize, cap: usize) -> usize {
+pub fn pick_divisor(chunks: usize, want: usize, cap: usize) -> usize {
     for d in want..=cap {
         if chunks.is_multiple_of(d) {
             return d;
@@ -114,11 +114,11 @@ pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize) -> usize {
     pick_divisor(chunks, want, cap)
 }
 
-pub(crate) fn has_other(mode: u32) -> bool {
+pub fn has_other(mode: u32) -> bool {
     matches!(mode & 15, 1..=4 | 6..=8)
 }
 
-pub(crate) fn has_bias2(mode: u32) -> bool {
+pub fn has_bias2(mode: u32) -> bool {
     (mode & 15) == 8
 }
 
@@ -126,7 +126,7 @@ pub(crate) fn is_bias_bf16(mode: u32) -> bool {
     (mode & 16) != 0
 }
 
-pub(crate) fn rocm_o_bf16(mode: u32) -> bool {
+pub fn rocm_o_bf16(mode: u32) -> bool {
     matches!(mode & 15, 2 | 6 | 7) && is_bias_bf16(mode)
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn epi_args(
     (other, bias)
 }
 
-pub(crate) fn epi_accepts(
+pub fn epi_accepts(
     mode: u32,
     input: usize,
     other_at: usize,
@@ -167,7 +167,7 @@ pub(crate) fn epi_accepts(
     form.name() == "f32"
 }
 
-pub(crate) fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: usize, n: usize) {
+pub fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: usize, n: usize) {
     let base = mode & 15;
     let o_elem = if o_bf16 { 2 } else { 4 };
     if matches!(base, 1 | 3 | 4 | 8) {
@@ -182,19 +182,19 @@ pub(crate) fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: u
     }
 }
 
-pub(crate) struct MatmulBase {
-    pub(crate) x: T,
-    pub(crate) w: T,
-    pub(crate) m: usize,
-    pub(crate) n: usize,
-    pub(crate) k: usize,
-    pub(crate) x_bf16: bool,
-    pub(crate) x_mx8: bool,
-    pub(crate) form: &'static dyn Stored,
+pub struct MatmulBase {
+    pub x: T,
+    pub w: T,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub x_bf16: bool,
+    pub x_mx8: bool,
+    pub form: &'static dyn Stored,
 }
 
 /// Checks common 2D multi-row matmul preconditions.
-pub(crate) fn check_mm_base(
+pub fn check_mm_base(
     tree: &Tree,
     mat: T,
     allow_bf16_io: bool,
@@ -523,7 +523,7 @@ pub(crate) fn match_cuda_site<S: MmDims>(
     match_epi_with(tree, at, pick, true)
 }
 
-pub(crate) fn match_epi_site<S: MmDims>(
+pub fn match_epi_site<S: MmDims>(
     tree: &Tree,
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
@@ -531,7 +531,7 @@ pub(crate) fn match_epi_site<S: MmDims>(
     match_epi_with(tree, at, pick, false)
 }
 
-pub(crate) fn gemv_load_for(
+pub fn gemv_load_for(
     form: &dyn Stored,
     [n, k]: [usize; 2],
     [groups, group]: [usize; 2],
@@ -551,7 +551,7 @@ pub(crate) fn gemv_load_for(
     })
 }
 
-pub(crate) fn gemv_launch(
+pub fn gemv_launch(
     shape: Shape,
     n: usize,
     k: usize,
@@ -595,9 +595,9 @@ pub(crate) fn gemv_epilogue(tree: &Tree, mut at: T) -> Option<(T, u32, f32, f32)
     (mode == 0 || !tree.root(at)).then_some((at, mode, a, b))
 }
 
-pub(crate) type GemvCheck = fn(&Tree, T, u32, f32, f32) -> Option<Result<Vec<Draft>, String>>;
+pub type GemvCheck = fn(&Tree, T, u32, f32, f32) -> Option<Result<Vec<Draft>, String>>;
 
-pub(crate) fn gemv_propose(tree: &Tree, at: T, check: GemvCheck) -> Option<Vec<Draft>> {
+pub fn gemv_propose(tree: &Tree, at: T, check: GemvCheck) -> Option<Vec<Draft>> {
     if tree.node(at).form.name() != "f32" {
         return None;
     }

@@ -1,10 +1,10 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
 use super::epi::{Epi, is_io, match_cuda_site, match_epi_site};
-use super::rocm_trellis;
 use super::{
     BLOCK, THREADS, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_module, cuda_pre_ks,
-    dense_pick, dtr_needs, dtr_pre_tile, f32_only, prefill_dtr_defs, rocm_needs, x_accepts,
+    dense_pick, dtr_needs, dtr_pre_tile, f32_only, prefill_dtr_defs, rocm_dense_pick, rocm_needs,
+    rocm_pre_ks, rocm_pre_tile, x_accepts,
 };
 use std::sync::OnceLock;
 use tessera_device::{Backend, flatten_for};
@@ -196,11 +196,11 @@ fn prep_fused_launches(p: &TrellisPrepFused, step: &Step) -> Vec<Launch> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PrepCfg {
-    pub(crate) mx8: bool,
-    pub(crate) rocm: bool,
-    pub(crate) prep_blk: Option<u32>,
-    pub(crate) red_blk: Option<u32>,
+pub struct PrepCfg {
+    pub mx8: bool,
+    pub rocm_src: Option<&'static str>,
+    pub prep_blk: Option<u32>,
+    pub red_blk: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -340,11 +340,15 @@ fn build_fused_prep(
         (ns.eps, ns.x_bf16)
     } else {
         reads.push(Read::Node(h));
-        (0.0, !cfg.rocm && tree.node(h).form.name() == "bf16")
+        (
+            0.0,
+            cfg.rocm_src.is_none() && tree.node(h).form.name() == "bf16",
+        )
     };
     for &s in suhs {
         reads.push(Read::Node(s));
     }
+    let rocm = cfg.rocm_src.is_some();
     let kernel = TrellisPrepFused {
         m,
         k,
@@ -352,9 +356,9 @@ fn build_fused_prep(
         eps,
         flags,
         min_blocks: cfg.prep_blk,
-        mx8: !cfg.rocm && cfg.mx8,
+        mx8: !rocm && cfg.mx8,
         x_bf16,
-        rocm: cfg.rocm,
+        rocm,
     };
     Draft::new(kernel, reads, suhs.len() * pre_len(m, k))
 }
@@ -391,7 +395,7 @@ fn shared_prep_plan(
         }
     }
     let want_c = tree.compute_at(at);
-    let allow_bf16 = !cfg.rocm;
+    let allow_bf16 = cfg.rocm_src.is_none();
     let mut found = 0usize;
     let mut suhs = Vec::with_capacity(direct.len());
     for i in (h.0 + 1)..(tree.len() as u32) {
@@ -445,21 +449,22 @@ fn shared_prep_plan(
 fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
     let suh = d.turn.map(|[u, _]| u);
     let reads = [d.x].into_iter().chain(suh).map(Read::Node);
+    let rocm = cfg.rocm_src.is_some();
     let prep = TrellisPrep {
         m: d.m,
         k: d.k,
         min_blocks: cfg.prep_blk,
         turned: d.turned(),
-        mx8: !cfg.rocm && cfg.mx8,
-        x_bf16: !cfg.rocm && d.x_bf16,
-        rocm: cfg.rocm,
+        mx8: !rocm && cfg.mx8,
+        x_bf16: !rocm && d.x_bf16,
+        rocm_src: cfg.rocm_src,
     };
     Draft::new(prep, reads, pre_len(d.m, d.k))
 }
 
 fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize, rocm: bool) -> Result<usize, String> {
     if rocm {
-        return Ok(rocm_trellis::pre_tile(m, n));
+        return Ok(rocm_pre_tile(m, n));
     }
     let custom_large = tree.knobs.get(rule, "prefill_large_rows");
     let custom_groups = tree.knobs.get(rule, "prefill_min_groups");
@@ -518,17 +523,18 @@ fn append_trellis_drafts(
     } else {
         "trellis_mma"
     };
-    let tile = resolve_tile(tree, rule, m, n, cfg.rocm)?;
+    let rocm = cfg.rocm_src.is_some();
+    let tile = resolve_tile(tree, rule, m, n, rocm)?;
     let ks = if d.bits == 4 && d.book == 0 && turned {
-        if cfg.rocm {
-            rocm_trellis::rocm_pre_ks(m, n, k)
+        if rocm {
+            rocm_pre_ks(m, n, k)
         } else {
             cuda_pre_ks(tree, rule, m, n, k, tile)
         }
     } else {
         1
     };
-    let pre_blk = resolve_blk(tree, rule, tile, d, cfg.rocm);
+    let pre_blk = resolve_blk(tree, rule, tile, d, rocm);
     let svh = d.turn.map(|[_, v]| Read::Node(v));
     let out_len = if rot_out.is_some() {
         pre_len(m, n)
@@ -536,7 +542,7 @@ fn append_trellis_drafts(
         m * n
     };
     let slot_bits = xslot << 6;
-    let mx8 = !cfg.rocm && cfg.mx8;
+    let mx8 = !rocm && cfg.mx8;
     if ks > 1 {
         let mma_idx = drafts.len();
         let mma = TrellisPreMma {
@@ -550,7 +556,7 @@ fn append_trellis_drafts(
             book: d.book,
             turned,
             y_bf16: false,
-            rocm: cfg.rocm,
+            rocm_src: cfg.rocm_src,
             mx8,
             mode: slot_bits,
             o_bf16: false,
@@ -569,7 +575,7 @@ fn append_trellis_drafts(
             min_blocks: cfg.red_blk,
             y_bf16: rot_out.is_none() && epi.y_bf16,
             o_bf16: epi.o_bf16,
-            rocm: cfg.rocm,
+            rocm_src: cfg.rocm_src,
         };
         let r_reads = [Read::Draft(mma_idx)]
             .into_iter()
@@ -599,7 +605,7 @@ fn append_trellis_drafts(
         book: d.book,
         turned,
         y_bf16: rot_out.is_none() && epi.y_bf16,
-        rocm: cfg.rocm,
+        rocm_src: cfg.rocm_src,
         mx8,
         mode: epi.mode | slot_bits,
         o_bf16: epi.o_bf16,
@@ -621,12 +627,9 @@ fn try_fuse_chain(
     if tree.root(d.x) || tree.compute_at(d.x) != tree.compute_at(at) {
         return None;
     }
-    let pick = if cfg.rocm {
-        rocm_trellis::dense_pick
-    } else {
-        dense_pick
-    };
-    let (p, p_epi) = if cfg.rocm {
+    let rocm = cfg.rocm_src.is_some();
+    let pick = if rocm { rocm_dense_pick } else { dense_pick };
+    let (p, p_epi) = if rocm {
         match_epi_site(tree, d.x, pick)?
     } else {
         match_cuda_site(tree, d.x, pick)?
@@ -740,7 +743,7 @@ fn try_fuse_chain(
     Some(Ok(drafts))
 }
 
-pub(crate) fn plan_trellis_pre(
+pub fn plan_trellis_pre(
     tree: &Tree,
     at: T,
     d: &Dense,

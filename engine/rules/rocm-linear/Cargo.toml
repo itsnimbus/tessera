@@ -1,0 +1,26 @@
+[package]
+name = "tessera-rocm-linear"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "ROCm linear matmul, trellis MMA, and MoE lowering rules"
+
+[features]
+default = []
+rocm = ["tessera-device/rocm"]
+
+[dependencies]
+tessera-device = { workspace = true }
+tessera-device-linear = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-linear = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-mem = { workspace = true }
+
+[dev-dependencies]
+tessera-gpukit = { workspace = true }
+tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-run = { workspace = true }
+tessera-testkit = { workspace = true }

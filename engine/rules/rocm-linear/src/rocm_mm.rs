@@ -1,33 +1,19 @@
 //! RDNA 3/3.5 ROCm GEMV and WMMA GEMM rules.
 
-use super::epi::{
+use std::sync::OnceLock;
+use tessera_device::{Backend, f32_only, flatten_for, rocm_rule};
+use tessera_device_linear::epi::{
     MatmulBase, MmDims, check_mm_base, epi_accepts, gemv_launch, gemv_load_for, gemv_propose,
     has_bias2, has_other, match_epi_site, pick_divisor, push_epi_reads, rocm_o_bf16,
 };
-use super::mm::mm_draft;
-use super::{ROCM_LACKS, THREADS, WARPS, f32_only, rocm_rule, weight_x_accepts};
-use std::sync::OnceLock;
-use tessera_device::{Backend, flatten_for};
+use tessera_device_linear::mm::mm_draft;
+use tessera_device_linear::{THREADS, WARPS, rocm_needs, weight_x_accepts};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
-};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree};
 
 const ROCM_LINEAR: &str = include_str!("rocm_linear.cu");
 const MM_THREADS: usize = 128;
-
-pub(crate) fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes,
-        group_threads,
-        compiler: true,
-        tile,
-        lacks: ROCM_LACKS,
-        ..Needs::default()
-    }
-}
 
 pub(crate) fn rocm_linear_source() -> &'static str {
     static ROCM: OnceLock<&'static str> = OnceLock::new();
@@ -493,7 +479,7 @@ impl RocmSite {
             self.ks,
             mode,
             [other, bias2],
-            true,
+            Some(rocm_linear_source()),
         )
     }
 }

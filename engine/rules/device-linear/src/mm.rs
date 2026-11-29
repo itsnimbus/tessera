@@ -471,15 +471,15 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
 /// Deterministic split-K reduction and matmul epilogue.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.rocm { "rocm_mm_reduce" } else { "fast_mm_reduce" },
+    name = if self.rocm_src.is_some() { "rocm_mm_reduce" } else { "fast_mm_reduce" },
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
     accepts = mm_red_accepts,
     emits = mm_red_emits,
-    needs = mm_red_needs(self.rocm),
+    needs = mm_red_needs(self.rocm_src.is_some()),
     order = Order::PerConfig,
-    source = if self.rocm {
-        tessera_lower::Source::rocm(super::rocm_mm::rocm_linear_source(), "rocm_mm_reduce")
+    source = if let Some(src) = self.rocm_src {
+        tessera_lower::Source::rocm(src, "rocm_mm_reduce")
     } else {
         cuda_source_with(
             "tessera_mm_reduce",
@@ -494,7 +494,14 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
     launches = mm_red_launches,
     load = mm_red_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.ks, self.mode, self.rocm, self.min_blocks, self.y_bf16, self.o_bf16,
+        self.m,
+        self.n,
+        self.ks,
+        self.mode,
+        self.rocm_src.is_some(),
+        self.min_blocks,
+        self.y_bf16,
+        self.o_bf16,
     )),
     unproven,
 )]
@@ -503,7 +510,7 @@ struct FastMmReduce {
     n: usize,
     ks: usize,
     mode: u32,
-    rocm: bool,
+    rocm_src: Option<&'static str>,
     min_blocks: Option<u32>,
     y_bf16: bool,
     o_bf16: bool,
@@ -578,14 +585,14 @@ fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-pub(super) fn mm_draft<K: Kernel + 'static>(
+pub fn mm_draft<K: Kernel + 'static>(
     mm: K,
     [m, n]: [usize; 2],
     [x, w]: [T; 2],
     ks: usize,
     mode: u32,
     [other, bias2]: [Option<T>; 2],
-    rocm: bool,
+    rocm_src: Option<&'static str>,
 ) -> Vec<Draft> {
     if ks > 1 {
         let red = FastMmReduce {
@@ -593,10 +600,10 @@ pub(super) fn mm_draft<K: Kernel + 'static>(
             n,
             ks,
             mode,
-            rocm,
+            rocm_src,
             min_blocks: None,
             y_bf16: false,
-            o_bf16: rocm && rocm_o_bf16(mode),
+            o_bf16: rocm_src.is_some() && rocm_o_bf16(mode),
         };
         let red_reads = [Read::Draft(0)]
             .into_iter()
@@ -656,7 +663,7 @@ impl MmSite {
             n: self.n,
             ks: self.ks,
             mode: epi.mode,
-            rocm: false,
+            rocm_src: None,
             min_blocks: self.reduce_min_blocks,
             y_bf16: epi.y_bf16,
             o_bf16: epi.o_bf16,

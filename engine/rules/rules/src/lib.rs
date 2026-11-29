@@ -9,3 +9,4 @@ use tessera_linear as _;
 use tessera_metal_attention as _;
 use tessera_metal_kernels as _;
 use tessera_metal_linear as _;
+use tessera_rocm_linear as _;

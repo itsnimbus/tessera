@@ -1,13 +1,12 @@
-use crate::device_test::{push_node, with_stage};
-use crate::moe::rocm_moe_source;
 use crate::rocm_mm::rocm_linear_source;
+use crate::rocm_moe::rocm_moe_source;
 use crate::rocm_trellis::rocm_trellis_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, F16, Graph, Op, Output, PathSeg, Port, Role, Row,
-    Select, Shape, Stage, TensorType, View,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, F16, Graph, Node, NodeId, Op, Output, PathSeg,
+    Port, Role, Row, Select, Shape, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
@@ -19,6 +18,42 @@ use tessera_run::open;
 use tessera_run::testing::runs;
 use tessera_testkit::graphs::{linear, turned};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+
+fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
+    let id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op,
+        args,
+        ty,
+        numerics: None,
+    });
+    id
+}
+
+fn chain_stage(base: &Graph, stages: &[(Stage, Option<TensorType>)]) -> Graph {
+    let mut g = base.clone();
+    let mut cur = g.entries[0].outputs[0].node;
+    let ty = g.nodes[cur.0 as usize].ty.clone();
+    for (stage, extra_ty) in stages {
+        let mut args = vec![cur];
+        if let Some(ety) = extra_ty {
+            let port = g.entries[0].inputs.len() as u32;
+            args.push(push_node(
+                &mut g,
+                Op::Input { entry: 0, port },
+                Vec::new(),
+                ety.clone(),
+            ));
+            g.entries[0].inputs.push(Port {
+                role: Role::Logits,
+                ty: ety.clone(),
+            });
+        }
+        cur = push_node(&mut g, Op::Row(Row(vec![stage.clone()])), args, ty.clone());
+    }
+    g.entries[0].outputs[0].node = cur;
+    g
+}
 
 fn rdna3_platform() -> Platform {
     Platform::new(Asked {
@@ -62,39 +97,27 @@ fn epi_graphs(base: &Graph, with_bias: bool, with_swiglu: bool) -> Vec<(Graph, b
         .ty
         .clone();
     let mut out = Vec::new();
+    let biased = with_bias_weight(base.clone(), "b");
     if with_bias {
-        out.push((with_bias_weight(base.clone(), "b"), false));
+        out.push((biased.clone(), false));
     }
     out.push((
-        with_stage(
-            with_bias_weight(base.clone(), "b"),
-            Stage::Act(Act::GeluTanh),
-            None,
-        ),
+        chain_stage(&biased, &[(Stage::Act(Act::GeluTanh), None)]),
         false,
     ));
     out.push((
-        with_stage(
-            with_bias_weight(base.clone(), "b"),
-            Stage::Act(Act::Gelu),
-            None,
-        ),
+        chain_stage(&biased, &[(Stage::Act(Act::Gelu), None)]),
         false,
     ));
     out.push((
-        with_stage(
-            with_bias_weight(base.clone(), "b"),
-            Stage::Add,
-            Some(out_ty.clone()),
-        ),
+        chain_stage(&biased, &[(Stage::Add, Some(out_ty.clone()))]),
         true,
     ));
     if with_swiglu {
         out.push((
-            with_stage(
-                with_stage(base.clone(), Stage::Act(Act::Silu), None),
-                Stage::Mul,
-                Some(out_ty),
+            chain_stage(
+                base,
+                &[(Stage::Act(Act::Silu), None), (Stage::Mul, Some(out_ty))],
             ),
             true,
         ));
@@ -166,15 +189,19 @@ fn rocm_sources_list_entries() {
 fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -> Graph {
     let [experts, top_k, inp, out] = dims;
     let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
-    let row = DimExpr::from(Rows);
-    let tk = DimExpr::Const(top_k);
-    let k_d = DimExpr::Const(inp);
-    let n_d = DimExpr::Const(out);
-    let x_ty = if repeat {
-        TensorType::new(vec![row.clone(), k_d.clone()], DType::F32)
+    let [row, tk, k_d, n_d, ex] = [
+        DimExpr::from(Rows),
+        DimExpr::Const(top_k),
+        DimExpr::Const(inp),
+        DimExpr::Const(out),
+        DimExpr::Const(experts),
+    ];
+    let f32_ty = |sh| TensorType::new(sh, DType::F32);
+    let x_ty = f32_ty(if repeat {
+        vec![row.clone(), k_d.clone()]
     } else {
-        TensorType::new(vec![row.clone(), tk.clone(), k_d.clone()], DType::F32)
-    };
+        vec![row.clone(), tk.clone(), k_d.clone()]
+    });
     let ids_ty = TensorType::new(vec![row.clone(), tk.clone()], DType::U32);
     let mut inputs = vec![
         Port {
@@ -188,19 +215,15 @@ fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -
     ];
     let x_in = push_node(&mut g, Op::Input { entry: 0, port: 0 }, Vec::new(), x_ty);
     let ids_in = push_node(&mut g, Op::Input { entry: 0, port: 1 }, Vec::new(), ids_ty);
+    let su_ty = f32_ty(vec![row.clone(), tk.clone(), k_d.clone()]);
+    let out_ty = f32_ty(vec![row.clone(), tk.clone(), n_d.clone()]);
     let x_exp = if repeat && turned {
+        let one = vec![row.clone(), DimExpr::Const(1), k_d.clone()];
         let rsh = push_node(
             &mut g,
-            Op::View(View::Reshape(Shape(vec![
-                row.clone(),
-                DimExpr::Const(1),
-                k_d.clone(),
-            ]))),
+            Op::View(View::Reshape(Shape(one.clone()))),
             vec![x_in],
-            TensorType::new(
-                vec![row.clone(), DimExpr::Const(1), k_d.clone()],
-                DType::F32,
-            ),
+            f32_ty(one),
         );
         push_node(
             &mut g,
@@ -209,58 +232,45 @@ fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -
                 to: tk.clone(),
             }),
             vec![rsh],
-            TensorType::new(vec![row.clone(), tk.clone(), k_d.clone()], DType::F32),
+            su_ty.clone(),
         )
     } else {
         x_in
     };
     let add_w = |g: &mut Graph, name: &str, shape: Vec<DimExpr>| {
         let id = g.weights.len() as u32;
-        let ty = TensorType::new(shape, DType::F32);
+        let ty = f32_ty(shape);
         g.weights.push(tessera_graph::Weight {
             path: vec![PathSeg::Field(name.into())],
             ty: ty.clone(),
         });
         push_node(g, Op::Weight(id), Vec::new(), ty)
     };
-    let ex = DimExpr::Const(experts);
+    let row_op = |g: &mut Graph, s: Stage, args: Vec<_>, ty: TensorType| {
+        push_node(g, Op::Row(Row(vec![s])), args, ty)
+    };
     let w = add_w(&mut g, "w", vec![ex.clone(), n_d.clone(), k_d.clone()]);
     let w_pick = push_node(
         &mut g,
         Op::Select(Select::Gather),
         vec![w, ids_in],
-        TensorType::new(
-            vec![row.clone(), tk.clone(), n_d.clone(), k_d.clone()],
-            DType::F32,
-        ),
+        f32_ty(vec![row, tk, n_d.clone(), k_d.clone()]),
     );
-    let out_ty = TensorType::new(vec![row.clone(), tk.clone(), n_d.clone()], DType::F32);
     let mut cur = if turned {
-        let su = add_w(&mut g, "su", vec![ex.clone(), k_d.clone()]);
+        let su = add_w(&mut g, "su", vec![ex.clone(), k_d]);
         let sv = add_w(&mut g, "sv", vec![ex, n_d.clone()]);
-        let su_ty = TensorType::new(vec![row.clone(), tk.clone(), k_d], DType::F32);
         let su_p = push_node(
             &mut g,
             Op::Select(Select::Gather),
             vec![su, ids_in],
             su_ty.clone(),
         );
-        let xs = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![x_exp, su_p],
-            su_ty.clone(),
-        );
-        let xr = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-            vec![xs],
-            su_ty,
-        );
+        let xs = row_op(&mut g, Stage::Mul, vec![x_exp, su_p], su_ty.clone());
+        let xr = row_op(&mut g, Stage::Hadamard { block: 128 }, vec![xs], su_ty);
         let mm = push_node(&mut g, Op::Matmul, vec![xr, w_pick], out_ty.clone());
-        let yr = push_node(
+        let yr = row_op(
             &mut g,
-            Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
+            Stage::Hadamard { block: 128 },
             vec![mm],
             out_ty.clone(),
         );
@@ -270,23 +280,13 @@ fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -
             vec![sv, ids_in],
             out_ty.clone(),
         );
-        push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![yr, sv_p],
-            out_ty.clone(),
-        )
+        row_op(&mut g, Stage::Mul, vec![yr, sv_p], out_ty.clone())
     } else {
         push_node(&mut g, Op::Matmul, vec![x_exp, w_pick], out_ty.clone())
     };
     if post == 1 {
         let s_out = add_w(&mut g, "signs_out", vec![n_d]);
-        cur = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![cur, s_out],
-            out_ty,
-        );
+        cur = row_op(&mut g, Stage::Mul, vec![cur, s_out], out_ty);
     } else if post == 2 {
         inputs.push(Port {
             role: Role::Logits,
@@ -298,18 +298,8 @@ fn picked_trellis_graph(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -
             Vec::new(),
             out_ty.clone(),
         );
-        let act = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-            vec![cur],
-            out_ty.clone(),
-        );
-        cur = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![act, extra],
-            out_ty,
-        );
+        let act = row_op(&mut g, Stage::Act(Act::Silu), vec![cur], out_ty.clone());
+        cur = row_op(&mut g, Stage::Mul, vec![act, extra], out_ty);
     }
     g.entries.push(Entry {
         kind: EntryKind::Forward,
@@ -418,8 +408,8 @@ fn rocm_rdna3_selection() {
         .on(rdna.clone())
         .pinned(Pins::all(BF16_FORM));
     let mut bf_sel = vec![
-        with_stage(base.clone(), Stage::Add, Some(bias_ty)),
-        with_stage(base.clone(), Stage::Add, Some(out_ty)),
+        chain_stage(&base, &[(Stage::Add, Some(bias_ty))]),
+        chain_stage(&base, &[(Stage::Add, Some(out_ty))]),
     ];
     bf_sel.extend(epi_graphs(&base, true, true).into_iter().map(|(g, _)| g));
     for g in bf_sel {

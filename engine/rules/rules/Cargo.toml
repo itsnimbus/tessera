@@ -16,3 +16,4 @@ tessera-linear = { workspace = true }
 tessera-metal-attention = { workspace = true }
 tessera-metal-kernels = { workspace = true }
 tessera-metal-linear = { workspace = true }
+tessera-rocm-linear = { workspace = true }
