@@ -23,6 +23,14 @@ fn max_pick_tiles(rows: usize, count: usize, bm: usize) -> usize {
     rows.min(rows / bm + count + 1)
 }
 
+fn max_pick_subtiles(rows: usize, count: usize) -> usize {
+    rows.min(rows / 16 + count)
+}
+
+fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
+    2 + 4 * max_pick_tiles(rows, count, bm) + rows
+}
+
 fn pick_ks(rows: usize, n: usize, k: usize, bm: usize) -> usize {
     let ibs = k / BLOCK;
     let groups = rows * (n / BLOCK);
@@ -62,10 +70,12 @@ fn rocm_entry(k: &RocmPickedTrellis) -> &'static str {
         (false, 4) => "rocm_pick_grp_gen",
         (true, 16) => "rocm_pick_pf16_pmcgx",
         (true, 32) => "rocm_pick_pf32_pmcgx",
-        (true, _) => "rocm_pick_pf64_pmcgx",
+        (true, 64) => "rocm_pick_pf64_pmcgx",
+        (true, _) => "rocm_pick_pf128_pmcgx",
         (false, 16) => "rocm_pick_pf16_gen",
         (false, 32) => "rocm_pick_pf32_gen",
-        (false, _) => "rocm_pick_pf64_gen",
+        (false, 64) => "rocm_pick_pf64_gen",
+        (false, _) => "rocm_pick_pf128_gen",
     }
 }
 
@@ -77,17 +87,7 @@ fn rocm_smem(bm: usize) -> usize {
     }
 }
 
-fn prep_entry(bm: usize) -> &'static str {
-    match bm {
-        16 => "rocm_pick_prep16",
-        32 => "rocm_pick_prep32",
-        _ => "rocm_pick_prep64",
-    }
-}
-
-fn prep_smem(bm: usize) -> usize {
-    256 * bm
-}
+const PREP_SMEM: usize = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -154,7 +154,7 @@ fn load(k: &RocmPickedTrellis, _: usize) -> Option<Load> {
         let mut r = vec![
             s.form.bytes(active * s.n * s.k) as f64,
             (4 * (s.rows / s.repeat) * s.k) as f64,
-            (4 * (1 + 3 * tiles + s.rows)) as f64,
+            (4 * meta_len(s.rows, s.count, k.bm)) as f64,
         ];
         if s.turned {
             r.push((4 * active * s.k) as f64);
@@ -168,7 +168,7 @@ fn load(k: &RocmPickedTrellis, _: usize) -> Option<Load> {
         let mut r = vec![
             s.form.bytes(s.count * passes * s.n * s.k) as f64,
             (2 * s.rows * s.k) as f64,
-            (4 * (1 + 3 * tiles + s.rows)) as f64,
+            (4 * meta_len(s.rows, s.count, k.bm)) as f64,
         ];
         if s.turned {
             r.push((4 * s.count * s.n) as f64);
@@ -319,7 +319,7 @@ fn reduce_launches(r: &RocmPickReduce, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-/// Pre-rotates grouped expert inputs into WMMA f16 layout.
+/// Pre-rotates active 16-row subtiles into packed WMMA f16 layout.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "rocm_picked_prep",
@@ -327,9 +327,9 @@ fn reduce_launches(r: &RocmPickReduce, step: &Step) -> Vec<Launch> {
     work = self.rows * self.k,
     accepts = prep_accepts,
     emits = f32_only,
-    needs = rocm_needs(prep_smem(self.bm), THREADS, false),
+    needs = rocm_needs(PREP_SMEM, THREADS, false),
     order = Order::PerConfig,
-    source = Source::rocm(rocm_moe_source(), prep_entry(self.bm)),
+    source = Source::rocm(rocm_moe_source(), "rocm_pick_prep"),
     launches = prep_launches,
     load = prep_load,
     load_key = tessera_lower::load_key((
@@ -360,7 +360,7 @@ fn prep_load(p: &RocmPickPrep, _: usize) -> Option<Load> {
     let tiles = max_pick_tiles(p.rows, p.count, p.bm);
     let mut reads = vec![
         (4 * (p.rows / p.repeat) * p.k) as f64,
-        (4 * (1 + 3 * tiles + p.rows)) as f64,
+        (4 * meta_len(p.rows, p.count, p.bm)) as f64,
     ];
     if p.turned {
         reads.push((4 * p.count * p.k) as f64);
@@ -368,11 +368,11 @@ fn prep_load(p: &RocmPickPrep, _: usize) -> Option<Load> {
     Some(Load {
         threads: (p.k / BLOCK) * tiles * THREADS,
         group: THREADS,
-        trips: (p.bm / 8) as f64,
+        trips: (p.bm / 16) as f64,
         reads,
         written: (2 * p.rows * p.k) as f64,
         flight: 512.0,
-        group_bytes: prep_smem(p.bm) as f64,
+        group_bytes: PREP_SMEM as f64,
         ..Load::default()
     })
 }
@@ -393,6 +393,7 @@ fn prep_launches(p: &RocmPickPrep, step: &Step) -> Vec<Launch> {
         Arg::count(p.k),
         Arg::count(p.count),
         Arg::count(p.repeat),
+        Arg::count(p.bm),
         Arg::count(usize::from(p.turned)),
     ];
     vec![Launch { args, shape }]
@@ -426,13 +427,12 @@ fn group_accepts(_: &RocmPickGroup, _: usize, form: &dyn Stored) -> bool {
 }
 
 fn group_load(g: &RocmPickGroup, _: usize) -> Option<Load> {
-    let tiles = max_pick_tiles(g.rows, g.count, g.bm);
     Some(Load {
         threads: THREADS,
         group: THREADS,
         trips: g.rows.div_ceil(THREADS) as f64,
         reads: vec![(4 * g.rows) as f64],
-        written: (4 * (1 + 3 * tiles + g.rows)) as f64,
+        written: (4 * meta_len(g.rows, g.count, g.bm)) as f64,
         flight: 64.0,
         group_bytes: GROUP_SMEM as f64,
         ..Load::default()
@@ -472,9 +472,18 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ks: 1,
     };
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= 64 && site.rows >= site.count * 2 {
-        let bm = if site.rows > site.count * 12 { 32 } else { 16 };
+        let bm = if site.rows > site.count * 48 {
+            128
+        } else if site.rows > site.count * 24 {
+            64
+        } else if site.rows > site.count * 10 {
+            32
+        } else {
+            16
+        };
         kernel.bm = bm;
-        let tiles = max_pick_tiles(site.rows, site.count, bm);
+        let mlen = meta_len(site.rows, site.count, bm);
+        let pre_len = max_pick_subtiles(site.rows, site.count) * 8 * site.k;
         let group = RocmPickGroup {
             rows: site.rows,
             count: site.count,
@@ -501,8 +510,8 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             pf_reads.push(Read::Node(reads[5]));
         }
         return Some(vec![
-            Draft::new(group, [Read::Node(reads[2])], 1 + 3 * tiles + site.rows),
-            Draft::new(prep, prep_reads, tiles * site.k * bm / 2),
+            Draft::new(group, [Read::Node(reads[2])], mlen),
+            Draft::new(prep, prep_reads, pre_len),
             Draft::new(kernel, pf_reads, site.rows * site.n),
         ]);
     }
@@ -521,7 +530,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let ks = pick_ks(site.rows, site.n, site.k, bm);
         kernel.bm = bm;
         kernel.ks = ks;
-        let tiles = max_pick_tiles(site.rows, site.count, bm);
+        let mlen = meta_len(site.rows, site.count, bm);
         let group = RocmPickGroup {
             rows: site.rows,
             count: site.count,
@@ -531,7 +540,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let mut grp_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
         grp_reads[2] = Read::Draft(0);
         let mut drafts = vec![
-            Draft::new(group, [Read::Node(reads[2])], 1 + 3 * tiles + site.rows),
+            Draft::new(group, [Read::Node(reads[2])], mlen),
             Draft::new(kernel, grp_reads, ks * site.rows * site.n),
         ];
         if ks > 1 {
