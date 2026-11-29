@@ -136,6 +136,10 @@ fn rocm_epi_selection() {
         (2304, 3072, 4, "rocm_mm_bf16_mv4", 768),
         (2304, 1024, 4, "rocm_mm_bf16_mv4", 256),
         (2304, 201024, 4, "rocm_mm_bf16_mv4", 12564),
+        (3072, 2304, 8, "rocm_mm_bf16_r16", 36),
+        (2304, 201024, 8, "rocm_mm_bf16_r16", 3141),
+        (3072, 2304, 32, "rocm_mm_bf16_r32", 36),
+        (2304, 201024, 32, "rocm_mm_bf16_r32", 3141),
     ] {
         let g = linear(&rows, k, n);
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
@@ -275,8 +279,12 @@ fn rocm_bf16_wmma_parity() {
     let rows = [Dim::bounded(Rows, 2048)];
     let mut rng = Noise(0xBF16_77AA);
     for (k, n, m, scale, gated) in [
-        (48usize, 100usize, 16usize, 1.0f32, false),
+        (40usize, 100usize, 8usize, 1.0f32, false),
+        (2304, 128, 8, 1.0, false),
+        (3072, 2304, 8, 1.0, true),
+        (48, 100, 16, 1.0, false),
         (2304, 128, 16, 1.0, false),
+        (3072, 2304, 32, 1.0, false),
         (256, 300, 47, 1.0, false),
         (2304, 128, 64, 1.0, false),
         (512, 512, 192, 1.0, false),

@@ -159,12 +159,15 @@ fn rocm_sources_list_entries() {
     for entry in ["rocm_gemv_int4", "rocm_gemv_mxfp8", "rocm_mm_reduce"] {
         assert!(lin.contains(entry), "missing {entry}");
     }
-    for m in [2, 3, 4, 8] {
+    for m in [2, 3, 4] {
         for s in ["", "_sk"] {
             assert!(lin.contains(&format!("rocm_mm_bf16_mv{m}{s}")));
         }
     }
-    for kind in ["bf16", "int4", "mxfp8"] {
+    for r in [16, 32, 64, 128] {
+        assert!(lin.contains(&format!("rocm_mm_bf16_r{r}")));
+    }
+    for kind in ["int4", "mxfp8"] {
         for r in [16, 64, 128] {
             assert!(lin.contains(&format!("rocm_mm_{kind}_r{r}")));
         }
@@ -374,16 +377,16 @@ fn rocm_rdna3_selection() {
         (2304, 201024, 4, "rocm_mm_bf16_mv"),
         (2304, 3072, 4, "rocm_mm_bf16_mv"),
         (3072, 2304, 4, "rocm_mm_bf16_mv"),
-        (2304, 3072, 8, "rocm_mm_bf16_mv"),
+        (2304, 3072, 8, "rocm_mm_bf16"),
         (3072, 2304, 2, "rocm_mm_bf16_mv"),
         (2304, 1024, 2, "rocm_mm_bf16_mv"),
         (64, 2304, 4, "rocm_mm_bf16_mv"),
         (40, 19, 3, "rocm_mm_bf16_mv"),
-        (2304, 1024, 8, "rocm_mm_bf16_mv"),
+        (2304, 1024, 8, "rocm_mm_bf16"),
         (4608, 64, 4, "rocm_mm_bf16_mv_sk"),
         (2304, 128, 4, "rocm_mm_bf16_mv_sk"),
         (2304, 384, 4, "rocm_mm_bf16_mv_sk"),
-        (2304, 128, 8, "rocm_mm_bf16_mv_sk"),
+        (2304, 128, 8, "rocm_mm_bf16_sk"),
     ] {
         let g = linear(&rows, k, n);
         for dev in [&dev_bf, &dev_bf_apu] {

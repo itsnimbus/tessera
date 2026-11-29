@@ -197,12 +197,18 @@ TESSERA_FN void load_x_tile(const float* x, _Float16 s_xh[BM][40],
     }
 }
 
-// Prefetches FP32 activations for one K=32 BF16 WMMA tile.
-template <u32 BM, u32 NT>
-TESSERA_FN void fetch_x_bf16(const float* x, float4 rx[BM / (NT / 8u)], u32 r0, u32 kb, u32 m,
-                             u32 k, u32 tid) {
-    constexpr u32 RSTEP = NT / 8u;
-    u32 tr = tid >> 3u, tc = (tid & 7u) << 2u;
+template <u32 BK>
+TESSERA_FN u32 bf16_swizzle(u32 idx) {
+    return (BK == 128u) ? ((idx & 7u) << 3u) : (((idx >> 1u) & 3u) << 3u);
+}
+
+// Prefetches FP32 activations for one K=BK BF16 WMMA tile.
+template <u32 BM, u32 BK, u32 NT>
+TESSERA_FN void fetch_x_bf16(const float* x, float4 rx[BM / (NT / (BK / 4u))], u32 r0, u32 kb,
+                             u32 m, u32 k, u32 tid) {
+    constexpr u32 XTP = BK / 4u;
+    constexpr u32 RSTEP = NT / XTP;
+    u32 tr = tid / XTP, tc = (tid & (XTP - 1u)) << 2u;
 #pragma unroll
     for (u32 s = 0u; s < BM / RSTEP; s++) {
         u32 row = r0 + s * RSTEP + tr, ck = kb + tc;
@@ -212,14 +218,15 @@ TESSERA_FN void fetch_x_bf16(const float* x, float4 rx[BM / (NT / 8u)], u32 r0, 
 }
 
 // Converts prefetched activations to BF16 in XOR-swizzled LDS.
-template <u32 BM, u32 NT>
-TESSERA_FN void store_x_bf16(const float4 rx[BM / (NT / 8u)], short s_x[BM][32], u32 tid) {
-    constexpr u32 RSTEP = NT / 8u;
-    u32 tr = tid >> 3u, tc = (tid & 7u) << 2u;
+template <u32 BM, u32 BK, u32 NT>
+TESSERA_FN void store_x_bf16(const float4 rx[BM / (NT / (BK / 4u))], short s_x[BM][BK], u32 tid) {
+    constexpr u32 XTP = BK / 4u;
+    constexpr u32 RSTEP = NT / XTP;
+    u32 tr = tid / XTP, tc = (tid & (XTP - 1u)) << 2u;
 #pragma unroll
     for (u32 s = 0u; s < BM / RSTEP; s++) {
         u32 rl = s * RSTEP + tr;
-        u32 sw = ((rl >> 1u) & 3u) << 3u;
+        u32 sw = bf16_swizzle<BK>(rl);
         u16 h0 = static_cast<u16>(to_bf16_fast(rx[s].x));
         u16 h1 = static_cast<u16>(to_bf16_fast(rx[s].y));
         u16 h2 = static_cast<u16>(to_bf16_fast(rx[s].z));
@@ -229,12 +236,13 @@ TESSERA_FN void store_x_bf16(const float4 rx[BM / (NT / 8u)], short s_x[BM][32],
     }
 }
 
-// Prefetches raw BF16 weights for one K=32 tile.
-template <u32 BN, u32 NT>
-TESSERA_FN void fetch_w_bf16(const u16* w, uint4 rw[BN / (NT / 4u)], u32 c0, u32 kb, u32 n, u32 k,
-                             u32 tid) {
-    constexpr u32 CSTEP = NT / 4u;
-    u32 wr = tid >> 2u, wc = (tid & 3u) << 3u;
+// Prefetches raw BF16 weights for one K=BK tile.
+template <u32 BN, u32 BK, u32 NT>
+TESSERA_FN void fetch_w_bf16(const u16* w, uint4 rw[BN / (NT / (BK / 8u))], u32 c0, u32 kb, u32 n,
+                             u32 k, u32 tid) {
+    constexpr u32 WTP = BK / 8u;
+    constexpr u32 CSTEP = NT / WTP;
+    u32 wr = tid / WTP, wc = (tid & (WTP - 1u)) << 3u;
 #pragma unroll
     for (u32 s = 0u; s < BN / CSTEP; s++) {
         u32 col = c0 + s * CSTEP + wr, ck = kb + wc;
@@ -244,41 +252,43 @@ TESSERA_FN void fetch_w_bf16(const u16* w, uint4 rw[BN / (NT / 4u)], u32 c0, u32
 }
 
 // Writes prefetched BF16 weights into XOR-swizzled LDS.
-template <u32 BN, u32 NT>
-TESSERA_FN void store_w_bf16(const uint4 rw[BN / (NT / 4u)], short s_w[BN][32], u32 tid) {
-    constexpr u32 CSTEP = NT / 4u;
-    u32 wr = tid >> 2u, wc = (tid & 3u) << 3u;
+template <u32 BN, u32 BK, u32 NT>
+TESSERA_FN void store_w_bf16(const uint4 rw[BN / (NT / (BK / 8u))], short s_w[BN][BK], u32 tid) {
+    constexpr u32 WTP = BK / 8u;
+    constexpr u32 CSTEP = NT / WTP;
+    u32 wr = tid / WTP, wc = (tid & (WTP - 1u)) << 3u;
 #pragma unroll
     for (u32 s = 0u; s < BN / CSTEP; s++) {
         u32 cl = s * CSTEP + wr;
-        u32 sw = ((cl >> 1u) & 3u) << 3u;
+        u32 sw = bf16_swizzle<BK>(cl);
         *reinterpret_cast<uint4*>(&s_w[cl][wc ^ sw]) = rw[s];
     }
 }
 
 // Loads one 16-element BF16 WMMA fragment from swizzled LDS.
-TESSERA_FN bf16x16 load_bf16_frag(const short row_p[32], u32 sw, u32 kk) {
+template <u32 BK>
+TESSERA_FN bf16x16 load_bf16_frag(const short row_p[BK], u32 sw, u32 kk) {
     uint4 lo = *reinterpret_cast<const uint4*>(&row_p[kk ^ sw]);
     uint4 hi = *reinterpret_cast<const uint4*>(&row_p[(kk + 8u) ^ sw]);
     u32 v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
     return __builtin_bit_cast(bf16x16, v);
 }
 
-template <u32 WM, u32 WN, u32 BM, u32 BN>
-TESSERA_FN void wmma_bf16_k32(const short s_x[BM][32], const short s_w[BN][32], u32 wm_id,
-                              u32 wn_id, u32 lane16, u32 sw, v8f (&acc)[WM][WN]) {
+template <u32 WM, u32 WN, u32 BM, u32 BN, u32 BK>
+TESSERA_FN void wmma_bf16_k(const short s_x[BM][BK], const short s_w[BN][BK], u32 wm_id, u32 wn_id,
+                            u32 lane16, u32 sw, v8f (&acc)[WM][WN]) {
 #pragma clang loop unroll(disable)
-    for (u32 kk = 0u; kk < 32u; kk += 16u) {
+    for (u32 kk = 0u; kk < BK; kk += 16u) {
         bf16x16 wf[WN];
 #pragma unroll
         for (u32 ni = 0u; ni < WN; ni++) {
             u32 lc = (wn_id * WN + ni) * 16u + lane16;
-            wf[ni] = load_bf16_frag(s_w[lc], sw, kk);
+            wf[ni] = load_bf16_frag<BK>(s_w[lc], sw, kk);
         }
 #pragma unroll
         for (u32 mi = 0u; mi < WM; mi++) {
             u32 lr = (wm_id * WM + mi) * 16u + lane16;
-            bf16x16 xh = load_bf16_frag(s_x[lr], sw, kk);
+            bf16x16 xh = load_bf16_frag<BK>(s_x[lr], sw, kk);
 #pragma unroll
             for (u32 ni = 0u; ni < WN; ni++) {
                 acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xh, wf[ni], acc[mi][ni]);
@@ -327,7 +337,7 @@ TESSERA_FN void load_w_blk(const u8* w, _Float16 s_w[BN][40], float s_sc[IS_MXFP
     }
 }
 
-template <u32 BM, u32 BN, u32 NT, bool SPLIT>
+template <u32 BM, u32 BN, u32 BK, u32 NT, bool SPLIT>
 TESSERA_FN void rocm_mm_bf16_run(const float* x, const u16* w, const float* other,
                                  const u8* bias_p, float* y, u32 m, u32 n, u32 k, u32 mode,
                                  u32 ks) {
@@ -339,43 +349,43 @@ TESSERA_FN void rocm_mm_bf16_run(const float* x, const u16* w, const float* othe
     u32 split = SPLIT ? bx - bn * ks : 0u;
     u32 r0 = blockIdx.y * BM;
     u32 c0 = bn * BN;
-    u32 k_chunks = (k + 31u) >> 5u;
+    u32 k_chunks = (k + BK - 1u) / BK;
     u32 step0 = SPLIT ? (split * k_chunks) / ks : 0u;
     u32 step1 = SPLIT ? ((split + 1u) * k_chunks) / ks : k_chunks;
 
-    constexpr u32 WM = BM == 128u ? 4u : (BM == 64u ? 2u : 1u);
-    constexpr u32 WN = BM == 16u ? 1u : 2u;
+    constexpr u32 WM = BM == 128u ? 4u : (BM >= 32u ? 2u : 1u);
+    constexpr u32 WN = BM <= 32u ? 1u : 2u;
     u32 wm_id = BM == 128u ? (warp >> 2u) : (BM == 64u ? (warp >> 1u) : 0u);
     u32 wn_id = BM == 128u ? (warp & 3u) : (BM == 64u ? (warp & 1u) : warp);
 
     v8f acc[WM][WN] = {};
 
     u32 lane16 = lane & 15u;
-    u32 sw = ((lane16 >> 1u) & 3u) << 3u;
-    __shared__ alignas(16) short s_x[2][BM][32];
-    __shared__ alignas(16) short s_w[2][BN][32];
+    u32 sw = bf16_swizzle<BK>(lane16);
+    __shared__ alignas(16) short s_x[2][BM][BK];
+    __shared__ alignas(16) short s_w[2][BN][BK];
 
     if (step0 < step1) {
-        float4 rx[BM / (NT / 8u)];
-        uint4 rw[BN / (NT / 4u)];
-        u32 kb0 = step0 * 32u;
-        fetch_x_bf16<BM, NT>(x, rx, r0, kb0, m, k, tid);
-        fetch_w_bf16<BN, NT>(w, rw, c0, kb0, n, k, tid);
-        store_x_bf16<BM, NT>(rx, s_x[0], tid);
-        store_w_bf16<BN, NT>(rw, s_w[0], tid);
+        float4 rx[BM / (NT / (BK / 4u))];
+        uint4 rw[BN / (NT / (BK / 8u))];
+        u32 kb0 = step0 * BK;
+        fetch_x_bf16<BM, BK, NT>(x, rx, r0, kb0, m, k, tid);
+        fetch_w_bf16<BN, BK, NT>(w, rw, c0, kb0, n, k, tid);
+        store_x_bf16<BM, BK, NT>(rx, s_x[0], tid);
+        store_w_bf16<BN, BK, NT>(rw, s_w[0], tid);
         prim::block_sync();
         u32 cur = 0u;
         for (u32 st = step0; st < step1; st++) {
             u32 nxt = cur ^ 1u;
             if (st + 1u < step1) {
-                u32 kb = (st + 1u) * 32u;
-                fetch_x_bf16<BM, NT>(x, rx, r0, kb, m, k, tid);
-                fetch_w_bf16<BN, NT>(w, rw, c0, kb, n, k, tid);
+                u32 kb = (st + 1u) * BK;
+                fetch_x_bf16<BM, BK, NT>(x, rx, r0, kb, m, k, tid);
+                fetch_w_bf16<BN, BK, NT>(w, rw, c0, kb, n, k, tid);
             }
-            wmma_bf16_k32<WM, WN, BM, BN>(s_x[cur], s_w[cur], wm_id, wn_id, lane16, sw, acc);
+            wmma_bf16_k<WM, WN, BM, BN, BK>(s_x[cur], s_w[cur], wm_id, wn_id, lane16, sw, acc);
             if (st + 1u < step1) {
-                store_x_bf16<BM, NT>(rx, s_x[nxt], tid);
-                store_w_bf16<BN, NT>(rw, s_w[nxt], tid);
+                store_x_bf16<BM, BK, NT>(rx, s_x[nxt], tid);
+                store_w_bf16<BN, BK, NT>(rw, s_w[nxt], tid);
                 prim::block_sync();
             }
             cur = nxt;
@@ -595,49 +605,26 @@ TESSERA_FN void rocm_mm_bf16_mv_run(const float* x, const u16* w, const float* o
         float acc[M_TILE][RN] = {};
         for (u32 idx = s0 + lane; idx < s1; idx += 32u) {
             u32 kk = idx << 3u;
-            if constexpr (M_TILE <= 4u) {
-                float4 x0[M_TILE], x1[M_TILE];
+            float4 x0[M_TILE], x1[M_TILE];
 #pragma unroll
-                for (u32 mi = 0u; mi < M_TILE; mi++) {
-                    const float* xp = x + u64(mi) * k + kk;
-                    x0[mi] = *reinterpret_cast<const float4*>(xp);
-                    x1[mi] = *reinterpret_cast<const float4*>(xp + 4u);
-                }
-                uint4 wv[RN];
+            for (u32 mi = 0u; mi < M_TILE; mi++) {
+                const float* xp = x + u64(mi) * k + kk;
+                x0[mi] = *reinterpret_cast<const float4*>(xp);
+                x1[mi] = *reinterpret_cast<const float4*>(xp + 4u);
+            }
+            uint4 wv[RN];
 #pragma unroll
-                for (u32 r = 0u; r < RN; r++) {
-                    if (r < cnt) wv[r] = *reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk);
-                }
+            for (u32 r = 0u; r < RN; r++) {
+                if (r < cnt) wv[r] = *reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk);
+            }
 #pragma unroll
-                for (u32 r = 0u; r < RN; r++) {
-                    if (r < cnt) {
-                        float wf[8];
-                        unpack8_bf16(wv[r], wf);
+            for (u32 r = 0u; r < RN; r++) {
+                if (r < cnt) {
+                    float wf[8];
+                    unpack8_bf16(wv[r], wf);
 #pragma unroll
-                        for (u32 mi = 0u; mi < M_TILE; mi++) {
-                            acc[mi][r] = fma8(acc[mi][r], wf, x0[mi], x1[mi]);
-                        }
-                    }
-                }
-            } else {
-                float wf[RN][8];
-#pragma unroll
-                for (u32 r = 0u; r < RN; r++) {
-                    if (r < cnt) {
-                        unpack8_bf16(*reinterpret_cast<const uint4*>(w + u64(c0 + r) * k + kk),
-                                     wf[r]);
-                    }
-                }
-#pragma unroll
-                for (u32 mi = 0u; mi < M_TILE; mi++) {
-                    if (mi < m) {
-                        const float* xp = x + u64(mi) * k + kk;
-                        float4 x0 = *reinterpret_cast<const float4*>(xp);
-                        float4 x1 = *reinterpret_cast<const float4*>(xp + 4u);
-#pragma unroll
-                        for (u32 r = 0u; r < RN; r++) {
-                            if (r < cnt) acc[mi][r] = fma8(acc[mi][r], wf[r], x0, x1);
-                        }
+                    for (u32 mi = 0u; mi < M_TILE; mi++) {
+                        acc[mi][r] = fma8(acc[mi][r], wf, x0[mi], x1[mi]);
                     }
                 }
             }
@@ -791,23 +778,24 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_mxfp8(
 ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv2, rocm_mm_bf16_mv2_sk, 2u, 2u)
 ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv3, rocm_mm_bf16_mv3_sk, 3u, 2u)
 ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv4, rocm_mm_bf16_mv4_sk, 4u, 2u)
-ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv8, rocm_mm_bf16_mv8_sk, 8u, 2u)
 #undef ROCM_MM_BF16_MV_PAIR
 
-#define ROCM_MM_BF16_DEF(NAME, BM, BN, NT, SPLIT, MINW)                                   \
-    extern "C" __global__ __launch_bounds__(NT)                                           \
-        __attribute__((amdgpu_waves_per_eu(MINW, 16))) void NAME(                         \
-            const float* x, const u16* w, const float* other, const u8* bias_p, float* y, \
-            u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                      \
-        rocm_mm_bf16_run<BM, BN, NT, SPLIT>(x, w, other, bias_p, y, m, n, k, mode, ks);   \
+#define ROCM_MM_BF16_DEF(NAME, BM, BN, BK, NT, SPLIT, MINW)                                   \
+    extern "C" __global__ __launch_bounds__(NT)                                               \
+        __attribute__((amdgpu_waves_per_eu(MINW, 16))) void NAME(                             \
+            const float* x, const u16* w, const float* other, const u8* bias_p, float* y,     \
+            u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                          \
+        rocm_mm_bf16_run<BM, BN, BK, NT, SPLIT>(x, w, other, bias_p, y, m, n, k, mode, ks);   \
     }
 
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r16, 16u, 64u, 128u, false, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r16_sk, 16u, 64u, 128u, true, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r64, 64u, 64u, 128u, false, 8)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r64_sk, 64u, 64u, 128u, true, 4)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r128, 128u, 128u, 256u, false, 8)
-ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_sk, 128u, 128u, 256u, true, 8)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r16, 16u, 64u, 128u, 128u, false, 2)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r16_sk, 16u, 64u, 128u, 128u, true, 2)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r32, 32u, 64u, 128u, 128u, false, 2)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r32_sk, 32u, 64u, 128u, 128u, true, 2)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r64, 64u, 64u, 32u, 128u, false, 8)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r64_sk, 64u, 64u, 32u, 128u, true, 4)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r128, 128u, 128u, 32u, 256u, false, 8)
+ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_sk, 128u, 128u, 32u, 256u, true, 8)
 #undef ROCM_MM_BF16_DEF
 
 #define ROCM_MM_BLK_DEF(NAME, MX8, BM, BN, NT, SPLIT)                                     \
