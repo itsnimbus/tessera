@@ -50,11 +50,10 @@ GitHub CI does not run on every target GPU. Start every peeled kernel or perform
   | <kernel or tok/s> | <before> | <after> | <speedup> |
 ```
 
-### Step 5: Open Draft -> verify green CI -> mark Ready
-- Open each peeled slice as a **Draft PR**.
-- Wait until all GitHub CI checks pass.
-- Once hardware verification, Proof Card, and CI are green, mark the PR **Ready for review**.
-- Queue automation applies `landing` and merges the PR in queue order.
+### Step 5: Open Draft -> pass local gates -> mark Ready for CI
+- Open each peeled slice as a **Draft PR** while completing local `cargo fmt --check`, `cargo check`, `stickler`, hardware verification, Proof Card, and pre-PR review.
+- Once local gates, Proof Card, and pre-PR review pass, mark the PR **Ready for review** so GitHub Actions runs full CI (`linux`, `lint`, and `success` are skipped on Draft PRs).
+- Once GitHub CI turns green, queue automation applies `landing` and merges the PR in queue order.
 
 ### Step 6: Self-rebase immediately on conflicts
 - Watch open slices. If `main` moves and a PR becomes `DIRTY` or conflicts:
