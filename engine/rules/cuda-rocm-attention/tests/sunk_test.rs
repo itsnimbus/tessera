@@ -507,3 +507,251 @@ fn cuda_sunk_parity() {
         &[(BF16_FORM, 0.9995, 2e-2), (FP8_FORM, 0.995, 8e-2)],
     );
 }
+
+#[test]
+fn cuda_sunk_fp8_range() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let probe = lower(
+        &sunk_graph(64, 4, 2, 64, Mask::Causal, 0, false),
+        0,
+        &[(Context, 64), (Rows, 16)],
+        &Device::guess(&settings),
+    )
+    .unwrap();
+    let platform = open(probe, &settings).unwrap().platform();
+    if platform.bf16_tile().is_none() {
+        return;
+    }
+    let dev = Device::guess(&settings)
+        .on(platform)
+        .pinned(Pins::default().kept(FP8_FORM));
+
+    // QK and PV extreme E4M3 inputs stay finite.
+    let n_short = 72usize;
+    let g_short =
+        common::kept_graph_sunk_dim(Mask::Causal, n_short as u64, n_short as u64, 128, true);
+    let plan_short = lower(
+        &g_short,
+        0,
+        &[(Context, n_short as u64), (Rows, n_short as u64)],
+        &dev,
+    )
+    .unwrap();
+    assert!(
+        plan_short
+            .steps
+            .iter()
+            .any(|s| &*s.kernel.entry() == "cuda_flash_sunk_128_fp8")
+    );
+    let slots_s = Tensor::u32(vec![n_short], vec![0u32; n_short]);
+    let pos_s = Tensor::u32(vec![n_short], (0..n_short as u32).collect());
+    let sinks_s = Tensor::f32(vec![n_short, 24], vec![0.0f32; n_short * 24]);
+    for &(q_val, k_val, v_val, label) in &[
+        (1.0f32, 40.0f32, 1.0f32, "qk_40"),
+        (1.0f32, 448.0f32, 1.0f32, "qk_448"),
+        (0.0f32, 0.0f32, 320.0f32, "pv_320"),
+        (0.0f32, 0.0f32, 448.0f32, "pv_448"),
+    ] {
+        let mut k_data = vec![0.0f32; n_short * 8 * 128];
+        let mut v_data = vec![v_val; n_short * 8 * 128];
+        if q_val != 0.0 {
+            // Peak on key 0 so QK overflow would corrupt softmax.
+            for h in 0..8 {
+                for d in 0..128 {
+                    k_data[h * 128 + d] = k_val;
+                }
+            }
+            for r in 1..n_short {
+                for h in 0..8 {
+                    for d in 0..128 {
+                        v_data[(r * 8 + h) * 128 + d] = -1.0;
+                    }
+                }
+            }
+        }
+        let inputs = vec![
+            Tensor::f32(vec![n_short, 24, 128], vec![q_val; n_short * 24 * 128]),
+            Tensor::f32(vec![n_short, 8, 128], k_data),
+            Tensor::f32(vec![n_short, 8, 128], v_data),
+            slots_s.clone(),
+            pos_s.clone(),
+            sinks_s.clone(),
+        ];
+        let mut store = Store::default();
+        let want = run_kept(&g_short, &[], &mut store, 0, &inputs).unwrap();
+        let mut runner = open(plan_short.clone(), &settings).unwrap();
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap().remove(0);
+        let gf = got.floats().unwrap();
+        let wf = want[0].floats().unwrap();
+        assert!(
+            gf.iter().all(|v| v.is_finite()),
+            "{label}: non-finite output"
+        );
+        let diff = max_abs_diff(gf, wf);
+        let cos = cosine_f32(gf, wf);
+        assert!(
+            cos >= 0.9999 && diff < 1e-1,
+            "{label}: cos={cos:.6} diff={diff:.3e}"
+        );
+    }
+
+    // Equal-score 32K causal row with sink=0 must match 32768/32769.
+    let chunk = 2048usize;
+    let total = 32768usize;
+    let g_32k = common::kept_graph_sunk_dim(Mask::Causal, total as u64, chunk as u64, 128, true);
+    let plan_32k = lower(
+        &g_32k,
+        0,
+        &[(Context, total as u64), (Rows, chunk as u64)],
+        &dev,
+    )
+    .unwrap();
+    assert!(
+        plan_32k
+            .steps
+            .iter()
+            .any(|s| &*s.kernel.entry() == "cuda_flash_sunk_128_fp8")
+    );
+    let mut runner = open(plan_32k.clone(), &settings).unwrap();
+    let q_zero = Tensor::f32(vec![chunk, 24, 128], vec![0.0f32; chunk * 24 * 128]);
+    let k_zero = Tensor::f32(vec![chunk, 8, 128], vec![0.0f32; chunk * 8 * 128]);
+    let v_one = Tensor::f32(vec![chunk, 8, 128], vec![1.0f32; chunk * 8 * 128]);
+    let slots = Tensor::u32(vec![chunk], vec![0u32; chunk]);
+    let sinks = Tensor::f32(vec![chunk, 24], vec![0.0f32; chunk * 24]);
+    let mut last_got = None;
+    for c in 0..(total / chunk) {
+        let base = (c * chunk) as u32;
+        let pos = Tensor::u32(vec![chunk], (base..base + chunk as u32).collect());
+        let inputs = [&q_zero, &k_zero, &v_one, &slots, &pos, &sinks];
+        let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
+        let out = runner.run(&views).unwrap().remove(0);
+        if c + 1 == total / chunk {
+            last_got = Some(out);
+        }
+    }
+    let out = last_got.unwrap();
+    let gf = out.floats().unwrap();
+    let last_row = &gf[(chunk - 1) * 24 * 128..];
+    let want_last = (total as f32) / ((total + 1) as f32);
+    let max_err = last_row
+        .iter()
+        .fold(0.0f32, |a, &v| a.max((v - want_last).abs()));
+    assert!(
+        max_err < 1e-4,
+        "32k equal-score: got={} want={want_last:.6} max_err={max_err:.3e}",
+        last_row[0]
+    );
+
+    // Small Q channels with large Q[0] must not underflow.
+    {
+        let mut q_u = vec![1.0f32 / 128.0f32; n_short * 24 * 128];
+        for r in 0..n_short {
+            for h in 0..24 {
+                q_u[(r * 24 + h) * 128] = 16.0;
+            }
+        }
+        let mut k_u = vec![0.0f32; n_short * 8 * 128];
+        let mut v_u = vec![0.0f32; n_short * 8 * 128];
+        for h in 0..8 {
+            for d in 1..128 {
+                k_u[h * 128 + d] = 128.0;
+            }
+            for d in 0..128 {
+                v_u[h * 128 + d] = 1.0;
+            }
+        }
+        let inputs = vec![
+            Tensor::f32(vec![n_short, 24, 128], q_u),
+            Tensor::f32(vec![n_short, 8, 128], k_u),
+            Tensor::f32(vec![n_short, 8, 128], v_u),
+            slots_s.clone(),
+            pos_s.clone(),
+            sinks_s.clone(),
+        ];
+        let mut store = Store::default();
+        let want = run_kept(&g_short, &[], &mut store, 0, &inputs).unwrap();
+        let mut r_q = open(plan_short.clone(), &settings).unwrap();
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = r_q.run(&views).unwrap().remove(0);
+        let gf = got.floats().unwrap();
+        let wf = want[0].floats().unwrap();
+        let row1 = &gf[24 * 128..2 * 24 * 128];
+        let wrow1 = &wf[24 * 128..2 * 24 * 128];
+        let diff = max_abs_diff(row1, wrow1);
+        assert!(
+            diff < 1e-2,
+            "q_underflow row1: got={} want={} diff={diff:.3e}",
+            row1[0],
+            wrow1[0]
+        );
+    }
+
+    // 32K tail weights (1/4096) must not underflow in E4M3.
+    {
+        let q0_val = 4096.0f32.ln() * 128.0f32.sqrt() / 96.0f32;
+        let mut q_p = vec![0.0f32; chunk * 24 * 128];
+        for r in 0..chunk {
+            for h in 0..24 {
+                q_p[(r * 24 + h) * 128] = q0_val;
+            }
+        }
+        let q_pt = Tensor::f32(vec![chunk, 24, 128], q_p);
+        let mut k_first = vec![0.0f32; chunk * 8 * 128];
+        let mut v_first = vec![1.0f32; chunk * 8 * 128];
+        for r in 1..chunk {
+            for h in 0..8 {
+                k_first[(r * 8 + h) * 128] = -96.0;
+            }
+        }
+        for h in 0..8 {
+            for d in 0..128 {
+                v_first[h * 128 + d] = 0.0;
+            }
+        }
+        let k_first_t = Tensor::f32(vec![chunk, 8, 128], k_first);
+        let v_first_t = Tensor::f32(vec![chunk, 8, 128], v_first);
+        let mut k_tail = vec![0.0f32; chunk * 8 * 128];
+        for r in 0..chunk {
+            for h in 0..8 {
+                k_tail[(r * 8 + h) * 128] = -96.0;
+            }
+        }
+        let k_tail_t = Tensor::f32(vec![chunk, 8, 128], k_tail);
+        let mut r_p = open(plan_32k, &settings).unwrap();
+        let mut last_p = None;
+        for c in 0..(total / chunk) {
+            let base = (c * chunk) as u32;
+            let pos = Tensor::u32(vec![chunk], (base..base + chunk as u32).collect());
+            let (kt, vt) = if c == 0 {
+                (&k_first_t, &v_first_t)
+            } else {
+                (&k_tail_t, &v_one)
+            };
+            let inputs = [&q_pt, kt, vt, &slots, &pos, &sinks];
+            let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
+            let out = r_p.run(&views).unwrap().remove(0);
+            if c + 1 == total / chunk {
+                last_p = Some(out);
+            }
+        }
+        let out_p = last_p.unwrap();
+        let gf = out_p.floats().unwrap();
+        let last_row = &gf[(chunk - 1) * 24 * 128..];
+        let tail_mass = ((total - 1) as f32) / 4096.0f32;
+        let want_p = tail_mass / (2.0f32 + tail_mass);
+        let max_err = last_row
+            .iter()
+            .fold(0.0f32, |a, &v| a.max((v - want_p).abs()));
+        assert!(
+            max_err < 5e-2,
+            "32k p_underflow: got={} want={want_p:.6} max_err={max_err:.3e}",
+            last_row[0]
+        );
+    }
+}
