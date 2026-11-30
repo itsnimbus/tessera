@@ -102,7 +102,7 @@ fn offer_row_bounds() {
                 )
             } else if rows > 8 {
                 let nb = experts / 16;
-                let rm = rows.div_ceil(16);
+                let rm = rows.div_ceil(48);
                 split_dim(512 / 256, 128usize.div_ceil(nb * rm).max(1))
             } else {
                 1

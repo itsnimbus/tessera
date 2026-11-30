@@ -258,7 +258,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         (nb * rks, rtiles, rks)
     } else if rows > 1 && experts % 16 == 0 && hidden % 256 == 0 {
         let nb = experts / 16;
-        let rtiles = rows.div_ceil(16);
+        let rtiles = rows.div_ceil(48);
         let want = r
             .knob(NAME, "rks")
             .unwrap_or_else(|| 128usize.div_ceil(nb * rtiles).max(1));
