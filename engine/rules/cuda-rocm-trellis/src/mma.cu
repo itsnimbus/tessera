@@ -30,6 +30,16 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+// Pulls the line holding `p` into L1 ahead of use.
+static __device__ __forceinline__ void prefetch_l1(const void* p) {
+    asm volatile("prefetch.global.L1 [%0];" ::"l"(p));
+}
+
+// Warps that stage each block of an `nb`-block chunk.
+static __device__ __forceinline__ u32 stage_wpb(u32 nb) {
+    return (nb <= 2u) ? (8u / nb) : 2u;
+}
+
 // Rotates one 128-vector and stores a B fragment.
 template <bool TURNED>
 static __device__ __forceinline__ void stage_row(const trellis::x_t* xp, const float (&sc)[4], u32* tab,
@@ -143,7 +153,7 @@ static __device__ __forceinline__ void mma_tile(
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
         u32 nb = min(CHUNK, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
-        u32 wpb = (nb <= 2u) ? (8u / nb) : 2u, b = j / wpb, r_base = j - b * wpb;
+        u32 wpb = stage_wpb(nb), b = j / wpb, r_base = j - b * wpb;
         if (b < nb && r_base < nr) {
             u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
             float sc[4];
@@ -151,6 +161,14 @@ static __device__ __forceinline__ void mma_tile(
             for (u32 r = r_base; r < nr; r += wpb) {
                 stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc,
                                   sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
+            }
+        }
+        if (c0 + CHUNK < blk_per) {
+            u32 pn = min(CHUNK, blk_per - c0 - CHUNK), pw = stage_wpb(pn), pb = j / pw;
+            if (pb < pn) {
+                u32 col = ((ib0 + c0 + CHUNK + pb) << 7u) + (lane << 2u);
+                if constexpr (TURNED) prefetch_l1(su + col);
+                for (u32 r = j - pb * pw; r < nr; r += pw) prefetch_l1(x + u64(row_of(r)) * k + col);
             }
         }
         trellis::blk_stream<K, BOOK, NT, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw,
