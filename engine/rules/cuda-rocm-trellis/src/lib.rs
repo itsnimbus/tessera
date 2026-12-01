@@ -49,6 +49,9 @@ dtr_knobs!("trellis_mma");
 dtr_knobs!("trellis_turned");
 tessera_lower::knob!("trellis_pre_sk", "splits", 1, 16);
 
+/// Split groups a matmul of 16 rows or fewer targets.
+const TARGET_GROUPS: usize = 288;
+
 fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     let ibs = k / BLOCK;
     if let Some(want) = tree.knobs.get(rule, "splits") {
@@ -60,14 +63,13 @@ fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
         return 1;
     }
     let ob = n / BLOCK;
-    let small = tree.knobs.get(rule, "target_small").unwrap_or(288);
-    let target = if m <= 2 {
-        small
-    } else if m <= 16 {
-        tree.knobs.get(rule, "target_large").unwrap_or(192)
+    let knob = if m <= 2 {
+        "target_small"
     } else {
-        tree.knobs.get(rule, "target_large").unwrap_or(96)
+        "target_large"
     };
+    let base = if m <= 16 { TARGET_GROUPS } else { 96 };
+    let target = tree.knobs.get(rule, knob).unwrap_or(base);
     let cap = if m <= 16 { 16 } else { 8 }.min(ibs);
     let want = target.div_ceil(ob).clamp(1, cap);
     pick_divisor(ibs, want, cap)
