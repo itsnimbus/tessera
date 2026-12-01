@@ -13,6 +13,10 @@ const ROCM_TRELLIS: &str = include_str!("trellis.cu");
 
 tessera_device::device_module!(pub(crate) rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS));
 
+tessera_lower::knob!("rocm_trellis_mma", "target_small", 1, 1024);
+tessera_lower::knob!("rocm_trellis_mma", "target_large", 1, 1024);
+tessera_lower::knob!("rocm_trellis_mma", "narrow_rows", 1, 16);
+
 fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]) -> usize {
     let ibs = k / BLOCK;
     if m > 16 || ibs <= 1 {
@@ -50,7 +54,9 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         };
         return Some(plan_trellis_pre(tree, at, &d, epi, cfg));
     }
-    let ks = dtr_ks_for(m, n, k, 4, [80, 40]);
+    let knob = |name, base| tree.knobs.get("rocm_trellis_mma", name).unwrap_or(base);
+    let targets = [knob("target_small", 80), knob("target_large", 40)];
+    let ks = dtr_ks_for(m, n, k, knob("narrow_rows", 4), targets);
     let mma = TrellisMma {
         m,
         n,
