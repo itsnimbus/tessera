@@ -1,10 +1,10 @@
-//! The gated delta rule: one thread per value column.
+//! The gated delta rule: a thread or lanes per column.
 
 use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
 use tessera_lower::{
-    Arg, Draft, Keeping, Kernel, KernelRef, Launch, Read, Shape, Step, T, Tree, ZoneKind, knob,
-    sites,
+    Arg, Draft, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Step, T, Tree, ZoneKind,
+    knob, sites,
 };
 use tessera_lower::{GUESS, small, source};
 
@@ -14,7 +14,11 @@ const WIDEST: usize = 128;
 /// Threads in a GPU group.
 const THREADS: usize = 128;
 
+/// Lanes sharing one ragged value column's state.
+const SPLIT: usize = 4;
+
 knob!("delta", "threads", 32, 1024);
+knob!("delta", "split", 1, 64);
 
 /// Per row: decay, write the value, answer the query.
 #[kernel]
@@ -67,8 +71,32 @@ fn delta_rule(
     }
 }
 
+/// `v` summed over the `split` lanes sharing a column.
+#[kernel]
+fn split_sum(mut v: f32, #[build] lanes: u32, #[build] split: u32) -> f32 {
+    if split > 1u32 {
+        v += shfl_xor(v, lanes / 2u32);
+    }
+    if split > 2u32 {
+        v += shfl_xor(v, lanes / 4u32);
+    }
+    if split > 4u32 {
+        v += shfl_xor(v, lanes / 8u32);
+    }
+    if split > 8u32 {
+        v += shfl_xor(v, lanes / 16u32);
+    }
+    if split > 16u32 {
+        v += shfl_xor(v, lanes / 32u32);
+    }
+    if split > 32u32 {
+        v += shfl_xor(v, lanes / 64u32);
+    }
+    v
+}
+
 slot_scan!(
-    /// Ragged delta rule updating kept per-slot state in place.
+    /// Ragged delta rule with `split` lanes sharing each value column.
     fn delta_rule_rows(
         q: Buf<F32>,
         k: Buf<F32>,
@@ -89,6 +117,8 @@ slot_scan!(
         #[build] width: u32,
         #[build] decay_stride: u32,
         #[build] decay_step: u32,
+        #[build] split: u32,
+        #[build] lanes: u32,
     ),
     [slots, positions, out, rows],
     [s, r, pos, o, last],
@@ -96,28 +126,37 @@ slot_scan!(
         if gid() >= jobs {
             return;
         }
-        let j = gid() % width;
-        let sh = gid() / width;
+        // Adjacent lanes take adjacent columns so state loads coalesce.
+        let part = lane() / (lanes / split);
+        let column = gid() / lanes * (lanes / split) + lane() % (lanes / split);
+        let j = column % width;
+        let sh = column / width;
         let s = sh / heads;
         let h = sh % heads;
         let kh = h / (heads / kv_heads);
-        let mut col = [0.0f32; 128];
+        let mut col = [0.0f32; WIDEST];
         let base = (sh * key_width) as u64 * width as u64 + j as u64;
     },
     open: {},
     zero: {
-        for i in 0..key_width {
-            col[i as usize] = 0.0;
+        for c in 0..(key_width + split - 1u32) / split {
+            col[c as usize] = 0.0;
         }
     },
     load: {
-        for i in 0..key_width {
-            col[i as usize] = state[base + (i * width) as u64];
+        for c in 0..(key_width + split - 1u32) / split {
+            let i = part + c * split;
+            if i < key_width {
+                col[c as usize] = state[base + (i * width) as u64];
+            }
         }
     },
     store: {
-        for i in 0..key_width {
-            keep[base + (i * width) as u64] = col[i as usize];
+        for c in 0..(key_width + split - 1u32) / split {
+            let i = part + c * split;
+            if i < key_width {
+                keep[base + (i * width) as u64] = col[c as usize];
+            }
         }
     },
     row: {
@@ -128,17 +167,29 @@ slot_scan!(
         let at = (r * kv_heads + kh) as u64 * key_width as u64;
         let d_base = row as u64 * decay_stride as u64;
         let mut seen = 0.0f32;
-        for i in 0..key_width {
-            col[i as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
-            seen += col[i as usize] * k[at + i as u64];
+        for c in 0..(key_width + split - 1u32) / split {
+            let i = part + c * split;
+            if i < key_width {
+                col[c as usize] *= exp(decay[d_base + (i * decay_step) as u64]);
+                seen += col[c as usize] * k[at + i as u64];
+            }
         }
+        seen = split_sum(seen, lanes, split);
         let change = (v[o] - seen) * rate[row as u64];
         let mut read = 0.0f32;
-        for i in 0..key_width {
-            col[i as usize] += k[at + i as u64] * change;
-            read += col[i as usize] * q[at + i as u64];
+        for c in 0..(key_width + split - 1u32) / split {
+            let i = part + c * split;
+            if i < key_width {
+                col[c as usize] += k[at + i as u64] * change;
+                read += col[c as usize] * q[at + i as u64];
+            }
         }
-        last = read * scale;
+        last = split_sum(read, lanes, split) * scale;
+    },
+    write: {
+        if part == 0u32 {
+            out[o] = last;
+        }
     },
 );
 
@@ -153,6 +204,7 @@ slot_scan!(
     runs_on = self.zone,
     source = source(self.name(), self.body()),
     launches = launches,
+    needs = delta_needs(&self),
     commit = commit,
 )]
 pub(crate) struct Delta {
@@ -160,6 +212,8 @@ pub(crate) struct Delta {
     zone: ZoneKind,
     keeping: Keeping,
     threads: usize,
+    split: usize,
+    lanes: usize,
 }
 
 impl Delta {
@@ -173,7 +227,11 @@ impl Delta {
     }
 
     fn jobs(&self) -> usize {
-        self.site.seqs * self.site.heads * self.site.width
+        let jobs = self.site.seqs * self.site.heads * self.site.width;
+        match self.site.state {
+            Some(_) => jobs * self.split,
+            None => jobs,
+        }
     }
 
     fn body(&self) -> tessera_codegen::ir::Body {
@@ -186,9 +244,16 @@ impl Delta {
             (1, 0)
         };
         match d.state {
-            Some(_) => {
-                delta_rule_rows_ir(heads, kv_heads, key_width, width, decay_stride, decay_step)
-            }
+            Some(_) => delta_rule_rows_ir(
+                heads,
+                kv_heads,
+                key_width,
+                width,
+                decay_stride,
+                decay_step,
+                self.split as u32,
+                self.lanes as u32,
+            ),
             None => delta_rule_ir(heads, kv_heads, key_width, width, decay_stride, decay_step),
         }
     }
@@ -198,7 +263,7 @@ impl Delta {
 fn launches(k: &Delta, step: &Step) -> Vec<Launch> {
     let jobs = k.jobs();
     let shape = match k.zone {
-        ZoneKind::Cpu => small(jobs),
+        ZoneKind::Cpu if k.site.state.is_none() => small(jobs),
         _ => Shape::Grid {
             across: jobs.div_ceil(k.threads),
             down: 1,
@@ -235,13 +300,37 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         None => Keeping::Stores,
     };
     let threads = tree.knobs.get("delta", "threads").unwrap_or(THREADS);
+    // Ragged columns share warps, so groups hold whole warps.
+    let lanes = tree.lanes;
+    let threads = threads.max(lanes) / lanes * lanes;
+    let split = tree.knobs.get("delta", "split").unwrap_or(SPLIT);
+    // A warp holds whole columns of one head.
+    let mut split = 1 << split.clamp(1, lanes).ilog2();
+    while !site.width.is_multiple_of(lanes / split) {
+        split *= 2;
+    }
     let kernel = Delta {
         site,
         zone,
         keeping,
         threads,
+        split,
+        lanes,
     };
     Some(vec![Draft::new(kernel, reads, len)])
+}
+
+/// Ragged columns shuffle within one SIMD group.
+fn delta_needs(k: &Delta) -> Needs {
+    let lanes = match k.site.state {
+        Some(_) => k.lanes,
+        None => 0,
+    };
+    Needs {
+        lanes,
+        group_threads: k.threads,
+        ..Needs::default()
+    }
 }
 
 fn on_cpu(tree: &Tree, at: T) -> Option<Vec<Draft>> {

@@ -103,3 +103,44 @@ pub fn unit_keys(shape: Vec<usize>, width: usize, noise: &mut Noise) -> Tensor {
     }
     Tensor::f32(shape, vals)
 }
+
+/// Noise scaled and biased into a tensor.
+pub fn noise_f32(shape: Vec<usize>, scale: f32, bias: f32, noise: &mut Noise) -> Tensor {
+    let len: usize = shape.iter().product();
+    Tensor::f32(
+        shape,
+        (0..len).map(|_| noise.draw() * scale + bias).collect(),
+    )
+}
+
+/// Inputs for step `step` of a ragged delta run.
+pub fn delta_step(
+    rows: usize,
+    seqs: usize,
+    [heads, kv, dk, dv]: [usize; 4],
+    step: u32,
+    noise: &mut Noise,
+) -> Vec<Tensor> {
+    let per = (rows / seqs).max(1) as u32;
+    let mut slots = Vec::with_capacity(rows);
+    let mut pos = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let lead = (r / seqs) as u32;
+        // Row 4 of 8 repeats a position as a filler.
+        pos.push(match (step, r < seqs, rows == 8 && r == 4) {
+            (0, true, _) => 0,
+            (_, _, true) => step * 4 + lead - 1,
+            _ => step * per + lead,
+        });
+        slots.push((r % seqs) as u32);
+    }
+    vec![
+        unit_keys(vec![rows, kv, dk], dk, noise),
+        unit_keys(vec![rows, kv, dk], dk, noise),
+        noise_f32(vec![rows, heads, dv], 0.3, 0.0, noise),
+        noise_f32(vec![rows, heads], 0.2, -0.3, noise),
+        noise_f32(vec![rows, heads], 0.2, 0.3, noise),
+        Tensor::u32(vec![rows], slots),
+        Tensor::u32(vec![rows], pos),
+    ]
+}

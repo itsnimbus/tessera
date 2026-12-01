@@ -7,23 +7,8 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Device, PEEK, Settings, Source, lower};
 use tessera_run::open;
 use tessera_testkit::graphs::ragged_delta;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff, unit_keys};
+use tessera_testkit::{Noise, cosine_f32, delta_step, max_abs_diff, noise_f32};
 use tessera_trace::{EntryKind, Model, Port, TensorType};
-
-fn draw_f32(shape: Vec<usize>, scale: f32, bias: f32, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale + bias).collect())
-}
-
-fn delta_inputs(rows: usize, [heads, kv, dk, dv]: [usize; 4], rng: &mut Noise) -> Vec<Tensor> {
-    vec![
-        unit_keys(vec![rows, kv, dk], dk, rng),
-        unit_keys(vec![rows, kv, dk], dk, rng),
-        draw_f32(vec![rows, heads, dv], 0.3, 0.0, rng),
-        draw_f32(vec![rows, heads], 0.2, -0.3, rng),
-        draw_f32(vec![rows, heads], 0.2, 0.3, rng),
-    ]
-}
 
 #[test]
 fn rocm_delta_selection() {
@@ -119,21 +104,7 @@ fn rocm_delta_parity() {
             let mut store = Store::default();
             let mut runner = open(plan, &settings).unwrap();
             for step in 0..3u32 {
-                let per = (rows / seqs).max(1) as u32;
-                let mut slots = Vec::with_capacity(rows);
-                let mut pos = Vec::with_capacity(rows);
-                for r in 0..rows {
-                    let lead = (r / seqs) as u32;
-                    pos.push(match (step, r < seqs, rows == 8 && r == 4) {
-                        (0, true, _) => 0,
-                        (_, _, true) => step * 4 + lead - 1,
-                        _ => step * per + lead,
-                    });
-                    slots.push((r % seqs) as u32);
-                }
-                let mut inputs = delta_inputs(rows, [heads, kv, dk, dv], &mut rng);
-                inputs.push(Tensor::u32(vec![rows], slots));
-                inputs.push(Tensor::u32(vec![rows], pos));
+                let inputs = delta_step(rows, seqs, [heads, kv, dk, dv], step, &mut rng);
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                 let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
                 let got = runner.run(&views).unwrap().remove(0);
@@ -228,7 +199,7 @@ fn rocm_conv_parity() {
         assert_eq!(plan.steps[0].kernel.name(), "rocm_conv_rows");
         let mut store = Store::default();
         let mut runner = open(plan, &settings).unwrap();
-        let w = draw_f32(vec![width, 4], 0.4, 0.0, &mut rng);
+        let w = noise_f32(vec![width, 4], 0.4, 0.0, &mut rng);
         for step in 0..3u32 {
             let per = (rows / seqs).max(1) as u32;
             let slots = (0..rows).map(|r| (r % seqs) as u32).collect();
@@ -239,13 +210,13 @@ fn rocm_conv_parity() {
                 })
                 .collect();
             let mut inputs = vec![
-                draw_f32(vec![rows, width], 0.4, 0.0, &mut rng),
+                noise_f32(vec![rows, width], 0.4, 0.0, &mut rng),
                 w.clone(),
                 Tensor::u32(vec![rows], slots),
                 Tensor::u32(vec![rows], pos),
             ];
             if post == "sconv_res" {
-                inputs.push(draw_f32(vec![rows, width], 0.4, 0.0, &mut rng));
+                inputs.push(noise_f32(vec![rows, width], 0.4, 0.0, &mut rng));
             }
             let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
             let views: Vec<_> = inputs.iter().map(Tensor::view).collect();

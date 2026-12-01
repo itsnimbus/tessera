@@ -133,6 +133,7 @@ fn tree(f: &mut ItemFn, helper: Option<Tokens>) -> Res {
     let entry = name.to_string();
     let (mut params, mut build, mut ctx) = (Vec::new(), Vec::new(), Ctx { build: Vec::new() });
     let (mut takes, mut binds, mut passes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut lanes = quote!(0);
     for (n, arg) in f.sig.inputs.iter_mut().enumerate() {
         let FnArg::Typed(p) = arg else {
             return Err(Error::new(arg.span(), "a kernel cannot take self"));
@@ -154,6 +155,10 @@ fn tree(f: &mut ItemFn, helper: Option<Tokens>) -> Res {
         match at_build {
             true => {
                 let (ident, ty) = (&ident.ident, &p.ty);
+                // A build value named `lanes` is the body's lane count.
+                if name == "lanes" {
+                    lanes = quote!(#ident as usize);
+                }
                 build.push(quote!(#ident: #ty));
                 ctx.build.push(name);
                 takes.push(quote!(#taken: impl tessera_codegen::inline::Pass<#ty>));
@@ -205,11 +210,6 @@ fn tree(f: &mut ItemFn, helper: Option<Tokens>) -> Res {
         (ReturnType::Type(..), _) => {
             return Err(Error::new(f.sig.output.span(), "end with the value"));
         }
-    };
-    // A build value named `lanes` is the body's lane count.
-    let lanes = match ctx.build.iter().any(|b| b == "lanes") {
-        true => quote!(lanes as usize),
-        false => quote!(0),
     };
     let body = quote! {
         Body {

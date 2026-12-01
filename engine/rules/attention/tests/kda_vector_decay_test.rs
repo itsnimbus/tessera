@@ -1,4 +1,4 @@
-//! Vector-decay KDA delta rule parity and shape checks.
+//! Delta rule parity for vector decay and lane splits.
 
 use tessera_attention as _;
 use tessera_kernels as _;
@@ -6,10 +6,11 @@ use tessera_kernels as _;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, Size, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
-use tessera_lower::{Device, Pick, Settings, lower};
+use tessera_lower::{Device, Pick, Recipe, Settings, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::graphs::ragged_delta;
+use tessera_testkit::{Noise, cosine_f32, delta_step, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn check_parity(got: &[f32], want: &[f32], label: &str) {
@@ -222,5 +223,55 @@ fn delta_scalar_lowering() {
         eprintln!("FALLBACK rows={rows}: steps={names:?} fallbacks={fallbacks}");
         assert_eq!(names, ["delta_rows"]);
         assert_eq!(fallbacks, 0);
+    }
+}
+
+#[test]
+fn delta_rows_split_matches() {
+    let mut rng = Noise(0x0D12_A000);
+    let native = Settings {
+        backend: Pick::Cpu,
+        ..host()
+    };
+    let (seqs, heads, kv, dv) = (2usize, 8usize, 4usize, 128usize);
+    let wide = Settings {
+        host_lanes: 64,
+        ..host()
+    };
+    for settings in runs().into_iter().chain([native, wide]) {
+        let (rule, name) = match settings.backend {
+            Pick::Cpu => ("cpu_delta", "cpu_delta_rows"),
+            _ => ("delta", "delta_rows"),
+        };
+        for split in [1u64, 4, 32, 64] {
+            // Kept-state sites need a shared kept pool to lower.
+            let mut recipe = Recipe::default();
+            recipe.share_kept(4096);
+            recipe.shape.set("delta:split", split).unwrap();
+            let dev = Device::guess(&settings).with(&recipe).favoring(rule);
+            for (dk, rows_list) in [(64usize, [1usize, 8, 64]), (128, [1, 8, 256])] {
+                let g = ragged_delta(seqs as u64, [heads, kv, dk, dv].map(|d| d as u64), 512);
+                for rows in rows_list {
+                    let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                    assert_eq!(plan.steps[0].kernel.name(), name);
+                    let mut store = Store::default();
+                    let mut runner = open(plan, &settings).unwrap();
+                    for step in 0..3u32 {
+                        let inputs = delta_step(rows, seqs, [heads, kv, dk, dv], step, &mut rng);
+                        let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+                        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+                        let got = runner.run(&views).unwrap().remove(0);
+                        let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+                        let cos = cosine_f32(got, want);
+                        let diff = max_abs_diff(got, want);
+                        assert!(
+                            cos >= 0.99999 && diff < 2e-4,
+                            "{name} lanes={} split={split} dk={dk} rows={rows} step={step}: cos={cos:.6} diff={diff:.3e}",
+                            settings.host_lanes
+                        );
+                    }
+                }
+            }
+        }
     }
 }
