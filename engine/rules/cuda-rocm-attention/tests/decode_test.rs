@@ -144,27 +144,17 @@ fn decode_graph(c: Case) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-const DEC_ENTRIES: &[&str] = &[
-    "rocm_dec_sunk_64_f32",
-    "rocm_dec_sunk_64_bf16",
-    "rocm_dec_sunk_64_fp8",
-    "rocm_dec_sunk_128_f32",
-    "rocm_dec_sunk_128_bf16",
-    "rocm_dec_sunk_128_fp8",
-    "rocm_dec_sunk_256_f32",
-    "rocm_dec_sunk_256_bf16",
-    "rocm_dec_sunk_256_fp8",
-    "rocm_dec_verify_64_f32",
-    "rocm_dec_verify_64_bf16",
-    "rocm_dec_verify_64_fp8",
-    "rocm_dec_verify_128_f32",
-    "rocm_dec_verify_128_bf16",
-    "rocm_dec_verify_128_fp8",
-    "rocm_dec_verify_256_f32",
-    "rocm_dec_verify_256_bf16",
-    "rocm_dec_verify_256_fp8",
-    "rocm_dec_merge",
-];
+fn check_entries(src: &str) {
+    for path in ["sunk", "verify"] {
+        for width in [64, 128, 256] {
+            for form in ["f32", "bf16", "fp8"] {
+                let name = format!("rocm_dec_{path}_{width}_{form}");
+                assert!(src.contains(&name), "missing {name}");
+            }
+        }
+    }
+    assert!(src.contains("rocm_dec_merge"));
+}
 
 #[test]
 fn rocm_decode_entries() {
@@ -174,7 +164,8 @@ fn rocm_decode_entries() {
         "rocm_dec_grp_128_bf16",
         "rocm_dec_grp_256_bf16",
     ];
-    for entry in DEC_ENTRIES.iter().chain(&grp) {
+    check_entries(src);
+    for entry in grp {
         assert!(src.contains(entry), "missing {entry}");
     }
 }
@@ -208,6 +199,44 @@ fn check_selection(platform: Platform, prefix: &str) {
         assert_eq!(p.steps.len(), 2, "rows={rows}: expected split + merge");
         assert_eq!(p.steps[0].kernel.name(), format!("{prefix}_split"));
         assert_eq!(p.steps[1].kernel.name(), format!("{prefix}_merge"));
+    }
+
+    if prefix == "cuda_decode" {
+        let mut tuned = dev.clone();
+        for (key, val) in [("warps", 8), ("split_goal", 1), ("short_row_cap", 8)] {
+            tuned
+                .knobs
+                .set(
+                    &format!("cuda_decode_sunk:{key},rows=1..8,chip=sm_120"),
+                    val,
+                )
+                .unwrap();
+        }
+        tuned
+            .knobs
+            .set("cuda_decode_sunk:splits,chip=sm_80", 4)
+            .unwrap();
+        for (rows, name) in [
+            (1, "w8_rocm_dec_sunk_128_f32"),
+            (5, "rocm_dec_verify_128_f32"),
+        ] {
+            let plan = lower(&g_long, 0, &[(Rows, rows), (Context, 1024)], &tuned).unwrap();
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].kernel.source().entry(), name);
+        }
+        let select = |rows| lower(&g_long, 0, &[(Rows, rows), (Context, 1024)], &tuned).unwrap();
+        assert!(
+            !select(8)
+                .steps
+                .iter()
+                .any(|s| s.kernel.name().starts_with(prefix))
+        );
+        assert!(
+            select(9)
+                .steps
+                .iter()
+                .any(|s| s.kernel.name() == "cuda_decode_split")
+        );
     }
 
     // Prefill rows above the decode limit skip decode.
@@ -321,9 +350,7 @@ fn check_selection(platform: Platform, prefix: &str) {
 #[test]
 fn cuda_decode_entries() {
     let src = cuda_decode_source();
-    for entry in DEC_ENTRIES {
-        assert!(src.contains(entry), "missing {entry}");
-    }
+    check_entries(src);
     assert!(
         src.contains("cuda_dec_verify_tc_128_fp8"),
         "missing cuda_dec_verify_tc_128_fp8"

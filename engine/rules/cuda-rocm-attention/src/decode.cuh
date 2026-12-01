@@ -2,14 +2,21 @@
 
 #include <tessera/1/core>
 
+#ifndef TESSERA_DECODE_CUH
+#define TESSERA_DECODE_CUH
+
 using namespace tessera;
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
 
+#ifndef DEC_SUNK_WARPS
+#define DEC_SUNK_WARPS 4u
+#endif
 constexpr u32 DEC_WARPS = 4u;
 constexpr u32 DEC_THREADS = 128u;
+constexpr u32 DEC_SUNK_THREADS = DEC_SUNK_WARPS * 32u;
 constexpr u32 DEC_REL_DIM = 16u;
 constexpr float DEC_LOG2E = 1.4426950408889634f;
 
@@ -109,3 +116,4 @@ TESSERA_FN void dec_window(const DecArgs& a, u32 pos, u32& from, u32& to) {
 }  // namespace
 
 #endif
+#endif  // TESSERA_DECODE_CUH

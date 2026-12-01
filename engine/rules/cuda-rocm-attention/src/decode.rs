@@ -2,8 +2,10 @@
 
 use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
 use tessera_graph::{Op, Order};
+use tessera_lower::Knobs;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
     Term, Tree, knob, load_key, sites,
@@ -12,6 +14,7 @@ use tessera_lower::{
 const KERNEL: &str = include_str!("decode.cu");
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
+const DEFAULT_SPLIT_MIN_KV: usize = 256;
 const MAX_ROWS: usize = 16;
 const REL_DIM: usize = 16;
 const GRP_THREADS: usize = 64;
@@ -37,14 +40,36 @@ pub(crate) fn rocm_bk(width: usize) -> usize {
 
 /// First row count that leaves decode for ragged prefill.
 pub(crate) fn decode_row_cap(m: &RaggedMeta, cuda: bool, bf16: bool) -> usize {
-    if cuda && m.keys.most() <= 4096 {
-        65
-    } else if ((cuda && bf16 && tc_verify_ok(m)) || (!cuda && grp_entry(m).is_some()))
-        && m.seen() > LONG_VERIFY_SEEN
-    {
-        GRP_MAX_ROWS
-    } else {
-        MAX_ROWS
+    match (cuda, bf16 && tc_verify_ok(m)) {
+        (true, true) => m.caps.cuda_verify,
+        (true, false) => m.caps.cuda,
+        (false, _) => m.caps.rocm,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RowCaps {
+    cuda: usize,
+    cuda_verify: usize,
+    rocm: usize,
+}
+
+fn row_caps(m: &RaggedMeta, knobs: &Knobs, target: &Target) -> RowCaps {
+    let read = |rule, name, default| knobs.at(rule, name, target).unwrap_or(default);
+    let cap = |rule, verify| {
+        if verify && m.seen() > read(rule, "long_verify_seen", LONG_VERIFY_SEEN) {
+            read(rule, "verify_row_cap", GRP_MAX_ROWS)
+        } else {
+            read(rule, "row_cap", MAX_ROWS)
+        }
+    };
+    let cuda = "cuda_decode_sunk";
+    let short =
+        (m.keys.most() <= read(cuda, "short_keys", 4096)).then(|| read(cuda, "short_row_cap", 65));
+    RowCaps {
+        cuda: short.unwrap_or_else(|| cap(cuda, false)),
+        cuda_verify: short.unwrap_or_else(|| cap(cuda, true)),
+        rocm: cap("rocm_decode_sunk", grp_entry(m).is_some()),
     }
 }
 
@@ -61,10 +86,31 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     }
 }
 
-knob!("cuda_decode_sunk", "splits", 1, 32);
-knob!("rocm_decode_sunk", "splits", 1, 32);
+macro_rules! decode_knobs {
+    ($rule:literal) => {
+        knob!($rule, "splits", 1, 32);
+        knob!($rule, "split_min_kv", 64, 65536);
+        knob!($rule, "split_long_seen", 256, 1048576);
+        knob!($rule, "split_goal", 1, 1024);
+        knob!($rule, "split_goal_long", 1, 1024);
+        knob!($rule, "split_keys", 16, 4096);
+        knob!($rule, "row_cap", 2, 256);
+        knob!($rule, "verify_row_cap", 2, 256);
+        knob!($rule, "long_verify_seen", 64, 1048576);
+    };
+}
+decode_knobs!("cuda_decode_sunk");
+decode_knobs!("rocm_decode_sunk");
+knob!("cuda_decode_sunk", "short_keys", 256, 1048576);
+knob!("cuda_decode_sunk", "short_row_cap", 2, 256);
+knob!("cuda_decode_sunk", "min_blocks", 1, 16);
+knob!("cuda_decode_sunk", "warps", 1, 16);
+knob!("cuda_decode_sunk", "merge_min_blocks", 1, 16);
 
-tessera_device::device_module!(pub cuda_decode_source = Cuda("decode.kernel", KERNEL, crate::LOCAL));
+tessera_device::device_module!(
+    pub cuda_decode_source,
+    pub(crate) cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL)
+);
 tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL));
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
@@ -114,23 +160,29 @@ pub(crate) fn kept_mode(
     }
 }
 
-fn pick_splits(rows: usize, kv_heads: usize, seen: usize, cuda: bool) -> usize {
-    if seen < 256 {
+fn pick_splits(
+    rows: usize,
+    kv_heads: usize,
+    seen: usize,
+    cuda: bool,
+    get: impl Fn(&str) -> Option<usize>,
+) -> usize {
+    if seen < get("split_min_kv").unwrap_or(DEFAULT_SPLIT_MIN_KV) {
         return 1;
     }
-    let goal = match (cuda, seen >= 2048) {
-        (true, true) => 192usize,
-        (true, false) => 128usize,
-        (false, true) => 128usize,
-        (false, false) => 80usize,
+    let goal = if seen >= get("split_long_seen").unwrap_or(2048) {
+        get("split_goal_long").unwrap_or(if cuda { 192 } else { 128 })
+    } else {
+        get("split_goal").unwrap_or(if cuda { 128 } else { 80 })
     };
-    let cap = (seen / 64).clamp(1, if cuda { 32 } else { 16 });
+    let cap = (seen / get("split_keys").unwrap_or(64)).clamp(1, if cuda { 32 } else { 16 });
     goal.div_ceil((rows * kv_heads).max(1)).clamp(1, cap)
 }
 
 /// Shared ragged attention metadata for ROCm decode and prefill.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RaggedMeta {
+    caps: RowCaps,
     pub rows: Extent,
     pub keys: Extent,
     pub context: usize,
@@ -284,7 +336,8 @@ pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T;
         Some((ra, rb, mode)) => (ra, rb, mode),
         None => (rel, rel, 0),
     };
-    let meta = RaggedMeta {
+    let mut meta = RaggedMeta {
+        caps: RowCaps::default(),
         rows: tree.node(q).extents[0],
         keys: tree.node(k).extents[1],
         context,
@@ -299,6 +352,14 @@ pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T;
         kept,
         kv_form: k_form,
     };
+    meta.caps = row_caps(
+        &meta,
+        &tree.knobs,
+        &Target {
+            rows: rows_n as u64,
+            chip: &tree.chip,
+        },
+    );
     Some(Ok((meta, [q, k, v, slots, positions, sinks, rel_a, rel_b])))
 }
 
@@ -306,6 +367,9 @@ pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T;
 struct DecodeSpec {
     m: RaggedMeta,
     splits: usize,
+    warps: usize,
+    min_blocks: Option<u8>,
+    merge_min_blocks: Option<u8>,
     entry: &'static str,
     cuda: bool,
     path: Path,
@@ -331,17 +395,17 @@ impl DecodeSpec {
     }
 
     fn threads(&self) -> usize {
-        if self.path == Path::Grouped {
-            GRP_THREADS
-        } else {
-            THREADS
+        match self.path {
+            Path::Single => self.warps * 32,
+            Path::Grouped => GRP_THREADS,
+            Path::Verify | Path::VerifyTc => THREADS,
         }
     }
 
     fn smem(&self) -> usize {
         let w = self.m.width;
         match self.path {
-            Path::Single => 4 * (WARPS * w + 2 * WARPS),
+            Path::Single => 4 * (self.warps * w + 2 * self.warps),
             Path::Verify => 4 * (2 * WARPS * w + 2 * WARPS),
             Path::Grouped => {
                 let bk = rocm_bk(w);
@@ -360,12 +424,54 @@ impl DecodeSpec {
         }
     }
 
-    fn source(&self, entry: &'static str) -> Source {
-        if self.cuda {
-            Source::cuda(cuda_decode_source(), entry)
+    fn sunk_key(&self) -> u64 {
+        let base = load_key((
+            self.m.rows,
+            self.m.keys,
+            self.m.heads,
+            self.m.kv_heads,
+            self.m.width,
+            self.m.window,
+            self.splits,
+            self.m.kv_form.name(),
+            self.cuda,
+            self.path,
+        ));
+        if self.warps == WARPS {
+            base
         } else {
-            Source::rocm(rocm_decode_source(), entry)
+            load_key((base, self.warps))
         }
+    }
+
+    fn sunk_source(&self) -> Source {
+        if !self.cuda {
+            return Source::rocm(rocm_decode_source(), self.entry);
+        }
+        let mut defs = Vec::new();
+        if self.warps != WARPS {
+            defs.push(("DEC_SUNK_WARPS", self.warps));
+        }
+        if let Some(mb) = self.min_blocks {
+            let def = if self.path == Path::Verify {
+                "DEC_VERIFY_MIN_BLOCKS"
+            } else {
+                "DEC_MIN_BLOCKS"
+            };
+            defs.push((def, mb as usize));
+        }
+        cuda_decode_source_with(self.entry, defs)
+    }
+
+    fn merge_source(&self) -> Source {
+        if !self.cuda {
+            return Source::rocm(rocm_decode_source(), "rocm_dec_merge");
+        }
+        let mut defs = Vec::new();
+        if let Some(mmb) = self.merge_min_blocks {
+            defs.push(("DEC_MERGE_MIN_BLOCKS", mmb as usize));
+        }
+        cuda_decode_source_with("rocm_dec_merge", defs)
     }
 
     fn decode_name(&self) -> &'static str {
@@ -396,21 +502,10 @@ impl DecodeSpec {
     emits = f32_only,
     needs = sunk_needs(&self.0),
     order = Order::PerConfig,
-    source = self.0.source(self.0.entry),
+    source = self.0.sunk_source(),
     launches = sunk_launches,
     load = sunk_load,
-    load_key = load_key((
-        self.0.m.rows,
-        self.0.m.keys,
-        self.0.m.heads,
-        self.0.m.kv_heads,
-        self.0.m.width,
-        self.0.m.window,
-        self.0.splits,
-        self.0.m.kv_form.name(),
-        self.0.cuda,
-        self.0.path,
-    )),
+    load_key = self.0.sunk_key(),
 )]
 struct DecodeSunk(DecodeSpec);
 
@@ -424,10 +519,16 @@ struct DecodeSunk(DecodeSpec);
     emits = f32_only,
     needs = merge_needs(&self.0),
     order = Order::PerConfig,
-    source = self.0.source("rocm_dec_merge"),
+    source = self.0.merge_source(),
     launches = merge_launches,
     load = merge_load,
-    load_key = load_key((self.0.m.rows, self.0.m.heads, self.0.m.width, self.0.splits, self.0.cuda)),
+    load_key = load_key((
+        self.0.m.rows,
+        self.0.m.heads,
+        self.0.m.width,
+        self.0.splits,
+        self.0.cuda,
+    )),
 )]
 struct DecodeMerge(DecodeSpec);
 
@@ -460,7 +561,8 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
     let span = match s.path {
         Path::Grouped => rocm_bk(m.width),
         Path::VerifyTc => TC_BK,
-        Path::Single | Path::Verify => WARPS,
+        Path::Single => s.warps,
+        Path::Verify => WARPS,
     };
     let q_bytes = (4 * rows * m.heads * m.width) as f64;
     let kv_bytes = (2 * m.kv_form.bytes(rblocks * seen * m.kv_heads * m.width)) as f64;
@@ -579,18 +681,43 @@ fn build_decode_drafts(
     path: Path,
 ) -> Vec<Draft> {
     let rows_n = m.rows.most();
+    let target = Target {
+        rows: rows_n as u64,
+        chip: &tree.chip,
+    };
+    let get = |name: &str| tree.knobs.at(rule, name, &target);
+    let warps = if cuda && path == Path::Single {
+        get("warps").unwrap_or(WARPS)
+    } else {
+        WARPS
+    };
+    let min_blocks = match (cuda, path) {
+        (true, Path::Single) => {
+            get("min_blocks").or_else(|| (warps != WARPS).then(|| (16 / warps).max(1)))
+        }
+        (true, Path::Verify) => get("min_blocks").map(|mb| mb.min(4)),
+        _ => None,
+    }
+    .map(|n| n as u8);
+    let merge_min_blocks = get("merge_min_blocks").map(|n| n as u8);
+    let entry = if warps == WARPS {
+        entry
+    } else {
+        tessera_lower::prefixed(&format!("w{warps}_"), entry)
+    };
     let mut spec = DecodeSpec {
         m,
         splits: 1,
+        warps,
+        min_blocks,
+        merge_min_blocks,
         entry,
         cuda,
         path,
     };
     let rblocks = spec.row_groups(rows_n);
-    spec.splits = tree
-        .knobs
-        .get(rule, "splits")
-        .unwrap_or_else(|| pick_splits(rblocks, m.kv_heads, m.seen(), cuda));
+    spec.splits =
+        get("splits").unwrap_or_else(|| pick_splits(rblocks, m.kv_heads, m.seen(), cuda, get));
     let splits = spec.splits;
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;

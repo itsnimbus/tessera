@@ -82,9 +82,9 @@ TESSERA_FN void dec_finish(
     u32 sp,
     u32 sink_mode,
     u32 tid,
-    float sm_o[DEC_WARPS][D],
-    const float sm_m[DEC_WARPS],
-    const float sm_l[DEC_WARPS]) {
+    float sm_o[DEC_SUNK_WARPS][D],
+    const float sm_m[DEC_SUNK_WARPS],
+    const float sm_l[DEC_SUNK_WARPS]) {
     prim::block_sync();
     u64 list = u64(row) * heads + qh;
     float sk2 = dec_neg_inf();
@@ -95,11 +95,11 @@ TESSERA_FN void dec_finish(
         has_sk = !dec_neg_inf_bits(sk);
         sk2 = sk * DEC_LOG2E;
     }
-    for (u32 d = tid; d < D; d += DEC_THREADS) {
+    for (u32 d = tid; d < D; d += DEC_SUNK_THREADS) {
         float best = dec_neg_inf();
         bool any = false;
         #pragma unroll
-        for (u32 w = 0u; w < DEC_WARPS; w++) {
+        for (u32 w = 0u; w < DEC_SUNK_WARPS; w++) {
             if (dec_live(sm_l[w])) {
                 best = any ? fmaxf(best, sm_m[w]) : sm_m[w];
                 any = true;
@@ -111,7 +111,7 @@ TESSERA_FN void dec_finish(
         float denom = 0.0f;
         float sum = 0.0f;
         #pragma unroll
-        for (u32 w = 0u; w < DEC_WARPS; w++) {
+        for (u32 w = 0u; w < DEC_SUNK_WARPS; w++) {
             if (dec_live(sm_l[w])) {
                 float sc = dec_exp2(sm_m[w] - best);
                 denom = fmaf(sm_l[w], sc, denom);
@@ -321,9 +321,9 @@ struct DecDims {
 template <u32 D, u32 KV_FMT>
 TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     using Dim = DecDims<D>;
-    __shared__ float sm_o[DEC_WARPS][D];
-    __shared__ float sm_m[DEC_WARPS];
-    __shared__ float sm_l[DEC_WARPS];
+    __shared__ float sm_o[DEC_SUNK_WARPS][D];
+    __shared__ float sm_m[DEC_SUNK_WARPS];
+    __shared__ float sm_l[DEC_SUNK_WARPS];
 
     u32 sp = blockIdx.x % a.splits;
     u32 rk = blockIdx.x / a.splits;
@@ -344,7 +344,7 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     dec_split_span(from, to, a.splits, sp, k_start, k_end);
 
     if (k_start >= k_end) {
-        dec_empty<D>(a.out, row, kvh, a.heads, gqa, a.splits, sp, tid);
+        dec_empty<D, DEC_SUNK_THREADS>(a.out, row, kvh, a.heads, gqa, a.splits, sp, tid);
         return;
     }
 
@@ -360,12 +360,18 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
             a.q, a.rel_a, row, kvh, g0, gn, gqa, a.heads, a.rel_mode, lane, qscale,
             qv, acc, rv, m_g, l_g);
 
-        for (u32 t = k_start + warp; t < k_end; t += DEC_WARPS) {
+        for (u32 t = k_start + warp; t < k_end; t += DEC_SUNK_WARPS) {
             dec_step_global<D, KV_FMT, Dim::GC, Dim::NC, Dim::CW>(
                 a, qv, rv, slot, row, pos, t, kvh, g0, gn, gqa, lane, m_g, l_g, acc);
         }
 
+#if DEC_SUNK_WARPS == 4
         for (u32 g = 0u; g < gn; g++) {
+#else
+        #pragma unroll
+        for (u32 g = 0u; g < Dim::GC; g++) {
+            if (g >= gn) continue;
+#endif
             u32 qh = kvh * gqa + g0 + g;
             if (lane == 0u) {
                 sm_m[warp] = m_g[g];
@@ -711,13 +717,33 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
 
 }  // namespace
 
-#if defined(TESSERA_CUDA)
-#define ROCM_DEC_BOUNDS __launch_bounds__(128, 4)
-#else
-#define ROCM_DEC_BOUNDS __launch_bounds__(128)
+#ifndef DEC_MIN_BLOCKS
+#define DEC_MIN_BLOCKS 4
+#endif
+#ifndef DEC_VERIFY_MIN_BLOCKS
+#define DEC_VERIFY_MIN_BLOCKS 4
 #endif
 
-#define ROCM_DEC_ENTRY(NAME, BODY, DIM, FMT) ROCM_DEC_ENTRY_AT(NAME, BODY, DIM, FMT, ROCM_DEC_BOUNDS)
+#if defined(TESSERA_CUDA)
+#define ROCM_DEC_SUNK_BOUNDS __launch_bounds__(DEC_SUNK_THREADS, DEC_MIN_BLOCKS)
+#define ROCM_DEC_VERIFY_BOUNDS __launch_bounds__(DEC_THREADS, DEC_VERIFY_MIN_BLOCKS)
+#else
+#define ROCM_DEC_SUNK_BOUNDS __launch_bounds__(DEC_SUNK_THREADS)
+#define ROCM_DEC_VERIFY_BOUNDS __launch_bounds__(DEC_THREADS)
+#endif
+
+#if DEC_SUNK_WARPS != 4
+#define DEC_WARP_NAME(W, NAME) w ## W ## _ ## NAME
+#define DEC_WARP_ENTRY(W, NAME) DEC_WARP_NAME(W, NAME)
+#define DEC_SUNK_NAME(NAME) DEC_WARP_ENTRY(DEC_SUNK_WARPS, NAME)
+#else
+#define DEC_SUNK_NAME(NAME) NAME
+#endif
+
+#define ROCM_DEC_SUNK_ENTRY(NAME, BODY, DIM, FMT) \
+    ROCM_DEC_ENTRY_AT(DEC_SUNK_NAME(NAME), BODY, DIM, FMT, ROCM_DEC_SUNK_BOUNDS)
+#define ROCM_DEC_VERIFY_ENTRY(NAME, BODY, DIM, FMT) \
+    ROCM_DEC_ENTRY_AT(NAME, BODY, DIM, FMT, ROCM_DEC_VERIFY_BOUNDS)
 
 #define ROCM_DEC_ENTRY_AT(NAME, BODY, DIM, FMT, BOUNDS)                                      \
 extern "C" __global__ BOUNDS void NAME(                                                      \
@@ -734,25 +760,25 @@ extern "C" __global__ BOUNDS void NAME(                                         
     BODY<DIM, FMT>(args);                                                                    \
 }
 
-ROCM_DEC_ENTRY(rocm_dec_sunk_64_f32, dec_sunk_body, 64u, 0u)
-ROCM_DEC_ENTRY(rocm_dec_sunk_64_bf16, dec_sunk_body, 64u, 1u)
-ROCM_DEC_ENTRY(rocm_dec_sunk_64_fp8, dec_sunk_body, 64u, 2u)
-ROCM_DEC_ENTRY(rocm_dec_sunk_128_f32, dec_sunk_body, 128u, 0u)
-ROCM_DEC_ENTRY(rocm_dec_sunk_128_bf16, dec_sunk_body, 128u, 1u)
-ROCM_DEC_ENTRY(rocm_dec_sunk_128_fp8, dec_sunk_body, 128u, 2u)
-ROCM_DEC_ENTRY(rocm_dec_sunk_256_f32, dec_sunk_body, 256u, 0u)
-ROCM_DEC_ENTRY(rocm_dec_sunk_256_bf16, dec_sunk_body, 256u, 1u)
-ROCM_DEC_ENTRY(rocm_dec_sunk_256_fp8, dec_sunk_body, 256u, 2u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_64_f32, dec_sunk_body, 64u, 0u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_64_bf16, dec_sunk_body, 64u, 1u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_64_fp8, dec_sunk_body, 64u, 2u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_128_f32, dec_sunk_body, 128u, 0u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_128_bf16, dec_sunk_body, 128u, 1u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_128_fp8, dec_sunk_body, 128u, 2u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_256_f32, dec_sunk_body, 256u, 0u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_256_bf16, dec_sunk_body, 256u, 1u)
+ROCM_DEC_SUNK_ENTRY(rocm_dec_sunk_256_fp8, dec_sunk_body, 256u, 2u)
 
-ROCM_DEC_ENTRY(rocm_dec_verify_64_f32, dec_verify_body, 64u, 0u)
-ROCM_DEC_ENTRY(rocm_dec_verify_64_bf16, dec_verify_body, 64u, 1u)
-ROCM_DEC_ENTRY(rocm_dec_verify_64_fp8, dec_verify_body, 64u, 2u)
-ROCM_DEC_ENTRY(rocm_dec_verify_128_f32, dec_verify_body, 128u, 0u)
-ROCM_DEC_ENTRY(rocm_dec_verify_128_bf16, dec_verify_body, 128u, 1u)
-ROCM_DEC_ENTRY(rocm_dec_verify_128_fp8, dec_verify_body, 128u, 2u)
-ROCM_DEC_ENTRY(rocm_dec_verify_256_f32, dec_verify_body, 256u, 0u)
-ROCM_DEC_ENTRY(rocm_dec_verify_256_bf16, dec_verify_body, 256u, 1u)
-ROCM_DEC_ENTRY(rocm_dec_verify_256_fp8, dec_verify_body, 256u, 2u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_64_f32, dec_verify_body, 64u, 0u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_64_bf16, dec_verify_body, 64u, 1u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_64_fp8, dec_verify_body, 64u, 2u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_128_f32, dec_verify_body, 128u, 0u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_128_bf16, dec_verify_body, 128u, 1u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_128_fp8, dec_verify_body, 128u, 2u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_256_f32, dec_verify_body, 256u, 0u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_256_bf16, dec_verify_body, 256u, 1u)
+ROCM_DEC_VERIFY_ENTRY(rocm_dec_verify_256_fp8, dec_verify_body, 256u, 2u)
 
 #if defined(TESSERA_HIP)
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_64_f32, dec_grp_body, 64u, 0u, __launch_bounds__(64))
@@ -769,7 +795,12 @@ ROCM_DEC_ENTRY_AT(
 #endif
 
 // Merges split-K partials and folds optional sinks.
-extern "C" __global__ __launch_bounds__(256) void rocm_dec_merge(
+#if defined(TESSERA_CUDA) && defined(DEC_MERGE_MIN_BLOCKS)
+#define ROCM_DEC_MERGE_BOUNDS __launch_bounds__(256, DEC_MERGE_MIN_BLOCKS)
+#else
+#define ROCM_DEC_MERGE_BOUNDS __launch_bounds__(256)
+#endif
+extern "C" __global__ ROCM_DEC_MERGE_BOUNDS void rocm_dec_merge(
     const float* parts,
     const float* sinks,
     float* out,
@@ -786,6 +817,9 @@ extern "C" __global__ __launch_bounds__(256) void rocm_dec_merge(
     u64 base = u64(list) * splits * stride;
     float best = dec_neg_inf();
     bool any = false;
+#ifdef DEC_MERGE_MIN_BLOCKS
+    #pragma unroll 1
+#endif
     for (u32 s = 0u; s < splits; s++) {
         u64 p = base + u64(s) * stride;
         if (dec_live(parts[p + 1u])) {
@@ -807,6 +841,9 @@ extern "C" __global__ __launch_bounds__(256) void rocm_dec_merge(
     }
     float denom = has_sk ? dec_exp2(sk2 - best) : 0.0f;
     float sum = 0.0f;
+#ifdef DEC_MERGE_MIN_BLOCKS
+    #pragma unroll 1
+#endif
     for (u32 s = 0u; s < splits; s++) {
         u64 p = base + u64(s) * stride;
         float lv = parts[p + 1u];
