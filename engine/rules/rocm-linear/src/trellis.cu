@@ -172,11 +172,22 @@ union alignas(16) dtr_smem {
     struct {
         u32 wtiles[W];
         u32 w_lds[8][192];
-        _Float16 x_hi[R * 128u];
-        _Float16 x_lo[R * 128u];
+        _Float16 x[2u * R * 128u];
     } k;
     float out[16u * NT][128];
 };
+
+// At most eight rows stack lo under hi.
+template <u32 R>
+inline constexpr bool X_PACKED = R <= 8u;
+
+// Rows per staged x tile.
+template <u32 R>
+inline constexpr u32 X_TILE = X_PACKED<R> ? 2u * R : (R < 16u ? R : 16u);
+
+// Offset of the lo half from the hi half.
+template <u32 R>
+inline constexpr u32 X_LO = X_PACKED<R> ? R * 16u : R * 128u;
 
 // Prefill LDS: double-buffered wtiles plus 32-row output staging.
 union alignas(16) pre_smem {
@@ -267,7 +278,7 @@ TESSERA_FN void stage_dtr_x(dtr_smem<NT, W, R>& sm, const float* x, const float*
                 trellis::wht128(v, trellis::INV_SQRT128);
             }
         }
-        store_x_split<(R < 16u ? R : 16u)>(v, lane, r, sm.k.x_hi, sm.k.x_lo);
+        store_x_split<X_TILE<R>>(v, lane, r, sm.k.x, sm.k.x + X_LO<R>);
     }
     prim::block_sync();
 }
@@ -275,17 +286,16 @@ TESSERA_FN void stage_dtr_x(dtr_smem<NT, W, R>& sm, const float* x, const float*
 template <u32 NT, u32 W, u32 R>
 TESSERA_FN void wmma_dtr_x(const dtr_smem<NT, W, R>& sm, f16x16 wf, v8f (&acc)[NT], u32 u,
                            u32 lane) {
-    constexpr u32 RT = R < 16u ? R : 16u;
+    constexpr u32 RT = X_TILE<R>;
     u32 row = lane & 15u;
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         f16x16 xh = {}, xl = {};
-        if (row < RT) {
-            u32 x_off = (ti * 8u + u) * (16u * RT) + row * 16u;
-            xh = *reinterpret_cast<const f16x16*>(sm.k.x_hi + x_off);
-            xl = *reinterpret_cast<const f16x16*>(sm.k.x_lo + x_off);
-        }
+        u32 x_off = (ti * 8u + u) * (16u * RT) + row * 16u;
+        if (row < RT) xh = *reinterpret_cast<const f16x16*>(sm.k.x + x_off);
         acc[ti] = trellis::wmma_f16(acc[ti], xh, wf);
+        if constexpr (X_PACKED<R>) continue;
+        if (row < RT) xl = *reinterpret_cast<const f16x16*>(sm.k.x + X_LO<R> + x_off);
         acc[ti] = trellis::wmma_f16(acc[ti], xl, wf);
     }
 }
@@ -321,6 +331,11 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const float* x, const u8* w
         }
     }
 
+    if constexpr (X_PACKED<R>) {
+        // Slot `i + R/2` holds lo row `2i + R`.
+#pragma unroll
+        for (u32 i = 0u; i < R / 2u; i++) acc[0][i] += acc[0][i + R / 2u];
+    }
     prim::block_sync();
     store_out_block<16u * NT, TURNED, SPLIT>(acc, sm.out, svh, nullptr, nullptr, y, c.r0, m, n,
                                              c.ob, c.split, 0u, c.j, c.lane);
