@@ -351,10 +351,12 @@ TESSERA_FN u32 shf_l(u32 lo, u32 hi, u32 shift) {
 // Low word of `w * C`, `w` < 2^24, without v_mul_lo_u32.
 template <u32 C>
 TESSERA_FN u32 mul_u24_const(u32 w) {
-    u32 lo, hi;
+    u32 lo, out;
     asm("v_mul_u32_u24 %0, %1, %2" : "=v"(lo) : "n"(C & 0x00FFFFFFu), "v"(w));
-    asm("v_mul_u32_u24 %0, %1, %2" : "=v"(hi) : "n"(C >> 24u), "v"(w));
-    return lo + (hi << 24u);
+    asm("v_mad_u32_u24 %0, %1, %2, %3"
+        : "=v"(out)
+        : "v"(w << 16u), "n"((C >> 24u) << 8u), "v"(lo));
+    return out;
 }
 
 TESSERA_FN u32 shfl_u32(u32 v, u32 src) {
@@ -404,8 +406,8 @@ TESSERA_FN u32 decode_pair_f16x2(u32 a, u32 b) {
 TESSERA_FN u32 decode_pmcgx_f16x2(u32 w) {
     u32 x = (mul_u24_const<MCG>(w) & 0x8FFF8FFFu) ^ 0x3B603B60u;
     u32 y = (mul_u24_const<PMCG2>(w) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    f16x2 sum = __builtin_bit_cast(f16x2, x) +
-                __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(y, y, 0x01000302u));
+    f16x2 yv = __builtin_bit_cast(f16x2, y);
+    f16x2 sum = __builtin_bit_cast(f16x2, x) + __builtin_shufflevector(yv, yv, 1, 0);
     return __builtin_bit_cast(u32, sum);
 }
 
