@@ -4,6 +4,7 @@ use crate::kept::Kept;
 use crate::lanes::Lanes;
 use crate::sample::{Sampler, Sampling};
 use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row};
+use std::time::Instant;
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{Rules, TapsBuf, VerifyOut, VisualPrompt, row_bucket};
 use tessera_graph::{DimName, EntryKind, Graph, Role};
@@ -91,7 +92,21 @@ impl Engine {
             return Ok(());
         }
         self.runner.bind(COMMIT, rows as u32);
-        Ok(self.runner.submit(steps)?)
+        let start = Instant::now();
+        // While profiling, the device times the commit alone.
+        let gpu = match self.runner.base().profile.is_some() {
+            true => self.runner.clocked(steps)?,
+            false => {
+                self.runner.submit(steps)?;
+                None
+            }
+        };
+        self.runner
+            .note("engine: commit", start.elapsed().as_secs_f64());
+        if let Some(seconds) = gpu {
+            self.runner.note("engine: commit gpu", seconds);
+        }
+        Ok(())
     }
 
     /// Masks rejected and padded slots, binding `COMMIT` to `v.filled`.
@@ -319,7 +334,9 @@ impl Engine {
         out_slot: Slot,
         logits_slot: Option<Slot>,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        let start = Instant::now();
         self.runner.submit(self.runner.plan().forward())?;
+        let ran = Instant::now();
         let mut ids = self.runner.ids(out_slot)?;
         ids.truncate(rows);
         let lps = if let Some(slot) = logits_slot {
@@ -345,6 +362,10 @@ impl Engine {
         } else {
             None
         };
+        self.runner
+            .note("engine: pick steps", (ran - start).as_secs_f64());
+        self.runner
+            .note("engine: pick read", ran.elapsed().as_secs_f64());
         Ok((ids, lps))
     }
 
@@ -357,8 +378,11 @@ impl Engine {
         vocab_limit: Option<usize>,
         want_lp: bool,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
+        let start = Instant::now();
         let (width, filled, in_slot, out_slot, logits_slot) =
             self.plan_unembed(rows, vocab_limit, want_lp)?;
+        self.runner
+            .note("engine: pick plan", start.elapsed().as_secs_f64());
         if let Some(addr) = h_addr {
             copy_pad_rows(&mut *self.runner, in_slot, addr, (0, rows, filled, width))?;
         } else if let Some(floats) = h_host {
@@ -393,8 +417,11 @@ impl Engine {
         if rows == 1 {
             return self.pick_hidden_ext(Some(addrs[0]), None, 1, vocab_limit, want_lp);
         }
+        let start = Instant::now();
         let (width, filled, in_slot, out_slot, logits_slot) =
             self.plan_unembed(rows, vocab_limit, want_lp)?;
+        self.runner
+            .note("engine: pick plan", start.elapsed().as_secs_f64());
         for (i, &addr) in addrs.iter().enumerate() {
             let pad_to = if i + 1 == rows { filled } else { i + 1 };
             copy_pad_rows(&mut *self.runner, in_slot, addr, (i, 1, pad_to, width))?;
