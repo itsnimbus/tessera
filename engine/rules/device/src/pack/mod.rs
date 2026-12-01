@@ -14,6 +14,7 @@ use tessera_lower::{Backend, LowerPlatform, Rule, Settings};
 
 const MANIFEST_VERSION: u32 = 1;
 const MANIFEST_FILE: &str = "pack.json";
+const DEFAULT_BLOCK: usize = 128;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -35,7 +36,10 @@ struct EntrySpec {
     entry: String,
     #[serde(default = "default_f32")]
     x_form: String,
-    w_form: String,
+    #[serde(default)]
+    w_form: Option<String>,
+    #[serde(default)]
+    w_forms: Vec<String>,
     #[serde(default = "default_f32")]
     y_form: String,
     #[serde(default)]
@@ -53,13 +57,21 @@ struct EntrySpec {
     #[serde(default)]
     k: Bound,
     #[serde(default)]
+    q_width: Bound,
+    #[serde(default)]
+    v_width: Bound,
+    #[serde(default)]
     turned: Option<bool>,
     #[serde(default)]
     post: Option<u32>,
     #[serde(default)]
+    picked: Option<bool>,
+    #[serde(default)]
+    paged: Option<bool>,
+    #[serde(default)]
     block: Option<usize>,
     #[serde(default)]
-    bits: Option<u32>,
+    k2: Option<u32>,
     #[serde(default)]
     book: Option<u32>,
     #[serde(default)]
@@ -169,10 +181,8 @@ fn parse_rules(
     if manifest.version != MANIFEST_VERSION {
         return None;
     }
-    let mut matmul = Vec::new();
-    let mut picked = Vec::new();
-    let mut coded = Vec::new();
-    for spec in manifest.kernels {
+    let mut grouped: [Vec<Arc<AbiEntry>>; 5] = Default::default();
+    for mut spec in manifest.kernels {
         let Some(kind) = AbiKind::parse(&spec.abi) else {
             continue;
         };
@@ -182,7 +192,15 @@ fn parse_rules(
         let Some(backend) = Backend::named(&spec.backend) else {
             continue;
         };
-        if spec.tile[0] == 0 || spec.tile[1] == 0 || spec.threads == 0 || spec.entry.is_empty() {
+        if let Some(single) = spec.w_form.take() {
+            spec.w_forms.push(single);
+        }
+        if spec.w_forms.is_empty()
+            || spec.tile[0] == 0
+            || spec.tile[1] == 0
+            || spec.threads == 0
+            || spec.entry.is_empty()
+        {
             continue;
         }
         let path = root.join(&spec.file);
@@ -202,7 +220,7 @@ fn parse_rules(
             entry: spec.entry,
             digest,
             x_form: spec.x_form,
-            w_form: spec.w_form,
+            w_forms: spec.w_forms,
             y_form: spec.y_form,
             o_form: spec.o_form,
             tile: spec.tile,
@@ -212,34 +230,32 @@ fn parse_rules(
             m: spec.m,
             n: spec.n,
             k: spec.k,
+            q_width: spec.q_width,
+            v_width: spec.v_width,
             turned: spec.turned,
             post: spec.post,
-            block: spec.block.unwrap_or(16),
-            bits: spec.bits,
+            picked: spec.picked,
+            paged: spec.paged,
+            block: spec.block.unwrap_or(DEFAULT_BLOCK),
+            k2: spec.k2,
             book: spec.book,
             guess: spec.guess,
         });
-        match kind {
-            AbiKind::Matmul => matmul.push(entry),
-            AbiKind::PickedMatmul => picked.push(entry),
-            AbiKind::Coded => coded.push(entry),
-        }
+        grouped[kind.slot()].push(entry);
     }
-    Some(build_rules(matmul, picked, coded))
+    Some(build_rules(grouped))
 }
 
-fn build_rules(
-    matmul: Vec<Arc<AbiEntry>>,
-    picked: Vec<Arc<AbiEntry>>,
-    coded: Vec<Arc<AbiEntry>>,
-) -> Vec<&'static Rule> {
+fn build_rules(grouped: [Vec<Arc<AbiEntry>>; 5]) -> Vec<&'static Rule> {
     let mut out = Vec::new();
-    let sets = [
-        ("abi_matmul", AbiKind::Matmul, matmul),
-        ("abi_picked_matmul", AbiKind::PickedMatmul, picked),
-        ("abi_coded", AbiKind::Coded, coded),
+    let specs = [
+        ("abi_matmul", AbiKind::Matmul),
+        ("abi_picked_matmul", AbiKind::PickedMatmul),
+        ("abi_dense_coded", AbiKind::DenseCoded),
+        ("abi_coded", AbiKind::Coded),
+        ("abi_attend", AbiKind::Attend),
     ];
-    for (name, kind, entries) in sets {
+    for ((name, kind), entries) in specs.into_iter().zip(grouped) {
         if entries.is_empty() {
             continue;
         }
