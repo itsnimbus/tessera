@@ -684,6 +684,12 @@ ROCM_DTR_ROWS(rocm_dtr_k3_pmcgx_n1, 3u, trellis::BOOK_PMCGX, true, false, 1u, 4u
 ROCM_DTR_ROWS(rocm_dtr_k3_pmcgx_n1s, 3u, trellis::BOOK_PMCGX, true, true, 1u, 4u)
 ROCM_DTR_ROWS(rocm_dtr_k2_pmcgx_n1, 2u, trellis::BOOK_PMCGX, true, false, 1u, 4u)
 ROCM_DTR_ROWS(rocm_dtr_k2_pmcgx_n1s, 2u, trellis::BOOK_PMCGX, true, true, 1u, 4u)
+ROCM_DTR_ROWS(rocm_dtr_k4_n2, 4u, trellis::BOOK_MCG, true, false, 1u, 8u)
+ROCM_DTR_ROWS(rocm_dtr_k4_n2s, 4u, trellis::BOOK_MCG, true, true, 1u, 8u)
+ROCM_DTR_ROWS(rocm_dtr_k3_pmcgx_n2, 3u, trellis::BOOK_PMCGX, true, false, 1u, 8u)
+ROCM_DTR_ROWS(rocm_dtr_k3_pmcgx_n2s, 3u, trellis::BOOK_PMCGX, true, true, 1u, 8u)
+ROCM_DTR_ROWS(rocm_dtr_k2_pmcgx_n2, 2u, trellis::BOOK_PMCGX, true, false, 1u, 8u)
+ROCM_DTR_ROWS(rocm_dtr_k2_pmcgx_n2s, 2u, trellis::BOOK_PMCGX, true, true, 1u, 8u)
 #undef ROCM_DTR_DEF
 #undef ROCM_DTR_ROWS
 
