@@ -64,15 +64,19 @@ fn dtr_source(t: &TrellisMma) -> Source {
         "dtr_k4_t4s" | "dtr_k4_t4" => "DTR_T4_BLK",
         _ => "DTR_GEN_BLK",
     };
-    trellis_source_with(
-        entry,
-        io_defs(
-            t.min_blocks.map(|v| (def, v as usize)),
-            t.x_bf16,
-            t.y_bf16,
-            false,
-        ),
-    )
+    let mut defs = io_defs(
+        t.min_blocks.map(|v| (def, v as usize)),
+        t.x_bf16,
+        t.y_bf16,
+        false,
+    );
+    defs.push(("DTR_CHUNK", t.chunk.unwrap_or(4) as usize));
+    trellis_source_with(entry, defs)
+}
+
+/// Staging smem: `chunk` grows `btab` past the default 4 blocks.
+fn dtr_smem_for(chunk: Option<u32>) -> usize {
+    DTR_SMEM + chunk.unwrap_or(4).saturating_sub(4) as usize * 2048
 }
 
 fn trellis_name(form: &dyn Stored, rocm: bool, turned: bool, pre: Option<bool>) -> &'static str {
@@ -161,13 +165,14 @@ dtr_mma_kernel! {
         accepts: mma_accepts,
         emits: mma_emits,
         rocm_needs: |t: &TrellisMma| rocm_small_needs(t.tile),
-        cuda_smem: |_: &TrellisMma| DTR_SMEM,
+        cuda_smem: |t: &TrellisMma| dtr_smem_for(t.chunk),
         rocm_entry: rocm_small_entry,
         cuda_source: dtr_source,
         launches: mma_launches,
         load: mma_load,
         extra: {
             x_bf16: bool,
+            chunk: Option<u32>,
         }
     }
 }

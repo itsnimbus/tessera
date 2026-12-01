@@ -58,6 +58,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ks,
         tile: small_tile(m),
         min_blocks: None,
+        chunk: None,
         bits: d.bits,
         book: d.book,
         turned,
