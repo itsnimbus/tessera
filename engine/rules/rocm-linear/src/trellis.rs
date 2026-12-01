@@ -55,7 +55,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return Some(plan_trellis_pre(tree, at, &d, epi, cfg));
     }
     let knob = |name, base| tree.knobs.get("rocm_trellis_mma", name).unwrap_or(base);
-    let targets = [knob("target_small", 80), knob("target_large", 40)];
+    let targets = [knob("target_small", 80), knob("target_large", 96)];
     let ks = dtr_ks_for(m, n, k, knob("narrow_rows", 4), targets);
     let mma = TrellisMma {
         m,
