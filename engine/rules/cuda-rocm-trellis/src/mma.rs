@@ -14,8 +14,8 @@ use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step};
 const ROCM_SMEM_T1: usize = 24 * 1024;
 const ROCM_SMEM_T2: usize = 32 * 1024;
 const ROCM_SMEM_PRE: usize = 21_504;
-/// Rows of x the ROCm `_n1` entries in `trellis.cu` stage.
-const ROCM_NARROW_ROWS: usize = 4;
+/// x rows the ROCm `_n1` and `_n2` entries stage.
+const ROCM_NARROW_ROWS: [usize; 2] = [4, 8];
 
 fn dtr_entry(t: &TrellisMma) -> &'static str {
     match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
@@ -45,8 +45,12 @@ fn rocm_small_entry(t: &TrellisMma) -> &'static str {
             "rocm_dtr_k4_t1s",
             "rocm_dtr_k4_n1",
             "rocm_dtr_k4_n1s",
+            "rocm_dtr_k4_n2",
+            "rocm_dtr_k4_n2s",
         ],
         (4, 0, false) => [
+            "rocm_dtr_k4_p1",
+            "rocm_dtr_k4_p1s",
             "rocm_dtr_k4_p1",
             "rocm_dtr_k4_p1s",
             "rocm_dtr_k4_p1",
@@ -57,18 +61,27 @@ fn rocm_small_entry(t: &TrellisMma) -> &'static str {
             "rocm_dtr_k3_pmcgx_t1s",
             "rocm_dtr_k3_pmcgx_n1",
             "rocm_dtr_k3_pmcgx_n1s",
+            "rocm_dtr_k3_pmcgx_n2",
+            "rocm_dtr_k3_pmcgx_n2s",
         ],
         (2, 2, true) => [
             "rocm_dtr_k2_pmcgx_t1",
             "rocm_dtr_k2_pmcgx_t1s",
             "rocm_dtr_k2_pmcgx_n1",
             "rocm_dtr_k2_pmcgx_n1s",
+            "rocm_dtr_k2_pmcgx_n2",
+            "rocm_dtr_k2_pmcgx_n2s",
         ],
         _ => return generic,
     };
-    let narrow = usize::from(t.m <= ROCM_NARROW_ROWS);
+    let mut rows = 0;
+    for (at, &most) in ROCM_NARROW_ROWS.iter().enumerate().rev() {
+        if t.m <= most {
+            rows = 2 * (at + 1);
+        }
+    }
     match (t.tile, t.ks > 1, t.bits, t.turned) {
-        (16, split, _, _) => set[usize::from(split) + 2 * narrow],
+        (16, split, _, _) => set[usize::from(split) + rows],
         (32, false, 4, true) => "rocm_dtr_k4_t2",
         (32, true, 4, true) => "rocm_dtr_k4_t2s",
         _ => generic,
