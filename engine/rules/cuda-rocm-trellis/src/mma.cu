@@ -30,6 +30,19 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+// Loads the blocks `blk_stream` keeps in flight before it starts.
+template <u32 K, u32 CHUNK>
+static __device__ __forceinline__ void blk_prime(const u8*& gb, u64 sG, u32 total, u32 tid,
+                                                 bool aligned, u32 nw[8]) {
+    trellis::blk_load<K, true>(gb, tid, aligned, nw);
+    if constexpr (trellis::BLK_PAIR<K, CHUNK>) {
+        if (total > 1u) {
+            gb += sG;
+            trellis::blk_load<K, true>(gb, tid, aligned, nw + 4u);
+        }
+    }
+}
+
 // Rotates one 128-vector and stores a B fragment.
 template <bool TURNED>
 static __device__ __forceinline__ void stage_row(const trellis::x_t* xp, const float (&sc)[4], u32* tab,
@@ -136,7 +149,7 @@ static __device__ __forceinline__ void mma_tile(
     bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
     u32 nw[8];
-    trellis::blk_load<K, true>(gb, tid, aligned, nw);
+    blk_prime<K, CHUNK>(gb, sG, blk_per, tid, aligned, nw);
     trellis::word_map wm = trellis::map_word<K>(lane);
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
@@ -153,8 +166,9 @@ static __device__ __forceinline__ void mma_tile(
                                   sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
             }
         }
-        trellis::blk_stream<K, BOOK, NT, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw,
-                                               sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
+        trellis::blk_stream<K, BOOK, NT, CHUNK, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm,
+                                                      nw, sm.k.wtiles, sm.k.btab + (lane << 1u),
+                                                      nb * 512u, acc);
     }
 }
 
@@ -320,7 +334,7 @@ static __device__ __forceinline__ void ptr_body(
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
     bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
     u32 nw[8];
-    trellis::blk_load<K, true>(gb, tid, aligned, nw);
+    blk_prime<K, CHUNK>(gb, sG, blk_per, tid, aligned, nw);
     trellis::word_map wm = trellis::map_word<K>(lane);
     float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
     const trellis::x_t* xr = x + u64(r / repeat) * k;
@@ -334,8 +348,9 @@ static __device__ __forceinline__ void ptr_body(
             if constexpr (TURNED) trellis::load4(sur + col, sc);
             stage_row<TURNED>(xr + col, sc, sm.k.btab + j * 512u, 0u, lane);
         }
-        trellis::blk_stream<K, BOOK, 1u, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw,
-                                               sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, acc);
+        trellis::blk_stream<K, BOOK, 1u, CHUNK, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm,
+                                                      nw, sm.k.wtiles, sm.k.btab + (lane << 1u),
+                                                      nb * 512u, acc);
     }
     trellis::picked_epilogue<TURNED>(
         sm.out, acc[0][0], acc[0][2], sv, n, post, cap, raw, ob, r, j, lane,

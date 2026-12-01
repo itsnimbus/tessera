@@ -801,21 +801,31 @@ TESSERA_FN void blk_stream_k2(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, 
     }
 }
 
+// Whether K-bit blocks pair up in `nw` across `CHUNK`-block chunks.
+template <u32 K, u32 CHUNK>
+constexpr bool BLK_PAIR = K == 2u && CHUNK % 2u == 0u;
+
 // Streams `nb` 64-tile blocks through shared memory into MMA.
-template <u32 K, u32 BOOK, u32 NT, bool EVICT = false>
+template <u32 K, u32 BOOK, u32 NT, u32 CHUNK, bool EVICT = false>
 TESSERA_FN void blk_stream(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j,
                            bool aligned, const word_map& wm, u32 nw[8], u32* wtiles, const u32* xb,
                            u32 xts, float acc[NT][4]) {
-    for (u32 g = 0u; g < nb; g++) {
+    constexpr u32 AHEAD = BLK_PAIR<K, CHUNK> ? 2u : 1u;
+    auto step = [&](u32 g, u32* slot) {
         if (g > 0u) prim::block_sync();
-        blk_store<K>(nw, tid, wtiles);
+        blk_store<K>(slot, tid, wtiles);
         prim::block_sync();
-        if (c0 + g + 1u < total) {
+        if (c0 + g + AHEAD < total) {
             gb += sG;
-            blk_load<K, EVICT>(gb, tid, aligned, nw);
+            blk_load<K, EVICT>(gb, tid, aligned, slot);
         }
-        blk_mma<K, BOOK, NT>(wtiles, xb, xts, j, wm, acc);
-        xb += 512u;
+        blk_mma<K, BOOK, NT>(wtiles, xb + g * 512u, xts, j, wm, acc);
+    };
+    for (u32 g = 0u; g < nb; g += AHEAD) {
+        step(g, nw);
+        if constexpr (AHEAD > 1u) {
+            if (g + 1u < nb) step(g + 1u, nw + 4u);
+        }
     }
 }
 
