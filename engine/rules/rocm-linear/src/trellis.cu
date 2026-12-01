@@ -13,12 +13,13 @@ namespace {
 using trellis::f16x16;
 using trellis::v8f;
 
-// Stores one 128-row split into f16 hi/lo tiles.
+// Stores a 128-row split into `RT`-row f16 hi/lo tiles.
+template <u32 RT>
 TESSERA_FN void store_x_split(const float v[4], u32 lane, u32 r, _Float16* hi_base,
                               _Float16* lo_base) {
     u32 u = lane >> 2u;
     u32 kk = (lane & 3u) << 2u;
-    u32 off = ((r >> 4u) * 8u + u) * 256u + (r & 15u) * 16u + kk;
+    u32 off = ((r >> 4u) * 8u + u) * (16u * RT) + (r & 15u) * 16u + kk;
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
         _Float16 h = static_cast<_Float16>(v[i]);
@@ -165,14 +166,14 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
     }
 }
 
-// `W` words hold one 64-tile block: 512 per code bit.
-template <u32 NT, u32 W = 2048u>
+// Stages `W` code words and `R` x rows per block.
+template <u32 NT, u32 W = 2048u, u32 R = 16u * NT>
 union alignas(16) dtr_smem {
     struct {
         u32 wtiles[W];
         u32 w_lds[8][192];
-        _Float16 x_hi[NT * 2048u];
-        _Float16 x_lo[NT * 2048u];
+        _Float16 x_hi[R * 128u];
+        _Float16 x_lo[R * 128u];
     } k;
     float out[16u * NT][128];
 };
@@ -250,13 +251,13 @@ TESSERA_FN dtr_cta init_dtr_cta(const u8* w, u32 n, u32 k, u32 ks, u32 bits) {
     return c;
 }
 
-template <u32 NT, u32 W>
-TESSERA_FN void stage_dtr_x(dtr_smem<NT, W>& sm, const float* x, const float* suh, u32 r0, u32 m,
-                            u32 k, u32 k_off, u32 j, u32 lane, bool rot) {
+template <u32 NT, u32 W, u32 R>
+TESSERA_FN void stage_dtr_x(dtr_smem<NT, W, R>& sm, const float* x, const float* suh, u32 r0,
+                            u32 m, u32 k, u32 k_off, u32 j, u32 lane, bool rot) {
     float sv[4];
     if (rot) trellis::load4(suh + k_off, sv);
 #pragma unroll
-    for (u32 r = j; r < 16u * NT; r += 8u) {
+    for (u32 r = j; r < R; r += 8u) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (r0 + r < m) {
             trellis::load4(x + u64(r0 + r) * k + k_off, v);
@@ -266,26 +267,31 @@ TESSERA_FN void stage_dtr_x(dtr_smem<NT, W>& sm, const float* x, const float* su
                 trellis::wht128(v, trellis::INV_SQRT128);
             }
         }
-        store_x_split(v, lane, r, sm.k.x_hi, sm.k.x_lo);
+        store_x_split<(R < 16u ? R : 16u)>(v, lane, r, sm.k.x_hi, sm.k.x_lo);
     }
     prim::block_sync();
 }
 
-template <u32 NT, u32 W>
-TESSERA_FN void wmma_dtr_x(const dtr_smem<NT, W>& sm, f16x16 wf, v8f (&acc)[NT], u32 u,
+template <u32 NT, u32 W, u32 R>
+TESSERA_FN void wmma_dtr_x(const dtr_smem<NT, W, R>& sm, f16x16 wf, v8f (&acc)[NT], u32 u,
                            u32 lane) {
+    constexpr u32 RT = R < 16u ? R : 16u;
+    u32 row = lane & 15u;
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
-        u32 x_off = (ti * 8u + u) * 256u + (lane & 15u) * 16u;
-        f16x16 xh = *reinterpret_cast<const f16x16*>(sm.k.x_hi + x_off);
-        f16x16 xl = *reinterpret_cast<const f16x16*>(sm.k.x_lo + x_off);
+        f16x16 xh = {}, xl = {};
+        if (row < RT) {
+            u32 x_off = (ti * 8u + u) * (16u * RT) + row * 16u;
+            xh = *reinterpret_cast<const f16x16*>(sm.k.x_hi + x_off);
+            xl = *reinterpret_cast<const f16x16*>(sm.k.x_lo + x_off);
+        }
         acc[ti] = trellis::wmma_f16(acc[ti], xh, wf);
         acc[ti] = trellis::wmma_f16(acc[ti], xl, wf);
     }
 }
 
-template <u32 K, u32 BOOK, bool TURNED, bool SPLIT, u32 NT, u32 W>
-TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W>& sm, const float* x, const u8* w, const float* suh,
+template <u32 K, u32 BOOK, bool TURNED, bool SPLIT, u32 NT, u32 W, u32 R>
+TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const float* x, const u8* w, const float* suh,
                              const float* svh, float* y, u32 m, u32 n, u32 k, u32 ks) {
     dtr_cta c = init_dtr_cta<K, SPLIT, NT>(w, n, k, ks, K);
     v8f acc[NT];
@@ -653,13 +659,14 @@ TESSERA_FN void rocm_dtr_pre_gen_run(pre_smem& sm, const u16* pre, const u8* w, 
 
 }  // namespace
 
-#define ROCM_DTR_DEF(NAME, K, B, T, S, NT)                                                  \
+#define ROCM_DTR_ROWS(NAME, K, B, T, S, NT, R)                                              \
     extern "C" __global__ __launch_bounds__(256) void NAME(                                 \
         const float* x, const u8* w, const float* suh, const float* svh, float* y, u32 m,   \
         u32 n, u32 k, u32 ks, u32, u32, u32) {                                              \
-        __shared__ dtr_smem<NT, 512u * K> sm;                                               \
+        __shared__ dtr_smem<NT, 512u * K, R> sm;                                            \
         rocm_dtr_run<K, B, T, S, NT>(sm, x, w, suh, svh, y, m, n, k, ks);                  \
     }
+#define ROCM_DTR_DEF(NAME, K, B, T, S, NT) ROCM_DTR_ROWS(NAME, K, B, T, S, NT, 16u * NT)
 
 ROCM_DTR_DEF(rocm_dtr_k4_t1, 4u, trellis::BOOK_MCG, true, false, 1u)
 ROCM_DTR_DEF(rocm_dtr_k4_t1s, 4u, trellis::BOOK_MCG, true, true, 1u)
@@ -671,7 +678,14 @@ ROCM_DTR_DEF(rocm_dtr_k3_pmcgx_t1, 3u, trellis::BOOK_PMCGX, true, false, 1u)
 ROCM_DTR_DEF(rocm_dtr_k3_pmcgx_t1s, 3u, trellis::BOOK_PMCGX, true, true, 1u)
 ROCM_DTR_DEF(rocm_dtr_k2_pmcgx_t1, 2u, trellis::BOOK_PMCGX, true, false, 1u)
 ROCM_DTR_DEF(rocm_dtr_k2_pmcgx_t1s, 2u, trellis::BOOK_PMCGX, true, true, 1u)
+ROCM_DTR_ROWS(rocm_dtr_k4_n1, 4u, trellis::BOOK_MCG, true, false, 1u, 4u)
+ROCM_DTR_ROWS(rocm_dtr_k4_n1s, 4u, trellis::BOOK_MCG, true, true, 1u, 4u)
+ROCM_DTR_ROWS(rocm_dtr_k3_pmcgx_n1, 3u, trellis::BOOK_PMCGX, true, false, 1u, 4u)
+ROCM_DTR_ROWS(rocm_dtr_k3_pmcgx_n1s, 3u, trellis::BOOK_PMCGX, true, true, 1u, 4u)
+ROCM_DTR_ROWS(rocm_dtr_k2_pmcgx_n1, 2u, trellis::BOOK_PMCGX, true, false, 1u, 4u)
+ROCM_DTR_ROWS(rocm_dtr_k2_pmcgx_n1s, 2u, trellis::BOOK_PMCGX, true, true, 1u, 4u)
 #undef ROCM_DTR_DEF
+#undef ROCM_DTR_ROWS
 
 extern "C" __global__ __launch_bounds__(256) void rocm_dtr_gen1(
     const float* x, const u8* w, const float* suh, const float* svh, float* y, u32 m, u32 n, u32 k,
