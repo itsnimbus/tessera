@@ -163,18 +163,13 @@ TESSERA_FN void blk_store(const u32 reg[8], u32 tid, u32* smem) {
 
 #if defined(TESSERA_CUDA)
 
-// Rounds two codebook f16 values to E4M3 without SM89 PTX.
+// Rounds two codebook f16 values, |v| < 512, to E4M3.
 TESSERA_FN u32 narrow_f16x2_e4m3_sw(u32 h) {
-    u32 norm = (h + 0x003F003Fu + ((h >> 7u) & 0x00010001u)) & 0xFF80FF80u;
-    u32 mag = h & 0x7FFF7FFFu, ge = (mag + 0x5C005C00u) & 0x80008000u;
-    if (ge == 0x80008000u) return norm;
-    u32 sub;
-    asm("{.reg .b32 t; add.rn.f16x2 t, %1, %2; sub.rn.f16x2 %0, t, %2;}"
-        : "=r"(sub)
-        : "r"(mag), "r"(0x40004000u));
-    sub |= (h & 0x80008000u);
-    u32 mask = ge | (ge - (ge >> 15u));
-    return (norm & mask) | (sub & ~mask);
+    u32 c, t, r;
+    asm("max.f16x2 %0, %1, %2;" : "=r"(c) : "r"(h & 0x7C007C00u), "r"(0x24002400u));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(t) : "r"(c), "r"(0x5A005A00u), "r"(h));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(c), "r"(0xDA00DA00u), "r"(t));
+    return r | (h & 0x80008000u);
 }
 
 // Rounds two codebook f16 values to E4M3.
