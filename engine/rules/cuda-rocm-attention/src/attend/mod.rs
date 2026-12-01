@@ -3,10 +3,12 @@
 #[cfg(test)]
 mod attend_test;
 mod group_index;
+mod knobs;
 mod stage;
 #[cfg(test)]
 mod stage_test;
 
+use knobs::{resolve_qt_tile, resolve_splits};
 use stage::{StageHost, kept_context, kept_stride, page_shift};
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
@@ -136,15 +138,23 @@ pub(super) fn io_match(bf16: bool, form: &dyn Stored) -> bool {
 }
 
 tessera_lower::knob!("fast_mla_attend", "splits", 1, 32);
+tessera_lower::knob!("fast_mla_attend", "split_goal", 1, 2048);
+tessera_lower::knob!("fast_mla_attend", "split_cap", 1, 32);
 tessera_lower::knob!("fast_mla_attend", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_mla_attend", "reduce_min_blocks", 1, 16);
 tessera_lower::knob!("fast_mla_attend", "reduce_threads", 32, 1024);
 tessera_lower::knob!("fast_mla_attend", "fp8_q", 0, 1);
+tessera_lower::knob!("fast_mla_attend", "i4_v512_min_rows", 1, 128);
+tessera_lower::knob!("fast_mla_attend", "i4_wide_min_heads", 32, 128);
 tessera_lower::knob!("fast_mla_attend_64", "splits", 1, 32);
+tessera_lower::knob!("fast_mla_attend_64", "split_goal", 1, 2048);
+tessera_lower::knob!("fast_mla_attend_64", "split_cap", 1, 32);
 tessera_lower::knob!("fast_mla_attend_64", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_mla_attend_64", "reduce_min_blocks", 1, 16);
 tessera_lower::knob!("fast_mla_attend_64", "reduce_threads", 32, 1024);
 tessera_lower::knob!("fast_gqa_attend", "splits", 1, 32);
+tessera_lower::knob!("fast_gqa_attend", "split_goal", 1, 2048);
+tessera_lower::knob!("fast_gqa_attend", "split_cap", 1, 32);
 tessera_lower::knob!("fast_gqa_attend", "min_blocks", 1, 16);
 tessera_lower::knob!("fast_gqa_attend", "reduce_min_blocks", 1, 16);
 tessera_lower::knob!("fast_indexer", "min_blocks", 1, 16);
@@ -155,29 +165,11 @@ tessera_lower::knob!("fast_indexer", "small_rows", 1, 4096);
 tessera_lower::knob!("fast_indexer", "small_tile_keys", 16, 4096);
 tessera_lower::knob!("fast_indexer", "large_tile_keys", 16, 4096);
 tessera_lower::knob!("fast_indexer", "qt_tile_keys", 32, 4096);
+tessera_lower::knob!("fast_indexer", "qt_small_rows", 1, 4096);
+tessera_lower::knob!("fast_indexer", "qt_small_tile_keys", 32, 4096);
+tessera_lower::knob!("fast_indexer", "qt_long_keys", 1024, 1_048_576);
+tessera_lower::knob!("fast_indexer", "qt_long_tile_keys", 32, 4096);
 tessera_lower::knob!("fast_indexer", "fp8_q", 0, 1);
-
-fn split_count(kind: AttendKind, rows: usize, hgroups: usize) -> usize {
-    let groups = rows * hgroups;
-    match kind {
-        AttendKind::Mla if groups <= 8 => 16,
-        AttendKind::Mla if groups <= 16 => 8,
-        AttendKind::Mla if groups <= 64 => 4,
-        AttendKind::Mla if groups <= 128 => 2,
-        AttendKind::Mla => 1,
-        AttendKind::Mla64 if groups <= 1 => 32,
-        AttendKind::Mla64 if groups <= 2 => 16,
-        AttendKind::Mla64 if groups <= 4 => 8,
-        AttendKind::Mla64 if groups <= 8 => 4,
-        AttendKind::Mla64 if groups <= 16 => 2,
-        AttendKind::Mla64 => 1,
-        AttendKind::Gqa if groups <= 16 => 16,
-        AttendKind::Gqa if groups <= 32 => 8,
-        AttendKind::Gqa if groups <= 64 => 4,
-        AttendKind::Gqa if groups <= 128 => 2,
-        AttendKind::Gqa => 1,
-    }
-}
 
 fn attend_source(k: &SplitAttend) -> Source {
     let def = k.min_blocks.map(|v| {
@@ -519,8 +511,11 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     require!(vf == kv, "key form {kv} and value form {vf} differ");
     let rule = kind.names().0;
     let fp8_q = kind == AttendKind::Mla && tree.knobs.get(rule, "fp8_q").unwrap_or(0) != 0;
-    let i4_v512 = fp8_q && kv == "int4" && out_width == MLA_LATENT && !a.sinks && rows >= 16;
-    let i4_32 = i4_v512 && heads >= 32 && heads.is_multiple_of(32);
+    let i4_min_rows = tree.knobs.get(rule, "i4_v512_min_rows").unwrap_or(16);
+    let i4_min_heads = tree.knobs.get(rule, "i4_wide_min_heads").unwrap_or(32);
+    let i4_v512 =
+        fp8_q && kv == "int4" && out_width == MLA_LATENT && !a.sinks && rows >= i4_min_rows;
+    let i4_32 = i4_v512 && heads >= i4_min_heads && heads.is_multiple_of(32);
     if fb && !i4_32 {
         return None;
     }
@@ -598,10 +593,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let (context, kept) = cache?;
     let entry = entry?;
     let eff = hgroups << usize::from(entry == MLA_I4_32_ENTRY);
-    let splits = tree
-        .knobs
-        .get(rule, "splits")
-        .unwrap_or_else(|| split_count(kind, rows, eff));
+    let splits = resolve_splits(&tree.knobs, rule, kind, rows, eff);
     let min_blocks = tree.knobs.get(rule, "min_blocks").map(|v| v as u32);
     let reduce_min_blocks = tree.knobs.get(rule, "reduce_min_blocks").map(|v| v as u32);
     let (red_threads, custom_threads) =
@@ -918,16 +910,7 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let tile_keys = if let Some(v) = tree.knobs.get("fast_indexer", "tile_keys") {
         v
     } else if qt {
-        let default_qt = if rows <= 8 {
-            256
-        } else if out_keys > 32_768 {
-            2048
-        } else {
-            1024
-        };
-        tree.knobs
-            .get("fast_indexer", "qt_tile_keys")
-            .unwrap_or(default_qt)
+        resolve_qt_tile(&tree.knobs, rows, out_keys)
     } else {
         let small = tree.knobs.get("fast_indexer", "small_rows").unwrap_or(4);
         if rows <= small {

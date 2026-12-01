@@ -15,6 +15,8 @@ const KERNEL_GI: &str = include_str!("group_index.cu");
 const SCORE_BATCH: usize = 64;
 const THREADS: usize = 128;
 
+tessera_lower::knob!("fast_group_index", "score_batch", 1, 128);
+
 /// Wide loads each pool thread moves per row.
 const POOL_ROW_VECTORS: f64 = 4.0;
 /// Exponentials each pool thread owes per row.
@@ -162,7 +164,7 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     source = gi_source("tessera_group_batch"),
     launches = gbatch_launches,
     load = gbatch_load,
-    load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim), (self.group_topk, self.cand_topk, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_bf16, self.tc))),
+    load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim), (self.group_topk, self.cand_topk, self.score_batch, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_bf16, self.tc))),
     unproven,
 )]
 struct FastGroupBatch {
@@ -174,6 +176,7 @@ struct FastGroupBatch {
     dim: usize,
     group_topk: usize,
     cand_topk: usize,
+    score_batch: usize,
     kept: &'static dyn Layout,
     q_bf16: bool,
     hw_bf16: bool,
@@ -230,7 +233,7 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
     } else {
         k.max_groups.div_ceil(128).max(1)
     };
-    let batch = k.rows.clamp(1, SCORE_BATCH);
+    let batch = k.rows.clamp(1, k.score_batch);
     let mut out = Vec::new();
     let mut m0 = 0usize;
     while m0 < k.rows {
@@ -308,7 +311,11 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
     let g_bf16 = q_bf16;
     let tc = site.heads == 16 && site.dim == 128 && g_bf16;
-    let batch = rows.clamp(1, SCORE_BATCH);
+    let score_batch = tree
+        .knobs
+        .get("fast_group_index", "score_batch")
+        .unwrap_or(SCORE_BATCH);
+    let batch = rows.clamp(1, score_batch);
     let scratch_len = batch * max_groups;
     let pool = FastGroupPool {
         seqs: site.seqs,
@@ -350,6 +357,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         dim: site.dim,
         group_topk: site.cfg.group_topk as usize,
         cand_topk: site.cfg.candidate_topk as usize,
+        score_batch,
         kept,
         q_bf16,
         hw_bf16,

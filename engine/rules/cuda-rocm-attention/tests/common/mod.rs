@@ -23,12 +23,26 @@ pub fn kept_graph_sunk(mask: Mask, context: u64, rows: u64, sunk: bool) -> Graph
 /// Kept-KV attention with configurable head dimension and optional sinks.
 #[allow(dead_code)]
 pub fn kept_graph_sunk_dim(mask: Mask, context: u64, rows: u64, dim: u64, sunk: bool) -> Graph {
+    kept_graph_cfg(mask, context, rows, 24, 8, dim, sunk)
+}
+
+/// Kept-KV attention with configurable head counts, dimension, and sinks.
+#[allow(dead_code)]
+pub fn kept_graph_cfg(
+    mask: Mask,
+    context: u64,
+    rows: u64,
+    heads: u64,
+    kv_heads: u64,
+    dim: u64,
+    sunk: bool,
+) -> Graph {
     let m = Model::new(vec![
         Dim::fixed(Seqs, 2),
         Dim::bounded(Context, context),
         Dim::bounded(Rows, rows),
-        Dim::fixed(Heads, 24),
-        Dim::fixed(KvHeads, 8),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(HeadDim, dim),
     ]);
     let q_p = Port {
@@ -84,6 +98,7 @@ pub fn kept_graph_sunk_dim(mask: Mask, context: u64, rows: u64, dim: u64, sunk: 
 }
 
 /// Runs `plan` and the interpreter on `g`: (cosine, max diff).
+#[allow(dead_code)]
 pub fn compare(
     g: &Graph,
     plan: Plan,
