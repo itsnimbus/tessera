@@ -458,6 +458,12 @@ TESSERA_FN void blk_load(const u8* blk, u32 tid, bool aligned, u32 reg[8]) {
     blk_load_k2<2u * K, EVICT>(blk, tid, aligned, reg);
 }
 
+// W-bit code at funnel offset n.
+template <u32 W>
+TESSERA_FN u32 word_at(u32 hi, u32 lo, u32 n) {
+    if (n <= W) return (hi >> (W - n)) & ((1u << (32u - W)) - 1u);
+    return shf_l(lo, hi, n) >> W;
+}
 // Decodes one warp-held tile word into four f16x2 pairs.
 template <u32 K, u32 BOOK>
 TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
@@ -495,17 +501,17 @@ TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
         u32 sp = s0 - (4u - K);
         u32 hi = shf_l(b, a, sp);
         u32 lo = b << sp;
-        frag[0] = decode_pmcgx(shf_l(lo, hi, 0u) >> 12u);
-        frag[2] = decode_pmcgx(shf_l(lo, hi, 2u * K) >> 12u);
-        frag[1] = decode_pmcgx(shf_l(lo, hi, 4u * K) >> 12u);
-        frag[3] = decode_pmcgx(shf_l(lo, hi, 6u * K) >> 12u);
+        frag[0] = decode_pmcgx(word_at<12u>(hi, lo, 0u));
+        frag[2] = decode_pmcgx(word_at<12u>(hi, lo, 2u * K));
+        frag[1] = decode_pmcgx(word_at<12u>(hi, lo, 4u * K));
+        frag[3] = decode_pmcgx(word_at<12u>(hi, lo, 6u * K));
 #endif
     } else {
         u32 hi = shf_l(b, a, s0);
         u32 lo = b << s0;
         u32 st[8];
 #pragma unroll
-        for (u32 s = 0u; s < 8u; s++) st[s] = shf_l(lo, hi, K * s) >> 16u;
+        for (u32 s = 0u; s < 8u; s++) st[s] = word_at<16u>(hi, lo, K * s);
         frag[0] = decode_pair<BOOK>(st[0], st[1]);
         frag[1] = decode_pair<BOOK>(st[4], st[5]);
         frag[2] = decode_pair<BOOK>(st[2], st[3]);
@@ -678,7 +684,7 @@ TESSERA_FN void decode_frag(const u32* words, const lane_map& lm, u32 frag[4]) {
     if constexpr (BOOK == BOOK_PMCGX) {
         u32 p[4];
 #pragma unroll
-        for (u32 q = 0u; q < 4u; q++) p[q] = decode_pmcgx(shf_l(lo, hi, 2u * K * q) >> 12u);
+        for (u32 q = 0u; q < 4u; q++) p[q] = decode_pmcgx(word_at<12u>(hi, lo, 2u * K * q));
         frag[0] = p[0];
         frag[1] = p[2];
         frag[2] = p[1];
@@ -686,7 +692,7 @@ TESSERA_FN void decode_frag(const u32* words, const lane_map& lm, u32 frag[4]) {
     } else {
         u32 st[8];
 #pragma unroll
-        for (u32 s = 0u; s < 8u; s++) st[s] = shf_l(lo, hi, K * s) >> 16u;
+        for (u32 s = 0u; s < 8u; s++) st[s] = word_at<16u>(hi, lo, K * s);
         frag[0] = decode_pair<BOOK>(st[0], st[1]);
         frag[1] = decode_pair<BOOK>(st[4], st[5]);
         frag[2] = decode_pair<BOOK>(st[2], st[3]);
@@ -828,14 +834,14 @@ TESSERA_FN void decode_word_e4m3(u32 raw, const word_map& wm, u32& r_lo, u32& r_
     u32 s0 = (K == 4u) ? 20u : wm.sh;
     if constexpr (BOOK == BOOK_PMCGX) {
         u32 sp = s0 - (4u - K), hi = shf_l(b, a, sp), lo = b << sp;
-        r_lo = decode_pmcgx_e4m3(shf_l(lo, hi, 0u) >> 12u) |
-               (decode_pmcgx_e4m3(shf_l(lo, hi, 2u * K) >> 12u) << 16u);
-        r_hi = decode_pmcgx_e4m3(shf_l(lo, hi, 4u * K) >> 12u) |
-               (decode_pmcgx_e4m3(shf_l(lo, hi, 6u * K) >> 12u) << 16u);
+        r_lo = decode_pmcgx_e4m3(word_at<12u>(hi, lo, 0u)) |
+               (decode_pmcgx_e4m3(word_at<12u>(hi, lo, 2u * K)) << 16u);
+        r_hi = decode_pmcgx_e4m3(word_at<12u>(hi, lo, 4u * K)) |
+               (decode_pmcgx_e4m3(word_at<12u>(hi, lo, 6u * K)) << 16u);
     } else {
         u32 hi = shf_l(b, a, s0), lo = b << s0, st[8];
 #pragma unroll
-        for (u32 s = 0u; s < 8u; s++) st[s] = shf_l(lo, hi, K * s) >> 16u;
+        for (u32 s = 0u; s < 8u; s++) st[s] = word_at<16u>(hi, lo, K * s);
         r_lo = decode_pair_e4m3<BOOK>(st[0], st[1]) | (decode_pair_e4m3<BOOK>(st[2], st[3]) << 16u);
         r_hi = decode_pair_e4m3<BOOK>(st[4], st[5]) | (decode_pair_e4m3<BOOK>(st[6], st[7]) << 16u);
     }
