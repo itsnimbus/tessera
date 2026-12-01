@@ -11,8 +11,9 @@ use tessera_lower::{
     Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, knob,
 };
 
-knob!("tiled", "simds_m", 1, 4);
-knob!("tiled", "simds_n", 1, 4);
+/// Supported SIMD group layouts (rows, columns).
+const LAYOUTS: [(usize, usize); 5] = [(1, 2), (2, 2), (4, 2), (2, 4), (4, 4)];
+knob!("tiled", "simd_layout", 0, LAYOUTS.len() as u64 - 1);
 knob!("tiled", "band", 1, 64);
 knob!("tiled", "block_m", 32, 128);
 knob!("tiled", "block_n", 32, 128);
@@ -748,12 +749,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let lanes = tree.tile_lanes;
     let block_m = get("block_m");
     let block_n = get("block_n");
-    let (simds_m, simds_n) = (get("simds_m"), get("simds_n"));
+    let layout = get("simd_layout").map(|i| LAYOUTS[i]);
     let matches_block = |s: &Schedule| {
         block_m.is_none_or(|m| s.block.0 == m)
             && block_n.is_none_or(|n| s.block.1 == n)
-            && simds_m.is_none_or(|m| s.simds.0 == m)
-            && simds_n.is_none_or(|n| s.simds.1 == n)
+            && layout.is_none_or(|simds| s.simds == simds)
     };
     // Each schedule is one way, so the cheapest wins.
     let draft = |product: &Product, reads: &[Read], (choice, schedule): (usize, &Schedule)| {

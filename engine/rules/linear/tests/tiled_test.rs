@@ -390,6 +390,26 @@ fn linear_selection_knobs() {
         tuned.steps[0].kernel.identity()
     );
 
+    let stock = Device::guess(&host()).favoring("tiled");
+    let name = |dev: &Device, rows| {
+        lower(&g, 0, &[(Rows, rows)], dev).unwrap().steps[0]
+            .kernel
+            .name()
+    };
+    for (i, layout) in [(1, 2), (2, 2), (4, 2), (2, 4), (4, 4)].iter().enumerate() {
+        let mut dev = stock.clone();
+        dev.knobs
+            .parse(&format!("tiled:simd_layout={i},rows=8"))
+            .unwrap();
+        assert!(
+            SCHEDULES
+                .iter()
+                .any(|s| s.name == name(&dev, 8) && s.simds == *layout)
+        );
+        assert_eq!(name(&dev, 9), name(&stock, 9));
+    }
+    assert!(dev.knobs.parse("tiled:simd_layout=5").is_err());
+
     let g_thin = linear(8, 32);
     let mut dev_lanes = Device::guess(&host()).favoring("lanes");
     let mut dev_low = dev_lanes.clone();
