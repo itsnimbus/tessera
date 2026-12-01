@@ -21,6 +21,9 @@ using namespace tessera;
 #ifndef PTR_CHUNK
 #define PTR_CHUNK 4u
 #endif
+#ifndef DTR_CHUNK
+#define DTR_CHUNK 4
+#endif
 #ifndef PTR_K3_MIN_BLOCKS
 #define PTR_K3_MIN_BLOCKS 4
 #endif
@@ -62,7 +65,7 @@ static __device__ void trellis_dispatch(u32 bits, u32 book, A&&... a) {
     }
 }
 
-using dtr_smem = trellis::stage_smem<float[32][128]>;
+using dtr_smem = trellis::stage_smem<float[32][128], (DTR_CHUNK) * 512u>;
 using ptr_smem = trellis::stage_smem<float[128]>;
 
 static __device__ __forceinline__ void dtr_reduce_rows(
@@ -126,7 +129,7 @@ static __device__ __forceinline__ void mma_tile(
     const trellis::x_t* x, const u8* w, const u8* mat, const float* su, u32 ib0, u32 blk_per,
     u32 ob, u32 n, u32 k, u32 nr, RowOf row_of, dtr_smem& sm, float acc[NT][4]) {
     constexpr u32 TB = 32u * K;
-    constexpr u32 CHUNK = 4u / NT;
+    constexpr u32 CHUNK = DTR_CHUNK / NT;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool input_side =
         (*reinterpret_cast<const u32*>(w + 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;

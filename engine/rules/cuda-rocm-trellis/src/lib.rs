@@ -42,6 +42,7 @@ macro_rules! dtr_knobs {
         tessera_lower::knob!($k, "t16_min_blocks", 1, 16);
         tessera_lower::knob!($k, "prep_min_blocks", 1, 16);
         tessera_lower::knob!($k, "reduce_min_blocks", 1, 16);
+        tessera_lower::knob!($k, "chunk", 4, ((48 * 1024 - DTR_SMEM) / 2048 + 4) as u64);
     };
 }
 
@@ -191,6 +192,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         ks,
         tile,
         min_blocks: tree.knobs.get(rule, "min_blocks").map(|v| v as u32),
+        chunk: tree.knobs.get(rule, "chunk").map(|v| v as u32),
         bits: d.bits,
         book: d.book,
         turned,

@@ -887,10 +887,10 @@ TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
 #endif
 
 // Staged codebook and weight tiles, or the output `Out`.
-template <typename Out>
+template <typename Out, u32 BTAB = 2048u>
 union alignas(16) stage_smem {
     struct {
-        u32 btab[2048];
+        u32 btab[BTAB];
         u32 wtiles[2048];
     } k;
     Out out;
