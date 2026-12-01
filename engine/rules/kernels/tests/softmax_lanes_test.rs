@@ -323,3 +323,101 @@ fn load_keys_distinct() {
         key_of(&rm_g, &[(Rows, 8)], &metal, "rope_metal"),
     );
 }
+
+#[test]
+fn lane_softmax_knobs() {
+    use tessera_lower::{Knobs, Shape};
+
+    let mut knobs = Knobs::default();
+    for spec in [
+        "lane_softmax:warps=4",
+        "lane_softmax:block_min=1024",
+        "lane_softmax:wide_block_min=2048",
+        "lane_softmax:block_rows=8",
+        "lane_softmax:wide_block_rows=1024",
+        "lane_softmax:huge_width=8192",
+        "lane_softmax:cache_trips=0",
+        "lane_softmax:ahead=2",
+    ] {
+        knobs.parse(spec).unwrap();
+    }
+    for bad in [
+        "lane_softmax:warps=0",
+        "lane_softmax:warps=64",
+        "lane_softmax:cache_trips=64",
+        "lane_softmax:ahead=0",
+    ] {
+        assert!(knobs.parse(bad).is_err(), "expected {bad} to fail");
+    }
+
+    let g512 = plain_softmax_graph(512);
+    let base_dev = Device::guess(&host()).favoring("lane_softmax");
+    let base_plan = lower(&g512, 0, &[(Rows, 4)], &base_dev).unwrap();
+    assert!(
+        base_plan
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "block_softmax")
+    );
+
+    let mut lane_dev = base_dev.clone();
+    lane_dev.knobs.parse("lane_softmax:block_min=1024").unwrap();
+    let lane_plan = lower(&g512, 0, &[(Rows, 4)], &lane_dev).unwrap();
+    assert!(
+        lane_plan
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "lane_softmax")
+    );
+
+    let g1024 = plain_softmax_graph(1024);
+    let sizes = [(Rows, 2u64)];
+    let mut noise = Noise(23);
+    let inp = fill(&g1024, &g1024.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
+    let want = run(&g1024, &[], 0, std::slice::from_ref(&inp)).unwrap();
+    let base_step = lower(&g1024, 0, &sizes, &base_dev)
+        .unwrap()
+        .steps
+        .into_iter()
+        .find(|s| s.rule == "lane_softmax")
+        .unwrap();
+    let default_key = base_step.kernel.load_key();
+    let Shape::Grid {
+        threads: base_threads,
+        ..
+    } = base_step.launches()[0].shape
+    else {
+        panic!("expected default block grid launch");
+    };
+
+    for specs in [
+        &["lane_softmax:warps=4", "lane_softmax:cache_trips=16"][..],
+        &[
+            "lane_softmax:warps=4",
+            "lane_softmax:cache_trips=0",
+            "lane_softmax:ahead=2",
+        ][..],
+    ] {
+        let mut dev = base_dev.clone();
+        for s in specs {
+            dev.knobs.parse(s).unwrap();
+        }
+        let plan = lower(&g1024, 0, &sizes, &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.rule == "lane_softmax")
+            .unwrap();
+        assert_ne!(step.kernel.load_key(), default_key);
+        let Shape::Grid { threads, .. } = step.launches()[0].shape else {
+            panic!("expected block grid launch");
+        };
+        assert_eq!(threads * 2, base_threads);
+        for settings in runs() {
+            let mut runner = open(plan.clone(), &settings).unwrap();
+            let got = runner.run(&[inp.view()]).unwrap();
+            let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            assert!(diff < 1e-5, "specs={specs:?} diff={diff:e}");
+        }
+    }
+}
