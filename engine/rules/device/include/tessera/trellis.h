@@ -539,6 +539,12 @@ TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
     decode_words<K, BOOK>(shfl_u32(raw, wm.i0), (K == 4u) ? raw : shfl_u32(raw, wm.i1), wm, frag);
 }
 
+// Decodes the staged tile `tw` into four f16x2 pairs.
+template <u32 K, u32 BOOK>
+TESSERA_FN void decode_tile(const u32* tw, const word_map& wm, u32 frag[4]) {
+    decode_words<K, BOOK>(tw[wm.i0], tw[wm.i1], wm, frag);
+}
+
 // Decodes one warp-held tile word (`K2`) into four f16x2 pairs.
 template <u32 K2, u32 BOOK>
 TESSERA_FN void decode_word_k2(u32 raw, const word_map& wm, u32 frag[4]) {
@@ -621,11 +627,11 @@ TESSERA_FN void picked_epilogue(float sm_out[128], float a0, float a1, const flo
 
 #if defined(TESSERA_HIP)
 
-// Decodes one 16x16 tile into an RDNA WMMA fragment.
+// Decodes the staged tile `tw` into an RDNA WMMA fragment.
 template <u32 K, u32 BOOK>
-TESSERA_FN f16x16 decode_tile_hip(u32 raw, const word_map& wm, u32 lane, u32* w_lds) {
+TESSERA_FN f16x16 decode_tile_hip(const u32* tw, const word_map& wm, u32 lane, u32* w_lds) {
     u32 fa[4];
-    decode_word<K, BOOK>(raw, wm, fa);
+    decode_tile<K, BOOK>(tw, wm, fa);
     u32 g = lane >> 2u, p = lane & 3u;
     w_lds[g * 12u + p] = fa[0];
     w_lds[(g + 8u) * 12u + p] = fa[1];
@@ -757,12 +763,6 @@ TESSERA_FN void blk_mma_k2(const u32* wtiles, const u32* xb, u32 xts, u32 j, u32
             mma_m16n8k16(acc[ti], fa, fb);
         }
     }
-}
-
-// Decodes the staged tile `tw` into four f16x2 pairs.
-template <u32 K, u32 BOOK>
-TESSERA_FN void decode_tile(const u32* tw, const word_map& wm, u32 frag[4]) {
-    decode_words<K, BOOK>(tw[wm.i0], tw[wm.i1], wm, frag);
 }
 
 // Decodes one staged 64-tile block into `NT` MMA tiles.
