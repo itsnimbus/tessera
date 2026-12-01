@@ -32,15 +32,23 @@ fn dtr_entry(t: &TrellisMma) -> &'static str {
 }
 
 fn rocm_small_entry(t: &TrellisMma) -> &'static str {
-    match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
-        (16, 4, 0, true, true) => "rocm_dtr_k4_t1s",
-        (16, 4, 0, true, false) => "rocm_dtr_k4_t1",
-        (16, 4, 0, false, true) => "rocm_dtr_k4_p1s",
-        (16, 4, 0, false, false) => "rocm_dtr_k4_p1",
-        (32, 4, 0, true, true) => "rocm_dtr_k4_t2s",
-        (32, 4, 0, true, false) => "rocm_dtr_k4_t2",
-        (16, _, _, _, _) => "rocm_dtr_gen1",
-        (_, _, _, _, _) => "rocm_dtr_gen2",
+    let generic = if t.tile == 16 {
+        "rocm_dtr_gen1"
+    } else {
+        "rocm_dtr_gen2"
+    };
+    let pair = match (t.bits, t.book, t.turned) {
+        (4, 0, true) => ["rocm_dtr_k4_t1", "rocm_dtr_k4_t1s"],
+        (4, 0, false) => ["rocm_dtr_k4_p1", "rocm_dtr_k4_p1s"],
+        (3, 2, true) => ["rocm_dtr_k3_pmcgx_t1", "rocm_dtr_k3_pmcgx_t1s"],
+        (2, 2, true) => ["rocm_dtr_k2_pmcgx_t1", "rocm_dtr_k2_pmcgx_t1s"],
+        _ => return generic,
+    };
+    match (t.tile, t.ks > 1, t.bits, t.turned) {
+        (16, split, _, _) => pair[usize::from(split)],
+        (32, false, 4, true) => "rocm_dtr_k4_t2",
+        (32, true, 4, true) => "rocm_dtr_k4_t2s",
+        _ => generic,
     }
 }
 

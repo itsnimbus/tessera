@@ -665,6 +665,10 @@ ROCM_DTR_DEF(rocm_dtr_k4_p1, 4u, trellis::BOOK_MCG, false, false, 1u)
 ROCM_DTR_DEF(rocm_dtr_k4_p1s, 4u, trellis::BOOK_MCG, false, true, 1u)
 ROCM_DTR_DEF(rocm_dtr_k4_t2, 4u, trellis::BOOK_MCG, true, false, 2u)
 ROCM_DTR_DEF(rocm_dtr_k4_t2s, 4u, trellis::BOOK_MCG, true, true, 2u)
+ROCM_DTR_DEF(rocm_dtr_k3_pmcgx_t1, 3u, trellis::BOOK_PMCGX, true, false, 1u)
+ROCM_DTR_DEF(rocm_dtr_k3_pmcgx_t1s, 3u, trellis::BOOK_PMCGX, true, true, 1u)
+ROCM_DTR_DEF(rocm_dtr_k2_pmcgx_t1, 2u, trellis::BOOK_PMCGX, true, false, 1u)
+ROCM_DTR_DEF(rocm_dtr_k2_pmcgx_t1s, 2u, trellis::BOOK_PMCGX, true, true, 1u)
 #undef ROCM_DTR_DEF
 
 extern "C" __global__ __launch_bounds__(256) void rocm_dtr_gen1(
