@@ -111,13 +111,75 @@ fn topk_flattens_and_selects() {
     let wide = tuned(&dev, &["fast_top_k:min_width=131072"]);
     let declined = picks(&wide, 8, 65_536, 2048);
     assert!(declined.iter().all(|n| !n.starts_with("fast_top_k")));
+
+    // Dispatch threshold knobs steer k, row-kernel, and split boundaries.
+    let small_k = tuned(&dev, &["fast_top_k:min_k=16"]);
+    assert_eq!(picks(&small_k, 1, 65_536, 16), SPLIT);
+    let low_row = tuned(
+        &dev,
+        &[
+            "fast_top_k:target_ctas=1",
+            "fast_top_k:row_min_rows=8",
+            "fast_top_k:row_min_width=8192",
+        ],
+    );
+    assert_eq!(picks(&low_row, 8, 8_192, 2048), ROW);
+    let one_split = tuned(&dev, &["fast_top_k:split_width=65536"]);
+    assert_eq!(picks(&one_split, 64, 65_536, 2048), ROW);
+    let capped = tuned(&dev, &["fast_top_k:target_splits=1"]);
+    assert_eq!(picks(&capped, 64, 65_536, 2048), ROW);
+
+    // Occupancy define knobs specialize the generated CUDA defines.
+    let occ = tuned(
+        &dev,
+        &[
+            "topk:hist_groups=6",
+            "topk:filter_groups=5",
+            "topk:finish_groups=4",
+            "topk:row_groups=2",
+        ],
+    );
+    let g = topk_graph(1, 65_536, 2048);
+    let sizes = [(DimName::Rows, 1), (DimName::Context, 65_536)];
+    let base_plan = lower(&g, 0, &sizes, &dev).unwrap();
+    let occ_plan = lower(&g, 0, &sizes, &occ).unwrap();
+    assert_ne!(
+        base_plan.steps[0].kernel.load_key(),
+        occ_plan.steps[0].kernel.load_key()
+    );
+    let tessera_lower::Source::Fixed { text, .. } = occ_plan.steps[0].kernel.source() else {
+        panic!("expected fixed cuda source");
+    };
+    let cuda_src = text[tessera_lower::Backend::Cuda];
+    assert!(
+        cuda_src.contains("#define TOPK_HIST_GROUPS 6"),
+        "{cuda_src}"
+    );
+    assert!(
+        cuda_src.contains("#define TOPK_FILTER_GROUPS 5"),
+        "{cuda_src}"
+    );
+    assert!(
+        cuda_src.contains("#define TOPK_FINISH_GROUPS 4"),
+        "{cuda_src}"
+    );
+    assert!(cuda_src.contains("#define TOPK_ROW_GROUPS 2"), "{cuda_src}");
 }
 
 /// Knobs to run, and whether they force the split kernels.
-const TUNES: [(&[&str], bool); 3] = [
+const TUNES: [(&[&str], bool); 4] = [
     (&[], false),
     (&["fast_top_k:splits=4"], true),
     (&["fast_top_k:target_ctas=16"], false),
+    (
+        &[
+            "topk:hist_groups=6",
+            "topk:filter_groups=5",
+            "topk:finish_groups=4",
+            "topk:row_groups=2",
+        ],
+        false,
+    ),
 ];
 
 #[test]
