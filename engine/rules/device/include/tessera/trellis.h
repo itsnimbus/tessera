@@ -200,9 +200,11 @@ TESSERA_FN u32 fma_f16x2(u32 a, u32 b, u32 c) {
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 // Rounds two codebook f16 values, |v| < 512, to E4M3.
+template <bool SIGNED_ZERO = true>
 TESSERA_FN u32 narrow_f16x2_e4m3_sw(u32 h) {
     u32 c = max_f16x2(h & 0x7C007C00u, 0x24002400u);
-    return fma_f16x2(c, 0xDA00DA00u, fma_f16x2(c, 0x5A005A00u, h)) | (h & 0x80008000u);
+    u32 r = fma_f16x2(c, 0xDA00DA00u, fma_f16x2(c, 0x5A005A00u, h));
+    return SIGNED_ZERO ? r | (h & 0x80008000u) : r;
 }
 
 #endif
@@ -513,10 +515,11 @@ TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
             e2 = __builtin_amdgcn_ubfe(hi, 4u, 20u);
             e3 = hi & 0xFFFFFu;
         }
-        frag[0] = decode_pmcgx(e0);
-        frag[2] = decode_pmcgx(e1);
-        frag[1] = decode_pmcgx(e2);
-        frag[3] = decode_pmcgx(e3);
+        // Matmul products ignore the sign of zero.
+        frag[0] = narrow_f16x2_e4m3_sw<false>(decode_pmcgx_f16x2(e0));
+        frag[2] = narrow_f16x2_e4m3_sw<false>(decode_pmcgx_f16x2(e1));
+        frag[1] = narrow_f16x2_e4m3_sw<false>(decode_pmcgx_f16x2(e2));
+        frag[3] = narrow_f16x2_e4m3_sw<false>(decode_pmcgx_f16x2(e3));
 #else
         u32 sp = s0 - (4u - K);
         u32 hi = shf_l(b, a, sp);
@@ -645,14 +648,6 @@ TESSERA_FN f16x16 decode_tile_hip(const u32* tw, const word_map& wm, u32 lane, u
     w_lds[(g + 8u) * 12u + p + 4u] = fa[3];
     asm volatile("" ::: "memory");
     return *reinterpret_cast<const f16x16*>(w_lds + (lane & 15u) * 12u);
-}
-
-// Accumulates two f16x2 weight rows against two f16x2 inputs.
-TESSERA_FN void dot_frag_f16(const u32 fa[4], const f16x2* x, float& acc0, float& acc1) {
-    for (u32 i = 0u; i < 4u; i++) {
-        float& acc = (i & 1u) ? acc1 : acc0;
-        acc = __builtin_amdgcn_fdot2(__builtin_bit_cast(f16x2, fa[i]), x[i >> 1u], acc, false);
-    }
 }
 
 #elif defined(TESSERA_CUDA)

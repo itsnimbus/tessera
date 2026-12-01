@@ -11,7 +11,11 @@ use tessera_lower::{Draft, T, Tree};
 
 const ROCM_TRELLIS: &str = include_str!("trellis.cu");
 
-tessera_device::device_module!(pub(crate) rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS));
+/// Packed f16 dot helpers that trellis and MoE kernels share.
+pub(crate) const DOT_CUH: (&str, &str) = ("dot.cuh", include_str!("dot.cuh"));
+const TRELLIS_LOCAL: &[(&str, &str)] = &[DOT_CUH];
+
+tessera_device::device_module!(pub(crate) rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS, TRELLIS_LOCAL));
 
 tessera_lower::knob!("rocm_trellis_mma", "target_small", 1, 1024);
 tessera_lower::knob!("rocm_trellis_mma", "target_large", 1, 1024);

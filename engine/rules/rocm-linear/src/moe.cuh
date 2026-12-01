@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/trellis>
+#include "dot.cuh"
 
 using namespace tessera;
 
@@ -95,7 +96,7 @@ TESSERA_FN void rocm_ptr_u_loop(const u32* wtile, const _Float16 (&xs)[R][128],
         for (u32 ri = 0u; ri < NR; ri++) {
             if (NR == 1u || ri < nr) {
                 const auto* xp = reinterpret_cast<const trellis::f16x2*>(&xs[ri][xoff]);
-                trellis::dot_frag_f16(fa, xp, acc0[ri], acc1[ri]);
+                dot_frag_f16(fa, xp, acc0[ri], acc1[ri]);
             }
         }
     }

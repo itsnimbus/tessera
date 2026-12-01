@@ -3,6 +3,7 @@
 #include <tessera/1/core>
 #include <tessera/1/trellis>
 #include <tessera/1/epilogue>
+#include "dot.cuh"
 
 using namespace tessera;
 
@@ -358,8 +359,8 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const float* x, const u8* w
                 for (u32 r = 0u; r < R; r++) {
                     if (R > 1u && c.r0 + r >= m) break;
                     const auto* xp = reinterpret_cast<const trellis::f16x2*>(xs + r * 256u);
-                    trellis::dot_frag_f16(fa, xp, dot[r][0], dot[r][1]);
-                    trellis::dot_frag_f16(fa, xp + 2u, dot[r][0], dot[r][1]);
+                    dot_frag_f16(fa, xp, dot[r][0], dot[r][1]);
+                    dot_frag_f16(fa, xp + 2u, dot[r][0], dot[r][1]);
                 }
             } else {
                 f16x16 wf = trellis::decode_tile_hip<K, BOOK>(tw, wm, c.lane, w_buf);
