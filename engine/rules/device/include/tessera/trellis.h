@@ -459,11 +459,9 @@ TESSERA_FN u32 word_at(u32 hi, u32 lo, u32 n) {
     if (n <= W) return (hi >> (W - n)) & ((1u << (32u - W)) - 1u);
     return shf_l(lo, hi, n) >> W;
 }
-// Decodes one warp-held tile word into four f16x2 pairs.
+// Decodes tile words `a` and `b` into four f16x2 pairs.
 template <u32 K, u32 BOOK>
-TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
-    u32 a = shfl_u32(raw, wm.i0);
-    u32 b = (K == 4u) ? raw : shfl_u32(raw, wm.i1);
+TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
     u32 s0 = (K == 4u) ? 20u : wm.sh;
     if constexpr (BOOK == BOOK_PMCGX) {
 #if defined(TESSERA_HIP)
@@ -512,6 +510,12 @@ TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
         frag[2] = decode_pair<BOOK>(st[2], st[3]);
         frag[3] = decode_pair<BOOK>(st[6], st[7]);
     }
+}
+
+// Decodes one warp-held tile word into four f16x2 pairs.
+template <u32 K, u32 BOOK>
+TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
+    decode_words<K, BOOK>(shfl_u32(raw, wm.i0), (K == 4u) ? raw : shfl_u32(raw, wm.i1), wm, frag);
 }
 
 // Decodes one warp-held tile word (`K2`) into four f16x2 pairs.
@@ -734,16 +738,21 @@ TESSERA_FN void blk_mma_k2(const u32* wtiles, const u32* xb, u32 xts, u32 j, u32
     }
 }
 
+// Decodes the staged tile `tw` into four f16x2 pairs.
+template <u32 K, u32 BOOK>
+TESSERA_FN void decode_tile(const u32* tw, const word_map& wm, u32 frag[4]) {
+    decode_words<K, BOOK>(tw[wm.i0], tw[wm.i1], wm, frag);
+}
+
 // Decodes one staged 64-tile block into `NT` MMA tiles.
 template <u32 K, u32 BOOK, u32 NT>
-TESSERA_FN void blk_mma(const u32* wtiles, const u32* xb, u32 xts, u32 j, u32 lane,
-                        const word_map& wm, float acc[NT][4]) {
+TESSERA_FN void blk_mma(const u32* wtiles, const u32* xb, u32 xts, u32 j, const word_map& wm,
+                        float acc[NT][4]) {
     constexpr u32 TW = 8u * K;
 #pragma unroll
     for (u32 u = 0u; u < 8u; u++) {
-        u32 raw = (K == 4u || lane < TW) ? wtiles[(u * 8u + j) * TW + lane] : 0u;
         u32 fa[4];
-        decode_word<K, BOOK>(raw, wm, fa);
+        decode_tile<K, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * xts + u * 64u);
@@ -774,8 +783,8 @@ TESSERA_FN void blk_stream_k2(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, 
 // Streams `nb` 64-tile blocks through shared memory into MMA.
 template <u32 K, u32 BOOK, u32 NT, bool EVICT = false>
 TESSERA_FN void blk_stream(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j,
-                           u32 lane, bool aligned, const word_map& wm, u32 nw[8], u32* wtiles,
-                           const u32* xb, u32 xts, float acc[NT][4]) {
+                           bool aligned, const word_map& wm, u32 nw[8], u32* wtiles, const u32* xb,
+                           u32 xts, float acc[NT][4]) {
     for (u32 g = 0u; g < nb; g++) {
         if (g > 0u) prim::block_sync();
         blk_store<K>(nw, tid, wtiles);
@@ -784,7 +793,7 @@ TESSERA_FN void blk_stream(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32
             gb += sG;
             blk_load<K, EVICT>(gb, tid, aligned, nw);
         }
-        blk_mma<K, BOOK, NT>(wtiles, xb, xts, j, lane, wm, acc);
+        blk_mma<K, BOOK, NT>(wtiles, xb, xts, j, wm, acc);
         xb += 512u;
     }
 }

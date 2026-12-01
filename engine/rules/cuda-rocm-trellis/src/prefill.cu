@@ -90,13 +90,11 @@ static __device__ __forceinline__ void dtr_run_mma(const u32* wtiles, const u32*
 #else
     if constexpr (NT >= 2u) {
         if (active_ti < NT) {
-            constexpr u32 TW = 8u * K;
             const u32* xb = btab + (lane << 1u);
 #pragma unroll
             for (u32 u = 0u; u < 8u; u++) {
-                u32 raw = (K == 4u || lane < TW) ? wtiles[(u * 8u + j) * TW + lane] : 0u;
                 u32 fa[4];
-                trellis::decode_word<K, BOOK>(raw, wm, fa);
+                trellis::decode_tile<K, BOOK>(wtiles + (u * 8u + j) * (8u * K), wm, fa);
 #pragma unroll
                 for (u32 ti = 0u; ti < NT; ti++) {
                     if (ti < active_ti) {
@@ -110,7 +108,7 @@ static __device__ __forceinline__ void dtr_run_mma(const u32* wtiles, const u32*
         }
     }
     (void)active_ti;
-    trellis::blk_mma<K, BOOK, NT>(wtiles, btab + (lane << 1u), 512u, j, lane, wm, acc);
+    trellis::blk_mma<K, BOOK, NT>(wtiles, btab + (lane << 1u), 512u, j, wm, acc);
 #endif
 }
 
