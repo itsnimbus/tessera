@@ -7,6 +7,7 @@ mod mm_metal;
 mod moe_metal;
 mod stacked_metal;
 mod tiled_metal;
+mod tiled_metal_knobs;
 mod trellis_metal;
 
 /// Emits only f32 values.

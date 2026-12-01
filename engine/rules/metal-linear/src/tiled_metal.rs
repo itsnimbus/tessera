@@ -9,11 +9,10 @@ use tessera_lower::{
     Term, Tree, sites,
 };
 
-const BLOCK_8X64: (usize, usize, usize) = (8, 64, 64);
-const BLOCK_32X32: (usize, usize, usize) = (32, 32, 32);
-const BLOCK_64X32: (usize, usize, usize) = (64, 32, 32);
-const BLOCK_32X64: (usize, usize, usize) = (32, 64, 32);
-const BLOCK_64X64: (usize, usize, usize) = (64, 64, 32);
+use crate::tiled_metal_knobs::{
+    BLOCK_8X64, BLOCK_32X32, BLOCK_32X64, BLOCK_64X64, TileKind, TiledPolicy,
+};
+
 const THREADS: usize = 128;
 /// Staged bf16 elements a row holds, padding included.
 const STRIDE: usize = 40;
@@ -25,60 +24,15 @@ const GATE2_SMEM: usize = 2 * (BLOCK_32X64.0 + 2 * BLOCK_32X64.1) * STRIDE;
 const CAT_RMS_SMEM: usize = 2 * (BLOCK_32X64.0 + BLOCK_32X64.1) * STRIDE + 64 * 4;
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: usize = 8;
-const MIN_ROWS: usize = 32;
-const SMALL_M_MIN: usize = 7;
-const WIDE_N_M_MIN: usize = 4;
-const WIDE_N_MIN: usize = 8192;
-const SMALL_M_TILE_MAX: usize = 16;
-const SMALL_M_MIN_N: usize = 1024;
-const SMALL_M_MIN_K: usize = 256;
 const SMALL_GATE_MAX_M: usize = 8;
 const SMALL_GATE_SUB: usize = 4;
 const SMALL_GATE_COLS: usize = THREADS / SMALL_GATE_SUB;
 const SMALL_GATE_K_TILE: usize = 128;
-const CAT_RMS_MIN_ROWS: usize = 512;
 const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_W_BYTES: usize = 64;
 pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("tiled_metal.metal");
 const GATE2_SMALL_SOURCE: &str = include_str!("gate2_small.metal");
-
-/// Tile shape variant for `TiledMetal`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum TileKind {
-    T8x64,
-    T32x32,
-    T64x32,
-    T32x64,
-    T64x64,
-}
-
-impl TileKind {
-    fn pick(m: usize, n: usize) -> Self {
-        if m < SMALL_M_TILE_MAX {
-            Self::T8x64
-        } else if n <= BLOCK_32X32.1 {
-            Self::T32x32
-        } else if m >= 512 && n > BLOCK_32X64.1 && n <= 128 {
-            Self::T64x32
-        } else if m >= BLOCK_64X64.0 && m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1) >= 64
-        {
-            Self::T64x64
-        } else {
-            Self::T32x64
-        }
-    }
-
-    fn block(self) -> (usize, usize, usize) {
-        match self {
-            Self::T8x64 => BLOCK_8X64,
-            Self::T32x32 => BLOCK_32X32,
-            Self::T64x32 => BLOCK_64X32,
-            Self::T32x64 => BLOCK_32X64,
-            Self::T64x64 => BLOCK_64X64,
-        }
-    }
-}
 
 /// Elementwise post-op fused into `TiledMetal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -753,6 +707,7 @@ fn push_cat_drafts(
     reads: &[Read],
     post: PostOp,
     tile: TileKind,
+    cat_rms_min_rows: usize,
     drafts: &mut Vec<Draft>,
 ) {
     if post.has_other() || product.n <= BLOCK_32X32.1 {
@@ -774,7 +729,7 @@ fn push_cat_drafts(
         wide: tile == TileKind::T64x64,
     };
     drafts.push(Draft::new(cat, vec![Read::Node(a), Read::Node(b), reads[1]], outputs).choice(1));
-    if product.n > BLOCK_32X64.1 || product.m < CAT_RMS_MIN_ROWS {
+    if product.n > BLOCK_32X64.1 || product.m < cat_rms_min_rows {
         return;
     }
     let Some((xa, eps_a)) = peel_rms(tree, a) else {
@@ -957,23 +912,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return Some(drafts);
     }
-    let small_m = product.m < MIN_ROWS
-        && product.k >= SMALL_M_MIN_K
-        && ((product.m >= SMALL_M_MIN && product.n >= SMALL_M_MIN_N)
-            || (product.m >= WIDE_N_M_MIN && product.n >= WIDE_N_MIN));
+    let policy = TiledPolicy::resolve(&tree.knobs, product.m, &tree.chip);
     let fits = w_form == BF16_FORM.name()
-        && (product.m >= MIN_ROWS || small_m)
+        && policy.accepts_rows(product.m, product.n, product.k)
         && product.k.is_multiple_of(8);
     if !fits {
         return None;
     }
-    if product.m >= MIN_ROWS
+    if product.m >= policy.min_rows
         && let Some(drafts) = match_gate2(tree, &product, &reads, false)
     {
         return Some(drafts);
     }
     let post = PostOp::from_product(&product)?;
-    let tile = TileKind::pick(product.m, product.n);
+    let tile = policy.pick_tile(product.m, product.n);
     let outputs = product.outputs();
     let mut drafts = vec![
         Draft::new(
@@ -987,8 +939,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         )
         .choice(0),
     ];
-    if product.m >= MIN_ROWS {
-        push_cat_drafts(tree, &product, &reads, post, tile, &mut drafts);
+    if product.m >= policy.min_rows {
+        push_cat_drafts(
+            tree,
+            &product,
+            &reads,
+            post,
+            tile,
+            policy.cat_rms_min_rows,
+            &mut drafts,
+        );
     }
     Some(drafts)
 }
