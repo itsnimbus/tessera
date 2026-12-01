@@ -7,7 +7,7 @@ use crate::rule::{Rule, gather};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{DType, Graph, NodeId, Op, PathSeg, Region, layers, sums_ranks};
 
@@ -491,6 +491,7 @@ pub struct Knob {
     pub name: &'static str,
     pub least: u64,
     pub most: u64,
+    pub default: Option<u64>,
 }
 
 gather! {
@@ -547,7 +548,7 @@ pub fn find_knob(kernel: &str, name: &str) -> Option<Knob> {
         .copied()
 }
 
-/// Each empty range, and each name declared twice.
+/// Each empty range, out-of-range default, and duplicate name.
 pub fn knob_faults() -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = Vec::new();
@@ -555,6 +556,14 @@ pub fn knob_faults() -> Vec<String> {
         let spot = (k.kernel, k.name);
         if k.least > k.most {
             out.push(format!("{}:{} has an empty range", k.kernel, k.name));
+        }
+        if let Some(val) = k.default
+            && !(k.least..=k.most).contains(&val)
+        {
+            out.push(format!(
+                "{}:{} default {val} is outside {}..={}",
+                k.kernel, k.name, k.least, k.most
+            ));
         }
         if seen.contains(&spot) {
             out.push(format!("{}:{} is declared twice", k.kernel, k.name));
@@ -568,6 +577,12 @@ pub fn knob_faults() -> Vec<String> {
 #[macro_export]
 macro_rules! knob {
     ($kernel:literal, $name:literal, $least:expr, $most:expr) => {
+        $crate::knob!(@emit $kernel, $name, $least, $most, None);
+    };
+    ($kernel:literal, $name:literal, $least:expr, $most:expr, $default:expr) => {
+        $crate::knob!(@emit $kernel, $name, $least, $most, Some($default));
+    };
+    (@emit $kernel:literal, $name:literal, $least:expr, $most:expr, $default:expr) => {
         const _: () = {
             $crate::rule::scatter! {
                 #[scatter($crate::KNOBS)]
@@ -576,10 +591,30 @@ macro_rules! knob {
                     name: $name,
                     least: $least,
                     most: $most,
+                    default: $default,
                 };
             }
         };
     };
+}
+
+/// One plain knob read observed while explaining a plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnobRead {
+    pub rule: &'static str,
+    pub kernel: String,
+    pub name: String,
+    pub value: Option<usize>,
+    pub default: Option<u64>,
+    pub from: &'static str,
+    pub chosen: bool,
+}
+
+#[derive(Debug)]
+struct KnobTrace {
+    active: bool,
+    rule: &'static str,
+    reads: Vec<KnobRead>,
 }
 
 /// The plan scope a bound `Knobs` resolves against.
@@ -595,6 +630,7 @@ struct Scope {
 pub struct Knobs {
     entries: Vec<(String, u64)>,
     scope: Option<Scope>,
+    trace: Option<Arc<Mutex<KnobTrace>>>,
 }
 
 impl PartialEq for Knobs {
@@ -713,7 +749,46 @@ impl Knobs {
                 rows,
                 chip: chip.into(),
             }),
+            trace: None,
         }
+    }
+
+    /// As `for_plan`, recording plain `get` reads during explain.
+    pub(crate) fn for_plan_traced(&self, rows: Option<u64>, chip: &str) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            scope: Some(Scope {
+                rows,
+                chip: chip.into(),
+            }),
+            trace: Some(Arc::new(Mutex::new(KnobTrace {
+                active: true,
+                rule: "",
+                reads: Vec::new(),
+            }))),
+        }
+    }
+
+    /// Names the rule currently proposing under a traced scope.
+    pub(crate) fn set_rule(&self, rule: &'static str) {
+        if let Some(trace) = &self.trace
+            && let Ok(mut guard) = trace.lock()
+        {
+            guard.rule = rule;
+        }
+    }
+
+    /// Stops tracing and returns every recorded plain knob read.
+    pub(crate) fn take_reads(&self) -> Vec<KnobRead> {
+        let Some(trace) = &self.trace else {
+            return Vec::new();
+        };
+        let Ok(mut guard) = trace.lock() else {
+            return Vec::new();
+        };
+        guard.active = false;
+        guard.rule = "";
+        std::mem::take(&mut guard.reads)
     }
 
     /// The last entry for `knob` that holds at `target`.
@@ -721,8 +796,7 @@ impl Knobs {
         value(knob, None, [&[], &self.set_for(kernel)], None, target)
     }
 
-    /// The value of `kernel:knob` at this scope.
-    pub fn get(&self, kernel: &str, knob: &str) -> Option<usize> {
+    fn lookup(&self, kernel: &str, knob: &str) -> Option<usize> {
         let chip = match &self.scope {
             Some(Scope {
                 rows: Some(rows),
@@ -745,6 +819,50 @@ impl Knobs {
         out
     }
 
+    fn record(&self, kernel: &str, knob: &str, value: Option<usize>) {
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        let Ok(mut guard) = trace.lock() else {
+            return;
+        };
+        if !guard.active || guard.rule.is_empty() {
+            return;
+        }
+        let rule = guard.rule;
+        let dup = guard
+            .reads
+            .iter()
+            .any(|r| r.rule == rule && r.kernel == kernel && r.name == knob && r.value == value);
+        if dup {
+            return;
+        }
+        let default = find_knob(kernel, knob).and_then(|k| k.default);
+        let from = match (value, default) {
+            (Some(_), _) => "recipe",
+            (None, Some(_)) => "default",
+            (None, None) => "unset",
+        };
+        guard.reads.push(KnobRead {
+            rule,
+            kernel: kernel.into(),
+            name: knob.into(),
+            value,
+            default,
+            from,
+            chosen: false,
+        });
+    }
+
+    /// The value of `kernel:knob` at this scope.
+    pub fn get(&self, kernel: &str, knob: &str) -> Option<usize> {
+        let out = self.lookup(kernel, knob);
+        if self.trace.is_some() {
+            self.record(kernel, knob, out);
+        }
+        out
+    }
+
     /// Active `(kernel:knob, value)` pairs for this scope.
     pub fn resolved(&self) -> Vec<(String, u64)> {
         let mut seen = Vec::new();
@@ -758,7 +876,7 @@ impl Knobs {
                 continue;
             }
             seen.push(key);
-            if let Some(got) = self.get(kernel, entry.name) {
+            if let Some(got) = self.lookup(kernel, entry.name) {
                 out.push((format!("{kernel}:{}", entry.name), got as u64));
             }
         }
@@ -770,7 +888,12 @@ impl Knobs {
         Knobs {
             entries: self.entries.iter().chain(&later.entries).cloned().collect(),
             scope: later.scope.clone().or_else(|| self.scope.clone()),
+            trace: later.trace.clone().or_else(|| self.trace.clone()),
         }
+    }
+
+    pub(crate) fn entries(&self) -> &[(String, u64)] {
+        &self.entries
     }
 
     pub fn is_empty(&self) -> bool {

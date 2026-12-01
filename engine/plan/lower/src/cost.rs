@@ -1,6 +1,6 @@
 //! Launch costs on one device, from timed samples.
 
-use crate::form::{BF16_FORM, Load, Pins};
+use crate::form::{BF16_FORM, Load, Pins, Site};
 use crate::kernel_identity;
 use crate::kernels::moved;
 use crate::recipe::{Compute, Knobs, Recipe, Scoped};
@@ -9,7 +9,7 @@ use crate::{Kernel, KernelRef};
 use crate::{Plan, Step};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -691,5 +691,116 @@ impl Device {
         device.model = model(&device.name, device.fit, &device.platform);
         device.generation = fresh();
         Ok(device)
+    }
+
+    /// Canonical words identifying this device's recipe, if cacheable.
+    pub fn recipe_words(&self) -> Option<Vec<u32>> {
+        let mut out = vec![1];
+        push_compute(&mut out, self.compute);
+        push_str(&mut out, self.kept.name());
+        push_str(&mut out, self.pins.weights.name());
+        push_str(&mut out, self.pins.activations.name());
+        push_str(&mut out, self.pins.kept.name());
+        push_str(&mut out, self.pins.outputs.name());
+        push_sites(&mut out, &self.pins.sites);
+        out.push(self.pins.named.len() as u32);
+        for (pat, form) in &self.pins.named {
+            push_str(&mut out, pat);
+            push_str(&mut out, form.name());
+        }
+        out.push(self.pins.spots.len() as u32);
+        for spot in &self.pins.spots {
+            push_str(&mut out, &spot.at);
+            push_opt(&mut out, spot.activations.map(|f| f.name()));
+            push_opt(&mut out, spot.kept.map(|f| f.name()));
+            push_sites(&mut out, &spot.sites);
+        }
+        let entries = self.knobs.entries();
+        out.push(entries.len() as u32);
+        for (spot, val) in entries {
+            push_str(&mut out, spot);
+            out.extend([*val as u32, (*val >> 32) as u32]);
+        }
+        push_opt(&mut out, self.favor.as_deref());
+        push_sorted(&mut out, &self.barred);
+        out.push(self.scoped.len() as u32);
+        for s in &self.scoped {
+            push_str(&mut out, &s.at);
+            push_opt(&mut out, s.favor.as_deref());
+            push_sorted(&mut out, &s.barred);
+            push_opt(&mut out, s.pick.as_deref());
+            match s.compute {
+                Some(c) => {
+                    out.push(1);
+                    push_compute(&mut out, c);
+                }
+                None => out.push(0),
+            }
+        }
+        let mut rules: Vec<(&str, &str, [u64; 2])> = Vec::with_capacity(self.made.len());
+        for r in &self.made {
+            rules.push((r.name, r.module, r.propose.digest()?));
+        }
+        rules.sort_by_key(|(name, _, _)| *name);
+        out.push(rules.len() as u32);
+        for (name, module, [lo, hi]) in rules {
+            push_str(&mut out, module);
+            push_str(&mut out, name);
+            out.extend([lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]);
+        }
+        push_opt(&mut out, self.config.as_deref());
+        Some(out)
+    }
+}
+
+fn push_str(out: &mut Vec<u32>, text: &str) {
+    out.push(text.len() as u32);
+    out.extend(text.bytes().map(u32::from));
+}
+
+fn push_opt(out: &mut Vec<u32>, text: Option<&str>) {
+    match text {
+        Some(s) => {
+            out.push(1);
+            push_str(out, s);
+        }
+        None => out.push(0),
+    }
+}
+
+fn push_compute(out: &mut Vec<u32>, c: Compute) {
+    out.push(match c {
+        Compute::Exact => 0,
+        Compute::Bf16 => 1,
+    });
+}
+
+fn site_tag(site: Site) -> u32 {
+    match site {
+        Site::Norm => 0,
+        Site::Softmax => 1,
+        Site::Logits => 2,
+        Site::Router => 3,
+        Site::Residual => 4,
+        Site::Attention => 5,
+        Site::Matmul => 6,
+    }
+}
+
+fn push_sites(out: &mut Vec<u32>, sites: &BTreeMap<Site, &'static dyn Load>) {
+    out.push(sites.len() as u32);
+    for (&site, form) in sites {
+        out.push(site_tag(site));
+        push_str(out, form.name());
+    }
+}
+
+fn push_sorted(out: &mut Vec<u32>, items: &[String]) {
+    let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    out.push(sorted.len() as u32);
+    for item in sorted {
+        push_str(out, item);
     }
 }

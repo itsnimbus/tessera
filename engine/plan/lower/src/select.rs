@@ -180,7 +180,12 @@ fn select_with(
     .with_compute(device.compute);
     tree.config = device.config.clone();
     tree.chip = device.platform.arch.clone();
-    tree.knobs = device.knobs.for_plan(tree.size(DimName::Rows), &tree.chip);
+    tree.knobs = match explain {
+        true => device
+            .knobs
+            .for_plan_traced(tree.size(DimName::Rows), &tree.chip),
+        false => device.knobs.for_plan(tree.size(DimName::Rows), &tree.chip),
+    };
     tree.lanes = device.platform.limits.lanes;
     let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // The host plays tiles at any lane count.
@@ -243,6 +248,11 @@ fn select_with(
         cover.wanted[t.0 as usize].push(EDGE);
     }
     cover.solve_bottom_up();
+    let knob_reads = if explain {
+        tree.knobs.take_reads()
+    } else {
+        Vec::new()
+    };
     // Roots get buffers. So does whatever a chosen cover reads.
     let mut own: Vec<Option<u32>> = vec![None; tree.len()];
     // A chosen cover computes the roots inside it.
@@ -349,7 +359,7 @@ fn select_with(
     }
     e.out.ranks = tree.parts.ranks() as u32;
     e.out.rank = tree.rank;
-    let report = scan.map(|s| finish_report(s, &cover, &e.out));
+    let report = scan.map(|s| finish_report(s, &cover, &e.out, knob_reads));
     Ok((e.out, report))
 }
 

@@ -706,6 +706,10 @@ macro_rules! kernel_base {
                         name: stringify!($cname),
                         least: *$range.start(),
                         most: *$range.end(),
+                        default: match $crate::kernel_base!(@unset $($unset)?) {
+                            true => None,
+                            false => Some($default as u64),
+                        },
                     };
                 }
             };

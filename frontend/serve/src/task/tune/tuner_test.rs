@@ -1,4 +1,4 @@
-use super::tuner::{Measure, Reload, Tuner, prompts, run, values};
+use super::tuner::{Measure, Reload, Tuner, knob_row, plain_values, prompts, run, values};
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, json, tuned};
 use serde_json::{Value, json};
@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::turns::{Rules, Turns};
-use tessera_engine::{Engine, Knobs, Norm, Pick, Recipe, Settings, Target};
+use tessera_engine::{Engine, KnobRead, Knobs, Norm, Pick, Recipe, Settings, Target};
 use tessera_models::decoder::{Config, Swiglu, stepper};
 use tessera_tasks::api::{Finish, Generator, Params, Sink, Step};
 
@@ -121,7 +121,59 @@ fn schema_kinds() {
         n3["entries"],
         json!([{"value": 3, "rows": null, "chip": "sm_100"}])
     );
-    assert_eq!(find("fast_gemv_bf16", "warps")["kind"], "plain");
+    let plain = find("fast_gemv_bf16", "warps");
+    assert_eq!(
+        (&plain["kind"], &plain["default"]),
+        (&json!("plain"), &Value::Null)
+    );
+    let with_def = knob_row("demo", "tile", (1, 64), Some(16));
+    assert_eq!(
+        (&with_def["kind"], &with_def["default"]),
+        (&json!("plain"), &json!(16))
+    );
+}
+
+#[test]
+fn explain_plain_reads() {
+    let ask = json!({
+        "recipe": {"shape": [["lanes:max_rows,rows=2..8", 4]]},
+        "rows": [1, 4],
+    });
+    let (status, body) = json(&slot(), "/tune/explain", Some(ask));
+    assert_eq!(status, 200, "{body}");
+    let find_lanes = |idx: usize| {
+        body["decode"][idx]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["kind"] == "plain" && v["kernel"] == "lanes" && v["name"] == "max_rows")
+            .cloned()
+            .unwrap_or_else(|| panic!("missing lanes:max_rows at decode[{idx}]"))
+    };
+    let r1 = find_lanes(0);
+    assert_eq!(
+        (&r1["from"], &r1["value"], &r1["default"]),
+        (&json!("unset"), &Value::Null, &Value::Null)
+    );
+    let r4 = find_lanes(1);
+    assert_eq!((&r4["from"], &r4["value"]), (&json!("recipe"), &json!(4)));
+
+    let formatted = plain_values(&[KnobRead {
+        rule: "demo_rule",
+        kernel: "demo".into(),
+        name: "tile".into(),
+        value: None,
+        default: Some(16),
+        from: "default",
+        chosen: true,
+    }]);
+    assert_eq!(
+        formatted,
+        vec![json!({
+            "kind": "plain", "rule": "demo_rule", "kernel": "demo", "name": "tile",
+            "value": 16, "default": 16, "from": "default", "chosen": true,
+        })]
+    );
 }
 
 #[test]

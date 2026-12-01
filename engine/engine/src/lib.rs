@@ -25,6 +25,7 @@ mod probe;
 mod ranks;
 #[cfg(test)]
 mod ranks_test;
+mod retune;
 mod schedule;
 mod target;
 #[cfg(test)]
@@ -78,8 +79,8 @@ pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
-    Compute, Dtype, Filed, Knobs, Pick, Pins, Plan, Recipe, Report, SITES, Settings, Site, Weight,
-    WeightShare, form, kept_row_widths, knobs, labels, rules,
+    Compute, Dtype, Filed, KnobRead, Knobs, Pick, Pins, Plan, Recipe, Report, SITES, Settings,
+    Site, Weight, WeightShare, form, kept_row_widths, knobs, labels, rules,
 };
 pub use tessera_mem::form as storage;
 pub use tessera_mem::{block, trellis};
@@ -192,6 +193,7 @@ pub struct Engine {
     pub(crate) kept_plan: Option<Plan>,
     /// Takes each finished profile in place of printing it.
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
+    loaded: retune::Loaded,
 }
 
 /// Packs `k` edits: ids, adds, reps. Pads are neutral.
@@ -332,13 +334,9 @@ impl Engine {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
         };
-        let first = [Row {
-            slot: 0,
-            token: 0,
-            position: 0,
-        }];
-        let (sizes, _) = launch_of(&first, &[0], slots, context);
+        let (sizes, _) = launch_of(&retune::FIRST, &[0], slots, context);
         let plan = plans.lower(&graph, full, &sizes, &device)?;
+        let loaded = retune::Loaded::from_plan(&plan);
         let lanes = plan.table.zip(recipe.kept.page());
         let (pool, idx_pool) = (plan.pool_pages, plan.index_pool_pages);
         let split_idx = plan.index_table.is_some() && idx_pool > 0;
@@ -420,6 +418,7 @@ impl Engine {
             head_pref: HashMap::new(),
             kept_plan: None,
             profiled: None,
+            loaded,
         })
     }
 

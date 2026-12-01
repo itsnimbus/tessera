@@ -261,6 +261,10 @@ pub trait Propose: Send + Sync {
     fn why_not(&self, _tree: &Tree, _at: T) -> Option<String> {
         None
     }
+    /// Stable content digest for a runtime rule across restarts.
+    fn digest(&self) -> Option<[u64; 2]> {
+        None
+    }
 }
 
 /// The form `rule!` registers.
@@ -325,10 +329,11 @@ impl fmt::Debug for Rule {
     }
 }
 
-/// Rules with one name and module are one rule.
+/// Rules with one name, module and digest are one rule.
 impl PartialEq for Rule {
     fn eq(&self, other: &Self) -> bool {
-        (self.name, self.module) == (other.name, other.module)
+        (self.name, self.module, self.propose.digest())
+            == (other.name, other.module, other.propose.digest())
     }
 }
 

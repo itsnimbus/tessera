@@ -880,6 +880,22 @@ fn module_knob_defines() {
 }
 
 fn check_knob_qualifiers() {
+    assert_eq!(
+        tessera_lower::find_knob("wasm_matmul", "tile")
+            .unwrap()
+            .default,
+        None
+    );
+    let mut def = manifest(ABI, "matmul");
+    def["knobs"] =
+        json!([{"kernel": "wasm_matmul", "name": "warps", "least": 1, "most": 16, "default": 4}]);
+    let _ = tessera_wasm::load(&module(&def, &json!([matmul()]), "")).unwrap();
+    assert_eq!(
+        tessera_lower::find_knob("wasm_matmul", "warps")
+            .unwrap()
+            .default,
+        Some(4)
+    );
     let region_offers = json!([gemm(json!([0, 1]), 16, 32), act(json!({"draft": 0}), 16)]);
     for (region, kind, offers) in [
         (false, "matmul", json!([matmul()])),

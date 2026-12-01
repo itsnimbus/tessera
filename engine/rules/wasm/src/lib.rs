@@ -148,6 +148,19 @@ struct Asking {
     kernels: &'static [Fixed],
     lacks: &'static [Backend],
     sink: Arc<Sink>,
+    digest: [u64; 2],
+}
+
+/// Stable 128-bit content digest of raw wasm module bytes.
+fn bytes_digest(bytes: &[u8]) -> [u64; 2] {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut h = OFFSET ^ (bytes.len() as u128);
+    for &b in bytes {
+        h = (h ^ u128::from(b)).wrapping_mul(PRIME);
+    }
+    h = (h ^ (bytes.len() as u128)).wrapping_mul(PRIME);
+    [h as u64, (h >> 64) as u64]
 }
 
 impl Asking {
@@ -270,6 +283,10 @@ impl Propose for Asking {
     fn why_not(&self, tree: &Tree, at: T) -> Option<String> {
         self.ask(tree, at, false).and_then(Result::err)
     }
+
+    fn digest(&self) -> Option<[u64; 2]> {
+        Some(self.digest)
+    }
 }
 
 pub(crate) fn leak(text: String) -> &'static str {
@@ -312,6 +329,7 @@ impl Module {
                 name: leak(k.name),
                 least: k.least,
                 most: k.most,
+                default: k.default,
             });
         }
         let mut kernels = Vec::with_capacity(manifest.kernels.len());
@@ -329,6 +347,7 @@ impl Module {
                 .leak(),
         };
         let sink = Arc::new(Sink::new(trace));
+        let digest = bytes_digest(bytes);
         let mut rules = Vec::with_capacity(manifest.rules.len());
         for r in manifest.rules {
             let rule = leak(r.name);
@@ -339,6 +358,7 @@ impl Module {
                 kernels,
                 lacks,
                 sink: sink.clone(),
+                digest,
             };
             rules.push(Rule::made(rule, module_path!(), asking));
         }

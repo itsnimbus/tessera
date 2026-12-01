@@ -330,3 +330,90 @@ fn turned_weight_rank() {
         );
     }
 }
+
+tessera_lower::knob!("trace_k", "def_k", 1, 64, 16);
+tessera_lower::knob!("trace_k", "raw_k", 1, 64);
+
+fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let node = tree.node(at);
+    if !matches!(node.term, Term::Stage(Stage::Softmax)) {
+        return None;
+    }
+    let _ = (
+        tree.knobs.get("trace_k", "def_k"),
+        tree.knobs.get("trace_k", "def_k"),
+        tree.knobs.get("trace_k", "raw_k"),
+    );
+    Some(vec![Draft::new(
+        Map::plain(vec![MapStage::Scale(1.0)]),
+        [node.args[0]],
+        tree.elements(at),
+    )])
+}
+
+fn propose_trace_lose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if matches!(tree.node(at).term, Term::Stage(Stage::Softmax)) {
+        let _ = tree.knobs.get("trace_k", "def_k");
+    }
+    None
+}
+
+#[test]
+fn knob_explain_trace() {
+    use tessera_lower::{explain, find_knob, knob_faults};
+
+    assert_eq!(find_knob("trace_k", "def_k").unwrap().default, Some(16));
+    assert_eq!(find_knob("trace_k", "raw_k").unwrap().default, None);
+    assert!(knob_faults().is_empty());
+
+    let win = Rule::made("trace_win", "way_zone_test", propose_trace_win as ProposeFn);
+    let lose = Rule::made(
+        "trace_lose",
+        "way_zone_test",
+        propose_trace_lose as ProposeFn,
+    );
+    let g = stage_chain(vec![Dim::bounded(Rows, 16)], &[Stage::Softmax]);
+    let mut dev = Device::default()
+        .zoned(Cluster::cpu("cpu"))
+        .adding(win)
+        .adding(lose)
+        .favoring("trace_win");
+    let rep = explain(&g, 0, &[(Rows, 8)], &dev).unwrap();
+    let got: Vec<_> = rep
+        .knobs
+        .iter()
+        .map(|r| {
+            (
+                r.rule,
+                r.name.as_str(),
+                r.value,
+                r.default,
+                r.from,
+                r.chosen,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("trace_lose", "def_k", None, Some(16), "default", false),
+            ("trace_win", "def_k", None, Some(16), "default", true),
+            ("trace_win", "raw_k", None, None, "unset", true),
+        ]
+    );
+
+    dev.knobs.parse("trace_k:def_k=32,rows=4..12").unwrap();
+    let hit = explain(&g, 0, &[(Rows, 8)], &dev).unwrap();
+    assert!(
+        hit.knobs
+            .iter()
+            .any(|r| r.rule == "trace_win" && r.value == Some(32) && r.from == "recipe")
+    );
+    let miss = explain(&g, 0, &[(Rows, 2)], &dev).unwrap();
+    assert!(
+        miss.knobs
+            .iter()
+            .any(|r| r.rule == "trace_win" && r.value.is_none() && r.from == "default")
+    );
+    assert!(lower(&g, 0, &[(Rows, 8)], &dev).is_ok());
+}

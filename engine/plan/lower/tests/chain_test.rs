@@ -520,6 +520,7 @@ fn knobs_and_prefixes() {
         name: "tile",
         least: 8,
         most: 64,
+        default: None,
     });
     assert!(find_knob("guest_test_k", "tile").is_some());
     let mut k = Knobs::default();
@@ -545,6 +546,7 @@ fn scoped_plain_knobs() {
             name,
             least: 1,
             most: 64,
+            default: None,
         });
     }
     let mut knobs = Knobs::default();
@@ -621,6 +623,7 @@ fn unbound_rank_uniform() {
         name: "two_shot",
         least: 0,
         most: 1 << 20,
+        default: None,
     });
     let mut chip_only = Knobs::default();
     chip_only

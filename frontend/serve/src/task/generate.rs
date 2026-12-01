@@ -769,6 +769,24 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             batch.reuse();
         }
         let stopped = serve(batch, &mut jobs, &seat, tuner.as_deref())?;
+        let stopped = match (stopped, &tuner) {
+            (Stopped::Retune(held, recipe), Some(tuner)) => {
+                let start = Instant::now();
+                let fast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine.retune(&recipe)
+                }));
+                if matches!(fast, Ok(Ok(true))) {
+                    let secs = start.elapsed().as_secs_f64();
+                    tuner.loaded(&engine, &recipe, secs, None);
+                    seat.loaded(engine.bytes(), secs, engine.memory());
+                    source.recipe = *recipe;
+                    parked = held;
+                    continue;
+                }
+                Stopped::Retune(held, recipe)
+            }
+            (other, _) => other,
+        };
         drop(engine);
         engine = match (stopped, &tuner) {
             (Stopped::Retune(held, recipe), Some(tuner)) => {
