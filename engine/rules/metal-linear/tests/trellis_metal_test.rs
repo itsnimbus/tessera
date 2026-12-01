@@ -8,9 +8,11 @@ use tessera_codegen::trellis::{INPUT_SIDE, packed};
 use tessera_graph::DimName::{Ffn, Hidden, Rows};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Pins, Plan, Source, Weight, lower};
+use tessera_lower::{
+    Device, Knobs, Limits, Pins, Plan, Platform, Recipe, Shape, Source, Weight, lower,
+};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{
     DType, Dim, EntryKind, Graph, Linear, Model, Port, Role, TensorType, Vector, Weights,
@@ -32,10 +34,14 @@ struct DenseWeights {
 
 /// Mode: 0 plain, 1 rotated, 2 rotated without trailing `sv`.
 fn dense_graph(mode: u8) -> Graph {
+    sized_graph(mode, INP, OUT)
+}
+
+fn sized_graph(mode: u8, inp: usize, out: usize) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Rows, 128),
-        Dim::fixed(Hidden, INP as u64),
-        Dim::fixed(Ffn, OUT as u64),
+        Dim::fixed(Hidden, inp as u64),
+        Dim::fixed(Ffn, out as u64),
     ]);
     let w: DenseWeights = tessera_trace::declare(&m);
     let ty = TensorType::new([Rows, Hidden], DType::F32);
@@ -134,4 +140,134 @@ fn metal_trellis_matches_cpu() {
             );
         }
     }
+}
+
+fn metal_dev(arch: &str, knobs: Knobs) -> Device {
+    let platform = Platform {
+        backend: "metal".into(),
+        arch: arch.into(),
+        name: "Apple M4 Pro".into(),
+        units: 20,
+        bandwidth: 273e9,
+        ..Platform::assumed(Limits::assumed())
+    };
+    let form = named("trellis_k2_pmcgx").unwrap();
+    let recipe = Recipe {
+        shape: knobs,
+        ..Recipe::default()
+    };
+    Device::guess(&host())
+        .on(platform)
+        .with(&recipe)
+        .favoring(RULE)
+        .pinned(Pins::default().pin("w", form))
+}
+
+fn grid_of(plan: &Plan, want: &str) -> (usize, usize) {
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want))
+        .unwrap_or_else(|| panic!("missing step {want}"));
+    match step.kernel.launches(step)[0].shape {
+        Shape::Grid { across, down, .. } => (across, down),
+        other => panic!("unexpected shape {other:?}"),
+    }
+}
+
+#[test]
+fn knob_bounds_checked() {
+    let mut knobs = Knobs::default();
+    assert!(knobs.set("trellis_metal:mid_rows", 8).is_ok());
+    assert!(knobs.set("trellis_metal:mid_rows", 64).is_ok());
+    assert!(knobs.set("trellis_metal:mid_rows", 7).is_err());
+    assert!(knobs.set("trellis_metal:mid_rows", 65).is_err());
+
+    assert!(knobs.set("trellis_metal:split_goal", 1).is_ok());
+    assert!(knobs.set("trellis_metal:split_goal", 1024).is_ok());
+    assert!(knobs.set("trellis_metal:split_goal", 0).is_err());
+    assert!(knobs.set("trellis_metal:split_goal", 1025).is_err());
+
+    assert!(knobs.set("trellis_metal:split_max_rows", 8).is_ok());
+    assert!(knobs.set("trellis_metal:split_max_rows", 9).is_err());
+}
+
+#[test]
+fn mid_rows_widened() {
+    for mode in [1u8, 2u8] {
+        let g = dense_graph(mode);
+        let base = metal_dev("apple9", Knobs::default());
+        let p24 = lower(&g, 0, &[(Rows, 24)], &base).unwrap();
+        assert_eq!(entries(&p24), vec!["tm_turn_in_pf", "tm_pmcgx_k2_pf32"]);
+        assert_eq!(grid_of(&p24, "tm_pmcgx_k2_pf32"), (1, 1));
+
+        let mut knobs = Knobs::default();
+        knobs.set("trellis_metal:mid_rows", 48).unwrap();
+        let wide = metal_dev("apple9", knobs);
+
+        let p24 = lower(&g, 0, &[(Rows, 24)], &wide).unwrap();
+        assert_eq!(entries(&p24), vec!["tm_pmcgx_k2_pf16"]);
+        assert_eq!(grid_of(&p24, "tm_pmcgx_k2_pf16"), (1, 2));
+
+        let p48 = lower(&g, 0, &[(Rows, 48)], &wide).unwrap();
+        assert_eq!(entries(&p48), vec!["tm_pmcgx_k2_pf16"]);
+        assert_eq!(grid_of(&p48, "tm_pmcgx_k2_pf16"), (1, 3));
+
+        let p64 = lower(&g, 0, &[(Rows, 64)], &wide).unwrap();
+        assert_eq!(entries(&p64), vec!["tm_turn_in_pf", "tm_pmcgx_k2_pf64"]);
+        assert_eq!(grid_of(&p64, "tm_pmcgx_k2_pf64"), (1, 1));
+    }
+}
+
+#[test]
+fn split_goal_widened() {
+    let g = sized_graph(1, 1024, 16384);
+    let base = metal_dev("apple9", Knobs::default());
+    let p_base = lower(&g, 0, &[(Rows, 1)], &base).unwrap();
+    assert_eq!(entries(&p_base), vec!["tm_turn_in_swiz", "tm_pmcgx_k2_d1"]);
+    assert_eq!(grid_of(&p_base, "tm_pmcgx_k2_d1"), (128, 1));
+
+    let mut knobs = Knobs::default();
+    knobs.set("trellis_metal:split_goal", 512).unwrap();
+    let wide = metal_dev("apple9", knobs);
+    let p_wide = lower(&g, 0, &[(Rows, 1)], &wide).unwrap();
+    assert_eq!(
+        entries(&p_wide),
+        vec!["tm_turn_in_swiz", "tm_pmcgx_k2_d1", "tm_reduce"]
+    );
+    assert_eq!(grid_of(&p_wide, "tm_pmcgx_k2_d1"), (512, 1));
+}
+
+#[test]
+fn scoped_knobs_honored() {
+    let g = dense_graph(1);
+    let mut knobs = Knobs::default();
+    knobs
+        .set("trellis_metal:mid_rows,rows=17..48,chip=apple9", 48)
+        .unwrap();
+
+    let hit = metal_dev("apple9", knobs.clone());
+    let p24 = lower(&g, 0, &[(Rows, 24)], &hit).unwrap();
+    assert_eq!(entries(&p24), vec!["tm_pmcgx_k2_pf16"]);
+
+    let miss_chip = metal_dev("apple8", knobs);
+    let p24_miss = lower(&g, 0, &[(Rows, 24)], &miss_chip).unwrap();
+    assert_eq!(
+        entries(&p24_miss),
+        vec!["tm_turn_in_pf", "tm_pmcgx_k2_pf32"]
+    );
+
+    let wide_g = sized_graph(1, 1024, 16384);
+    let mut sk_knobs = Knobs::default();
+    sk_knobs
+        .set("trellis_metal:split_goal,rows=1..2,chip=apple9", 512)
+        .unwrap();
+    let sk_hit = metal_dev("apple9", sk_knobs.clone());
+    let p1 = lower(&wide_g, 0, &[(Rows, 1)], &sk_hit).unwrap();
+    assert_eq!(grid_of(&p1, "tm_pmcgx_k2_d1"), (512, 1));
+    let p4 = lower(&wide_g, 0, &[(Rows, 4)], &sk_hit).unwrap();
+    assert_eq!(grid_of(&p4, "tm_pmcgx_k2_d4"), (128, 1));
+    let sk_miss = metal_dev("apple8", sk_knobs);
+    let p1_miss = lower(&wide_g, 0, &[(Rows, 1)], &sk_miss).unwrap();
+    assert_eq!(grid_of(&p1_miss, "tm_pmcgx_k2_d1"), (128, 1));
 }

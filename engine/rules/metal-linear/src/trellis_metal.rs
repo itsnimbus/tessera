@@ -1,9 +1,10 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
-use tessera_graph::Order;
+use tessera_graph::{DimName, Order};
 use tessera_linear::Dense;
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, Unscaled, group_launch, group_load};
 use tessera_lower::{
     Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, knob,
@@ -29,23 +30,28 @@ const GRP_SMEM: usize = 8 * BLOCK * 4 + GRP_BM * 4;
 const GUESS: f64 = 2.0e-11;
 
 knob!("trellis_metal", "splits", 1, 16);
+// Only decode kernels (m <= 8) reduce split-K partials.
 knob!("trellis_metal", "split_max_rows", 1, 8);
-knob!("trellis_metal", "split_goal", 1, 128);
-knob!("trellis_metal", "mid_rows", 8, 16);
+knob!("trellis_metal", "split_goal", 1, 1024);
+knob!("trellis_metal", "mid_rows", 8, 64);
 
-fn split_k(knobs: &Knobs, m: usize, n: usize, k: usize) -> usize {
+fn split_k(knobs: &Knobs, target: &Target<'_>, m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
-    let max_rows = knobs.get("trellis_metal", "split_max_rows").unwrap_or(8);
+    let max_rows = knobs
+        .at("trellis_metal", "split_max_rows", target)
+        .unwrap_or(8);
     if m > max_rows || ibs <= 1 {
         return 1;
     }
-    if let Some(s) = knobs.get("trellis_metal", "splits") {
+    if let Some(s) = knobs.at("trellis_metal", "splits", target) {
         let s = s.min(ibs);
         if ibs.is_multiple_of(s) {
             return s;
         }
     }
-    let goal = knobs.get("trellis_metal", "split_goal").unwrap_or(80);
+    let goal = knobs
+        .at("trellis_metal", "split_goal", target)
+        .unwrap_or(80);
     let want = goal.div_ceil(n / BLOCK).clamp(1, 8).min(ibs);
     (1..=ibs.min(8))
         .filter(|d| ibs.is_multiple_of(*d))
@@ -548,10 +554,17 @@ fn build_drafts(t: TrellisMetal, x: T, w: T, suh: Option<T>, svh: Option<T>) -> 
     vec![Draft::new(t, reads, m * n)]
 }
 
-fn drafts(d: &Dense, knobs: &Knobs) -> Vec<Draft> {
+fn drafts(d: &Dense, tree: &Tree) -> Vec<Draft> {
     let [m, n, k] = [d.m, d.n, d.k];
-    let splits = split_k(knobs, m, n, k);
-    let mid_rows = knobs.get("trellis_metal", "mid_rows").unwrap_or(16);
+    let target = Target {
+        rows: tree.size(DimName::Rows).unwrap_or(m as u64),
+        chip: &tree.chip,
+    };
+    let splits = split_k(&tree.knobs, &target, m, n, k);
+    let mid_rows = tree
+        .knobs
+        .at("trellis_metal", "mid_rows", &target)
+        .unwrap_or(16);
     let (suh, svh) = match d.turn {
         Some([u, v]) => (Some(u), Some(v)),
         None => (None, None),
@@ -607,8 +620,15 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
     if tree.elements(suh) != k || tree.node(suh).form.name() != "f32" {
         return Some(Err("rotation scale mismatch".into()));
     }
-    let splits = split_k(&tree.knobs, m, n, k);
-    let mid_rows = tree.knobs.get("trellis_metal", "mid_rows").unwrap_or(16);
+    let target = Target {
+        rows: tree.size(DimName::Rows).unwrap_or(m as u64),
+        chip: &tree.chip,
+    };
+    let splits = split_k(&tree.knobs, &target, m, n, k);
+    let mid_rows = tree
+        .knobs
+        .at("trellis_metal", "mid_rows", &target)
+        .unwrap_or(16);
     let kernel = TrellisMetal {
         shape: [m, n, k],
         splits,
@@ -626,7 +646,7 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
 
 fn eval_metal(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(res) = Dense::find(tree, at, BLOCK) {
-        return Some(res.map(|d| drafts(&d, &tree.knobs)));
+        return Some(res.map(|d| drafts(&d, tree)));
     }
     eval_unscaled_rotated(tree, at)
 }
