@@ -66,6 +66,9 @@ tessera_lower::knob!("p2p_sum", "grid", 1, 128);
 tessera_lower::knob!("p2p_sum", "min_blocks", 1, 16);
 tessera_lower::knob!("p2p_sum", "crossover", 0, MAX_BYTES as u64);
 tessera_lower::knob!("p2p_sum", "scatter_crossover", 0, MAX_BYTES as u64);
+tessera_lower::knob!("p2p_sum", "collect_grid_bytes", 1, MAX_BYTES as u64);
+tessera_lower::knob!("p2p_sum", "collect_max_grid", 1, 128);
+tessera_lower::knob!("p2p_sum", "small_grid_sm_div", 1, 16);
 pub(crate) const LARGE_GRID: u32 = 16;
 const COLLECT_GRID_MAX: u32 = 64;
 const COLLECT_GRID_BYTES: usize = 1 << 20;
@@ -194,6 +197,8 @@ pub struct P2p<D: Device> {
     threads: u32,
     large_grid: u32,
     collect_grid: u32,
+    collect_grid_bytes: usize,
+    small_grid_sm_div: u32,
     cross: [usize; 2],
     timeout_ticks: u64,
     schedule: Schedule,
@@ -256,23 +261,26 @@ where
             return Err(Error::Comm(CommError::Fit(what)));
         }
         let options = Options::plain(backend::<D>()?);
-        let most = knobs
-            .get("p2p_sum", "threads")
-            .map_or(MAX_THREADS, |t| t as u32);
+        let platform = ctx.platform();
+        let get = crate::settings(
+            knobs,
+            "p2p_sum",
+            &platform.arch,
+            &["crossover", "scatter_crossover"],
+        )?;
+        let most = get("threads").map_or(MAX_THREADS, |t| t as u32);
         let limit = ctx.platform().limits.group_threads as u32;
         let threads = (limit.min(most) & !31).max(32);
         let units = (ctx.platform().units as u32).max(1);
-        let grid_knob = knobs.get("p2p_sum", "grid").map(|g| (g as u32).min(units));
+        let grid_knob = get("grid").map(|g| (g as u32).min(units));
         let large_grid = grid_knob.unwrap_or(LARGE_GRID.min(units));
-        let collect_grid =
-            grid_knob.unwrap_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX).min(units));
+        let cap = get("collect_max_grid").map_or(COLLECT_GRID_MAX, |v| v as u32);
+        let collect_grid = grid_knob.unwrap_or((units / 2).max(LARGE_GRID).min(cap).min(units));
         let cross = [
-            knobs.get("p2p_sum", "crossover").unwrap_or(CROSS[0]),
-            knobs
-                .get("p2p_sum", "scatter_crossover")
-                .unwrap_or(CROSS[1]),
+            get("crossover").unwrap_or(CROSS[0]),
+            get("scatter_crossover").unwrap_or(CROSS[1]),
         ];
-        let min_blocks = knobs.get("p2p_sum", "min_blocks");
+        let min_blocks = get("min_blocks");
         let source = source();
         let text = flatten("p2p.kernel", &source, &|_| None, &options)?.text;
         let text = match min_blocks {
@@ -368,6 +376,8 @@ where
             threads,
             large_grid,
             collect_grid,
+            collect_grid_bytes: get("collect_grid_bytes").unwrap_or(COLLECT_GRID_BYTES),
+            small_grid_sm_div: get("small_grid_sm_div").unwrap_or(6) as u32,
             cross,
             timeout_ticks,
             schedule: Schedule::Auto,
@@ -404,7 +414,7 @@ where
         if grid > 1 {
             grid = large_grid.unwrap_or(grid);
             if self.ctx.active_lane() != 0 {
-                let cap = (self.ctx.platform().units as u32 / 6).clamp(4, 16);
+                let cap = (self.ctx.platform().units as u32 / self.small_grid_sm_div).clamp(4, 16);
                 grid = grid.min(cap);
             }
         }
@@ -474,7 +484,7 @@ where
             && u64::from(start) == u64::from(self.rank) * u64::from(len)
             && u64::from(len) * u64::from(self.ranks) == u64::from(total);
         let bytes = if even { len as usize } else { total as usize } * 4;
-        let grid_hint = if bytes >= COLLECT_GRID_BYTES {
+        let grid_hint = if bytes >= self.collect_grid_bytes {
             self.collect_grid
         } else {
             self.large_grid
@@ -499,7 +509,7 @@ where
         wire: DType,
     ) -> Result<(), Error> {
         let (start, part, limit) = slice;
-        let grid_hint = if bytes >= COLLECT_GRID_BYTES {
+        let grid_hint = if bytes >= self.collect_grid_bytes {
             self.collect_grid
         } else {
             self.large_grid

@@ -11,6 +11,34 @@ mod whole_test;
 
 use tessera_device::resident;
 
+use tessera_lower::{Knobs, module::Target};
+
+/// Resolves launch settings without letting ranks choose different protocols.
+fn settings<'a>(
+    knobs: &'a Knobs,
+    rule: &'a str,
+    chip: &'a str,
+    global: &[&str],
+) -> Result<impl Fn(&str) -> Option<usize> + 'a, resident::Error> {
+    for (spot, _) in knobs.entries() {
+        let Some((key, scope)) = spot.split_once(',') else {
+            continue;
+        };
+        let Some((owner, name)) = key.split_once(':') else {
+            continue;
+        };
+        if owner == rule
+            && (global.contains(&name) || scope.split(',').any(|q| q.starts_with("rows=")))
+        {
+            return Err(resident::Error::Plan(format!(
+                "unsupported collective scope: {spot}"
+            )));
+        }
+    }
+    let target = Target { rows: 0, chip };
+    Ok(move |key: &str| knobs.at(rule, key, &target))
+}
+
 /// Bytes of `prim::Timing` (`enabled`, `waited`, `moved`, `t0`, `t1`).
 pub(crate) const TIMING_BYTES: usize = 40;
 

@@ -28,6 +28,9 @@ const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(300);
 
+tessera_lower::knob!("arx_sum", "single_lane_bytes", 0, 2 << 20);
+tessera_lower::knob!("arx_sum", "single_cta_bytes", 0, 512 << 10);
+tessera_lower::knob!("arx_sum", "pipe_gather_bytes", 0, 16 << 20);
 tessera_lower::knob!("arx_sum", "max_grid", 1, 256);
 tessera_lower::knob!("arx_sum", "gather_max_grid", 1, 256);
 tessera_lower::knob!("arx_sum", "two_shot_bytes", 0, 128 << 20);
@@ -96,6 +99,9 @@ pub struct Arx<D: Device> {
     max_grid_cap: u32,
     gather_max_grid: u32,
     two_shot_bytes: usize,
+    single_lane_bytes: usize,
+    single_cta_bytes: usize,
+    pipe_gather_bytes: usize,
     timeout_ticks: u64,
     timed: bool,
     last: [u64; 2],
@@ -114,6 +120,18 @@ where
 {
     /// Compiles arx kernels on `ctx` over `link`.
     pub fn on(ctx: &D, link: ArxLink, knobs: &Knobs) -> Result<Self, Error> {
+        let platform = ctx.platform();
+        let get = crate::settings(
+            knobs,
+            "arx_sum",
+            &platform.arch,
+            &[
+                "two_shot_bytes",
+                "single_lane_bytes",
+                "single_cta_bytes",
+                "pipe_gather_bytes",
+            ],
+        )?;
         let options = Options {
             backend: backend::<D>()?,
             remote_kv: false,
@@ -130,22 +148,16 @@ where
             &options,
         )?
         .text;
-        if let Some(mb) = knobs.get("arx_sum", "min_blocks") {
+        if let Some(mb) = get("min_blocks") {
             let v = mb.to_string();
             let prefix = tessera_lower::define_prefix([("ARX_MIN_BLOCKS", v.as_str())])
                 .expect("valid cuda define");
             text = format!("{prefix}{text}");
         }
         let default_grid = (ctx.platform().units as u32 / 3).clamp(16, 48);
-        let max_grid_cap = knobs
-            .get("arx_sum", "max_grid")
-            .map_or(default_grid, |v| v as u32);
-        let gather_max_grid = knobs
-            .get("arx_sum", "gather_max_grid")
-            .map_or(64, |v| v as u32);
-        let two_shot_bytes = knobs
-            .get("arx_sum", "two_shot_bytes")
-            .unwrap_or(TWO_SHOT_BYTES);
+        let max_grid_cap = get("max_grid").map_or(default_grid, |v| v as u32);
+        let gather_max_grid = get("gather_max_grid").map_or(64, |v| v as u32);
+        let two_shot_bytes = get("two_shot_bytes").unwrap_or(TWO_SHOT_BYTES);
         let wired = |base: &str| -> Result<[<D as Device>::Kernel; 3], Error> {
             let k = |w: &str| ctx.compile(&text, &format!("tessera_arx_{base}_{w}"));
             Ok([k("bf16")?, k("f32")?, k("fp8")?])
@@ -180,6 +192,9 @@ where
             max_grid_cap,
             gather_max_grid,
             two_shot_bytes,
+            single_lane_bytes: get("single_lane_bytes").unwrap_or(SINGLE_LANE_BYTES),
+            single_cta_bytes: get("single_cta_bytes").unwrap_or(SINGLE_CTA_BYTES),
+            pipe_gather_bytes: get("pipe_gather_bytes").unwrap_or(PIPE_GATHER_BYTES),
             timeout_ticks,
             timed: false,
             last: [0; 2],
@@ -229,14 +244,14 @@ where
         let mut args = self.base_args();
         args.u64(from).u64(to).u32(n);
         let wbytes = wire_bytes(wire, n as usize);
-        let single = !two && self.mem.mesh && wbytes <= SINGLE_LANE_BYTES;
+        let single = !two && self.mem.mesh && wbytes <= self.single_lane_bytes;
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
             self.mem.lanes
         };
         self.finish_args_with(&mut args, lanes);
-        let grid = if !two && wbytes <= SINGLE_CTA_BYTES {
+        let grid = if !two && wbytes <= self.single_cta_bytes {
             1
         } else {
             self.grid(n.div_ceil(pipe_step(wire)), self.max_grid_cap)
@@ -271,7 +286,7 @@ where
         if !fits {
             return Ok(false);
         }
-        let single = self.mem.mesh && self.mem.lanes > 1 && wbytes <= SINGLE_LANE_BYTES;
+        let single = self.mem.mesh && self.mem.lanes > 1 && wbytes <= self.single_lane_bytes;
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -352,7 +367,7 @@ where
             let f = from + (r0 * width * 4) as u64;
             let t = to + (r0 * cols * 4) as u64;
             let bytes = r_cnt * width * 4;
-            let single = self.mem.mesh && bytes <= SINGLE_LANE_BYTES;
+            let single = self.mem.mesh && bytes <= self.single_lane_bytes;
             let lanes = if single {
                 self.mem.lanes | LANES_SINGLE_BIT
             } else {
@@ -361,7 +376,7 @@ where
             let mut args = self.base_args();
             args.u64(f).u64(t).u32(r_cnt as u32).u32(width as u32);
             self.finish_args_with(&mut args, lanes);
-            let grid = if bytes <= SINGLE_CTA_BYTES {
+            let grid = if bytes <= self.single_cta_bytes {
                 1
             } else {
                 self.grid((r_cnt * cols) as u32 / (THREADS * 4), 64)
@@ -438,7 +453,7 @@ where
         let pipelined = self.mem.mesh
             && aligned
             && part.is_multiple_of(part_align)
-            && wire_bytes(wire, total) > PIPE_GATHER_BYTES;
+            && wire_bytes(wire, total) > self.pipe_gather_bytes;
         let max_part = match (pipelined, wire) {
             (true, _) => (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align,
             (false, DType::Fp8) => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
@@ -450,9 +465,9 @@ where
             let off4 = (off * 4) as u64;
             let use_pipe = pipelined
                 && n.is_multiple_of(part_align)
-                && wire_bytes(wire, n * ranks) > PIPE_GATHER_BYTES;
+                && wire_bytes(wire, n * ranks) > self.pipe_gather_bytes;
             let wbytes = wire_bytes(wire, n);
-            let single = !use_pipe && self.mem.mesh && wbytes <= SINGLE_LANE_BYTES;
+            let single = !use_pipe && self.mem.mesh && wbytes <= self.single_lane_bytes;
             let lanes = if single {
                 self.mem.lanes | LANES_SINGLE_BIT
             } else {
@@ -465,7 +480,7 @@ where
                 .u32(n as u32);
             self.finish_args_with(&mut args, lanes);
             let elems = (n * ranks) as u32;
-            let grid = match (use_pipe, wbytes <= SINGLE_CTA_BYTES) {
+            let grid = match (use_pipe, wbytes <= self.single_cta_bytes) {
                 (true, _) => self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap),
                 (false, true) => 1,
                 (false, false) => self.grid(elems.div_ceil(pipe_step(wire)), self.gather_max_grid),

@@ -34,6 +34,7 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 pub const RELAY: usize = ROOM as usize * 4;
 
 tessera_lower::knob!("grid_sum", "threads", 32, 1024);
+tessera_lower::knob!("grid_sum", "room_words", 1, (RELAY / 4) as u64);
 tessera_lower::knob!("grid_sum", "share", 1, 256);
 tessera_lower::knob!("grid_sum", "min_blocks", 1, 16);
 
@@ -90,6 +91,7 @@ struct Grid<D: Device, L> {
     job: DeviceBuffer<D>,
     /// The grid stays running across unprofiled submits until drop.
     running: bool,
+    room: u32,
     /// Whether sums record wait and transfer ticks.
     timed: bool,
     /// Wait and move ticks at the last `spent`.
@@ -139,7 +141,7 @@ where
         }
         let at = self.job.device_ptr();
         let words = [at as u32, (at >> 32) as u32];
-        self.resident.start(&[ROOM, words[0], words[1]])?;
+        self.resident.start(&[self.room, words[0], words[1]])?;
         self.running = true;
         Ok(())
     }
@@ -206,7 +208,7 @@ where
             && total > 0
             && part.is_multiple_of(rows)
             && total.is_multiple_of(rows)
-            && total / rows <= ROOM as usize;
+            && total / rows <= self.room as usize;
         if !fits {
             return Ok(false);
         }
@@ -284,13 +286,13 @@ where
     L: Link + 'static,
 {
     let options = Options::plain(tessera_device::resident::backend::<D>()?);
-    let most = knobs
-        .get("grid_sum", "threads")
-        .map_or(THREADS, |t| t as u32);
+    let platform = ctx.platform();
+    let get = crate::settings(knobs, "grid_sum", &platform.arch, &["room_words"])?;
+    let most = get("threads").map_or(THREADS, |t| t as u32);
     let limit = ctx.platform().limits.group_threads as u32;
     let threads = (limit.min(most) & !31).max(32);
-    let share = knobs.get("grid_sum", "share").map_or(SHARE, |s| s as u32);
-    let min_blocks = knobs.get("grid_sum", "min_blocks");
+    let share = get("share").map_or(SHARE, |s| s as u32);
+    let min_blocks = get("min_blocks");
     let mut text = flatten("sum.cu", KERNEL, &|_| None, &options)?.text;
     let mut defs = Vec::new();
     if threads != THREADS {
@@ -315,6 +317,7 @@ where
         hand,
         job,
         running: false,
+        room: get("room_words").map_or(ROOM, |n| n as u32),
         timed: false,
         last: [0; 2],
     }))

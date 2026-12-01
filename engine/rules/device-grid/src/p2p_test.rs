@@ -52,3 +52,20 @@ fn p2p_layout_and_schedule() {
     assert_eq!(pick(1024, 3, Schedule::Butterfly, CROSS), (1, 1));
     assert_eq!(pick(1024, 2, Schedule::Butterfly, CROSS), (0, 1));
 }
+
+#[test]
+fn collective_scopes() {
+    let mut knobs = tessera_lower::Knobs::default();
+    knobs
+        .parse("p2p_sum:collect_max_grid=24,chip=sm_120")
+        .unwrap();
+    for (chip, expected) in [("sm_120", Some(24)), ("sm_80", None)] {
+        let get = crate::settings(&knobs, "p2p_sum", chip, &["crossover"]).unwrap();
+        assert_eq!(get("collect_max_grid"), expected);
+    }
+    for spec in ["p2p_sum:crossover=128,chip=sm_80", "p2p_sum:grid=2,rows=1"] {
+        let mut knobs = tessera_lower::Knobs::default();
+        knobs.parse(spec).unwrap();
+        assert!(crate::settings(&knobs, "p2p_sum", "sm_120", &["crossover"]).is_err());
+    }
+}
