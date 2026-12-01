@@ -68,6 +68,11 @@ fn wire_bytes(wire: DType, elems: usize) -> usize {
     }
 }
 
+/// Protocol depends only on the shared geometry, never rank-local pointers.
+fn pipe_gather(mesh: bool, wire: DType, part: usize, ranks: usize, threshold: usize) -> bool {
+    mesh && part.is_multiple_of(pipe_align(wire)) && wire_bytes(wire, part * ranks) > threshold
+}
+
 /// Whole floats that `bytes` hold on `wire`.
 fn wire_elems(wire: DType, bytes: usize) -> usize {
     match wire {
@@ -449,11 +454,8 @@ where
             return Ok(false);
         };
         let part_align = pipe_align(wire);
-        let aligned = (from & 15) == 0 && (to & 15) == 0;
-        let pipelined = self.mem.mesh
-            && aligned
-            && part.is_multiple_of(part_align)
-            && wire_bytes(wire, total) > self.pipe_gather_bytes;
+        let pipe = |n| pipe_gather(self.mem.mesh, wire, n, ranks, self.pipe_gather_bytes);
+        let pipelined = pipe(part);
         let max_part = match (pipelined, wire) {
             (true, _) => (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align,
             (false, DType::Fp8) => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
@@ -463,9 +465,7 @@ where
         while off < part {
             let n = (part - off).min(max_part);
             let off4 = (off * 4) as u64;
-            let use_pipe = pipelined
-                && n.is_multiple_of(part_align)
-                && wire_bytes(wire, n * ranks) > self.pipe_gather_bytes;
+            let use_pipe = pipelined && pipe(n);
             let wbytes = wire_bytes(wire, n);
             let single = !use_pipe && self.mem.mesh && wbytes <= self.single_lane_bytes;
             let lanes = if single {

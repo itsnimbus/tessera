@@ -345,6 +345,22 @@ TESSERA_FN void stage_scatter(ctl* c, u32* blocks, u64* state, u8* send0, const 
     }
 }
 
+// Alignment selects local I/O, not the wire protocol.
+TESSERA_FN float4 gather_load4(const float* p, u64 i) {
+    if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) return reinterpret_cast<const float4*>(p)[i];
+    p += i * 4ull;
+    return make_float4(p[0], p[1], p[2], p[3]);
+}
+
+TESSERA_FN void gather_store4(float* p, u64 i, float4 v) {
+    if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) {
+        reinterpret_cast<float4*>(p)[i] = v;
+    } else {
+        p += i * 4ull;
+        p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w;
+    }
+}
+
 // Unpacks arrived 8-piece gather slices into rank-strided output rows.
 template <Wire W>
 TESSERA_FN bool unpack_gather(ctl* c, const u64* flag, u64* state, const u8* send, const u8* recv,
@@ -365,15 +381,11 @@ TESSERA_FN bool unpack_gather(ctl* c, const u64* flag, u64* state, const u8* sen
                 if (skip_me && r == me) continue;
                 bool is_me = (r == me);
                 const u8* rp = is_me ? send : recv + recv_off(par, r, nr);
-                float4* dst_r = reinterpret_cast<float4*>(dst) + u64(r) * dst_v_stride;
+                float* dst_r = dst + u64(r) * dst_v_stride * 4ull;
                 for (u32 j = b_lo + tid; j < b_hi; j += stride) {
                     float4 v0, v1, v2, v3;
                     prim::unpack_fp8_blk(load_fp8_blk(rp, j, is_me), v0, v1, v2, v3);
-                    float4* dp = dst_r + (u64(j) << 2);
-                    dp[0] = v0;
-                    dp[1] = v1;
-                    dp[2] = v2;
-                    dp[3] = v3;
+                    store_f32x16(dst_r, j, (reinterpret_cast<u64>(dst_r) & 15ull) == 0ull, v0, v1, v2, v3);
                 }
             }
         } else {
@@ -394,13 +406,13 @@ TESSERA_FN bool unpack_gather(ctl* c, const u64* flag, u64* state, const u8* sen
                                        : load_cv4(rp + u64(j) * 16ull);
                     float4 a, b;
                     unpack_bf16x8(pk, a, b);
-                    reinterpret_cast<float4*>(dst)[idx * 2ull] = a;
-                    reinterpret_cast<float4*>(dst)[idx * 2ull + 1ull] = b;
+                    gather_store4(dst, idx * 2ull, a);
+                    gather_store4(dst, idx * 2ull + 1ull, b);
                 } else {
                     const float* fp = reinterpret_cast<const float*>(rp);
                     float4 v = r == me ? reinterpret_cast<const float4*>(fp)[j]
                                        : prim::load_fresh4(fp + u64(j) * 4ull);
-                    reinterpret_cast<float4*>(dst)[idx] = v;
+                    gather_store4(dst, idx, v);
                 }
             }
         }
@@ -538,8 +550,9 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
             u32 b_lo = u32(p_lo << 6);
             u32 b_hi = u32(p_hi << 6);
             for (u32 j = b_lo + tid; j < b_hi; j += stride) {
-                const float4* sp = reinterpret_cast<const float4*>(src) + (u64(j) << 2);
-                store_fp8_blk(send, j, pack_fp8_16(sp[0], sp[1], sp[2], sp[3]));
+                float4 a, b, c0, d;
+                load_f32x16(src, j, (from_p & 15ull) == 0ull, a, b, c0, d);
+                store_fp8_blk(send, j, pack_fp8_16(a, b, c0, d));
             }
         } else {
             piece_bounds(slice, p, lo, hi);
@@ -547,12 +560,12 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
             u32 v_hi = u32(hi >> 4);
             for (u32 j = v_lo + tid; j < v_hi; j += stride) {
                 if constexpr (W == Wire::Bf16) {
-                    float4 a = reinterpret_cast<const float4*>(src)[u64(j) * 2ull];
-                    float4 b = reinterpret_cast<const float4*>(src)[u64(j) * 2ull + 1ull];
+                    float4 a = gather_load4(src, u64(j) * 2ull);
+                    float4 b = gather_load4(src, u64(j) * 2ull + 1ull);
                     *reinterpret_cast<uint4*>(send + u64(j) * 16ull) = pack_bf16x8(a, b);
                 } else {
                     *reinterpret_cast<float4*>(send + u64(j) * 16ull) =
-                        reinterpret_cast<const float4*>(src)[j];
+                        gather_load4(src, j);
                 }
             }
         }

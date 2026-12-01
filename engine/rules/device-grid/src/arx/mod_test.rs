@@ -33,3 +33,13 @@ fn arx_kernel_flattens() {
     assert!(disjoint(u64::MAX - 0x400, 0x400, 0x1000, 0x400));
     assert!(!disjoint(u64::MAX - 0x400, 0x400, u64::MAX - 0x200, 0x200));
 }
+
+#[test]
+fn gather_protocol_geometry() {
+    use super::{DType, pipe_gather};
+    // Eight floats per rank, regardless of pointer alignment.
+    assert!(pipe_gather(true, DType::F32, 8, 2, 0));
+    assert!(pipe_gather(true, DType::F32, 8, 2, 63));
+    assert!(!pipe_gather(true, DType::F32, 8, 2, 64));
+    assert!(!pipe_gather(true, DType::F32, 7, 2, 0));
+}
