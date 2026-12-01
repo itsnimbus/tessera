@@ -203,14 +203,9 @@ fn check_selection(platform: Platform, prefix: &str) {
 
     if prefix == "cuda_decode" {
         let mut tuned = dev.clone();
-        for (key, val) in [("warps", 8), ("split_goal", 1), ("short_row_cap", 8)] {
-            tuned
-                .knobs
-                .set(
-                    &format!("cuda_decode_sunk:{key},rows=1..8,chip=sm_120"),
-                    val,
-                )
-                .unwrap();
+        for flag in ["warps=8", "split_goal=1", "short_row_cap=8"] {
+            let flag = format!("cuda_decode_sunk:{flag},rows=1..8,chip=sm_120");
+            tuned.knobs.parse(&flag).unwrap();
         }
         tuned
             .knobs
@@ -224,19 +219,24 @@ fn check_selection(platform: Platform, prefix: &str) {
             assert_eq!(plan.steps.len(), 1);
             assert_eq!(plan.steps[0].kernel.source().entry(), name);
         }
-        let select = |rows| lower(&g_long, 0, &[(Rows, rows), (Context, 1024)], &tuned).unwrap();
-        assert!(
-            !select(8)
-                .steps
-                .iter()
-                .any(|s| s.kernel.name().starts_with(prefix))
-        );
-        assert!(
-            select(9)
-                .steps
-                .iter()
-                .any(|s| s.kernel.name() == "cuda_decode_split")
-        );
+        let mut wide = tuned.clone();
+        for flag in ["warps=16,rows=1", "min_blocks=4"] {
+            wide.knobs
+                .parse(&format!("cuda_decode_sunk:{flag}"))
+                .unwrap();
+        }
+        let plan = lower(&g_long, 0, &[(Rows, 1), (Context, 1024)], &wide).unwrap();
+        let Source::Fixed { entry, text } = plan.steps[0].kernel.source() else {
+            unreachable!()
+        };
+        assert_eq!(entry, "w16_rocm_dec_sunk_128_f32");
+        assert!(text[Backend::Cuda].contains("#define DEC_MIN_BLOCKS 1\n"));
+        let names = |rows| {
+            let p = lower(&g_long, 0, &[(Rows, rows), (Context, 1024)], &tuned).unwrap();
+            p.steps.iter().map(|s| s.kernel.name()).collect::<Vec<_>>()
+        };
+        assert!(!names(8).iter().any(|n| n.starts_with(prefix)));
+        assert!(names(9).contains(&"cuda_decode_split"));
     }
 
     // Prefill rows above the decode limit skip decode.

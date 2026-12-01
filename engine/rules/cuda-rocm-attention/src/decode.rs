@@ -693,7 +693,11 @@ fn build_decode_drafts(
     };
     let min_blocks = match (cuda, path) {
         (true, Path::Single) => {
-            get("min_blocks").or_else(|| (warps != WARPS).then(|| (16 / warps).max(1)))
+            // Reserve the stock register budget: at most 16 resident warps.
+            let cap = 16 / warps;
+            get("min_blocks")
+                .map(|blocks| blocks.min(cap))
+                .or_else(|| (warps != WARPS).then_some(cap))
         }
         (true, Path::Verify) => get("min_blocks").map(|mb| mb.min(4)),
         _ => None,
