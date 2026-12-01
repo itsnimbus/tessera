@@ -647,6 +647,14 @@ TESSERA_FN f16x16 decode_tile_hip(const u32* tw, const word_map& wm, u32 lane, u
     return *reinterpret_cast<const f16x16*>(w_lds + (lane & 15u) * 12u);
 }
 
+// Accumulates two f16x2 weight rows against two f16x2 inputs.
+TESSERA_FN void dot_frag_f16(const u32 fa[4], const f16x2* x, float& acc0, float& acc1) {
+    for (u32 i = 0u; i < 4u; i++) {
+        float& acc = (i & 1u) ? acc1 : acc0;
+        acc = __builtin_amdgcn_fdot2(__builtin_bit_cast(f16x2, fa[i]), x[i >> 1u], acc, false);
+    }
+}
+
 #elif defined(TESSERA_CUDA)
 
 template <u32 K>
