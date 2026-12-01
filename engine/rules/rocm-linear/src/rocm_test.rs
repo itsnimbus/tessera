@@ -782,7 +782,7 @@ fn rocm_gpu_parity() {
     }
     // Rotated K2 and K3 PMCGX small-M, split-K and direct.
     for k_bits in [3u32, 2] {
-        for (inp, m) in [(512usize, 1u64), (128, 16)] {
+        for (inp, m) in [(512usize, 1u64), (512, 16), (128, 1), (128, 16)] {
             check_trellis_case((k_bits, "_pmcgx", true, 1), [inp, 512], m, &mut env);
         }
     }
