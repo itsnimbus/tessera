@@ -528,6 +528,10 @@ impl<A: Api> Device for Context<A> {
         self.compile_kernel(source, entry)
     }
 
+    fn load_image(&self, bytes: &[u8], entry: &str) -> Result<Kernel<A>, Error> {
+        self.load_module(bytes)?.function(entry)
+    }
+
     fn image_cached(&self, source: &str, entry: &str) -> bool {
         A::cached(self, entry, source)
     }

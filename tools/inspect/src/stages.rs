@@ -87,6 +87,9 @@ fn text_of(step: &Step, spec: &Spec) -> (&'static str, String) {
     let text = match step.kernel.source() {
         Source::Fixed { text, .. } => text[backend].to_string(),
         Source::Made(body) => body.text().render(Dialect::of(backend)),
+        Source::Prebuilt {
+            path, entry, abi, ..
+        } => format!("// prebuilt {abi}: {entry} ({})\n", path.display()),
     };
     (gpu.map_or("tree", Backend::name), text)
 }

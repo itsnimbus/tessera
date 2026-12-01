@@ -4,6 +4,7 @@ use crate::Error;
 use crate::overrides::{self, Overrides};
 use crate::run::{Outcome, Reload};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs};
@@ -259,6 +260,7 @@ impl<T> Kernels<T> {
                         });
                     }
                 }
+                Source::Prebuilt { .. } => {}
             }
         }
         merge(&mut out);
@@ -278,13 +280,14 @@ impl<T> Kernels<T> {
 }
 
 impl<T: Clone> Kernels<T> {
-    /// `step`'s kernel, compiled once.
+    /// `step`'s kernel, compiled or loaded once.
     pub fn get(
         &mut self,
         step: &Step,
         backend: Backend,
         fixed: impl FnOnce(&'static str, &'static str, bool) -> Result<T, Error>,
         made: impl FnOnce(&str, &str) -> Result<T, Error>,
+        prebuilt: impl FnOnce(&Path, &str) -> Result<T, Error>,
     ) -> Result<Got<T>, Error> {
         // Key compiled and generated entries on source hash.
         let (_, hash) = step.kernel.identity();
@@ -323,6 +326,16 @@ impl<T: Clone> Kernels<T> {
                 Got {
                     kernel,
                     generated: true,
+                    id,
+                    marked: false,
+                }
+            }
+            Source::Prebuilt { path, entry, .. } => {
+                let kernel = prebuilt(&path, &entry)?;
+                let id = self.fresh_id();
+                Got {
+                    kernel,
+                    generated: false,
                     id,
                     marked: false,
                 }

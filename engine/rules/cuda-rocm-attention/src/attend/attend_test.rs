@@ -528,7 +528,7 @@ fn attend_bf16_io_defines() {
         assert_eq!(drafts.len(), 2);
         let cuda = |i: usize| match drafts[i].kernel.source() {
             Source::Fixed { text, .. } => text[tessera_lower::Backend::Cuda],
-            Source::Made(_) => panic!("expected fixed source"),
+            Source::Made(_) | Source::Prebuilt { .. } => panic!("expected fixed source"),
         };
         let (cuda_a, cuda_r) = (cuda(0), cuda(1));
         assert!(drafts[0].kernel.accepts(0, BF16_FORM));

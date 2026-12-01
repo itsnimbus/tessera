@@ -358,6 +358,7 @@ fn collect_step(step: &Step, out: &mut BTreeMap<(String, String), Collected>) {
     let kind = match src {
         Source::Fixed { .. } => "fixed",
         Source::Made(_) => "made",
+        Source::Prebuilt { .. } => return,
     };
     let source = overrides::text(step, Backend::Cuda);
     if entry.is_empty() && source.is_empty() {

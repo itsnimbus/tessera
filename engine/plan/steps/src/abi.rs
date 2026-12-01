@@ -3,6 +3,7 @@
 use crate::extent::Extent;
 use crate::plan::{Slot, Step};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tessera_codegen::hash;
 use tessera_codegen::ir::{Body, Param};
@@ -197,6 +198,13 @@ pub enum Source {
     },
     /// A tree, rendered per dialect or run on the host.
     Made(Body),
+    /// Prebuilt binary image on disk, matched by a kernel ABI.
+    Prebuilt {
+        path: PathBuf,
+        entry: String,
+        abi: String,
+        digest: u64,
+    },
 }
 
 impl Source {
@@ -234,16 +242,20 @@ impl Source {
         match self {
             Source::Fixed { entry, .. } => entry,
             Source::Made(body) => &body.entry,
+            Source::Prebuilt { entry, .. } => entry,
         }
     }
 
-    /// Changes whenever the kernel's text does.
+    /// Changes whenever the kernel's text or binary image does.
     pub fn hash(&self) -> u64 {
         match self {
             Source::Fixed { text, entry } => {
                 (text.0.iter().chain([entry])).fold(0, |h: u64, text| h.rotate_left(1) ^ hash(text))
             }
             Source::Made(body) => body.hash(),
+            Source::Prebuilt {
+                abi, entry, digest, ..
+            } => digest.rotate_left(1) ^ hash(abi) ^ hash(entry),
         }
     }
 }

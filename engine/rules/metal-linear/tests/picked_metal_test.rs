@@ -143,7 +143,7 @@ fn entries(plan: &Plan) -> Vec<&'static str> {
     let taken = plan.steps.iter().filter(|s| s.rule == RULE);
     let entry = |s: &tessera_lower::Step| match s.kernel.source() {
         Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => panic!("a fixed kernel"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("a fixed kernel"),
     };
     taken.map(entry).collect()
 }

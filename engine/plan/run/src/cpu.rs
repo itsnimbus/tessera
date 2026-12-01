@@ -154,7 +154,7 @@ impl Run for Runner {
             .iter()
             .map(|step| match step.kernel.source() {
                 Source::Made(body) => Some(body),
-                Source::Fixed { .. } => None,
+                Source::Fixed { .. } | Source::Prebuilt { .. } => None,
             })
             .collect();
         // A tree that does not compile runs in lockstep instead.

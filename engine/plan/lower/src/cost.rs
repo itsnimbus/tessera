@@ -68,6 +68,9 @@ pub struct Device {
     /// Rules made at run time, beside the linked ones.
     #[serde(skip)]
     made: Vec<&'static Rule>,
+    /// Pack-backed kernel ABI rules loaded for this platform.
+    #[serde(skip)]
+    pack: Vec<&'static Rule>,
     /// The form each weight, activation and kept row uses.
     #[serde(skip)]
     pub pins: Pins,
@@ -175,6 +178,7 @@ impl Default for Device {
             barred: Vec::new(),
             scoped: Vec::new(),
             made: Vec::new(),
+            pack: Vec::new(),
             pins: Pins::default(),
             compute: Compute::default(),
             knobs: Knobs::default(),
@@ -197,6 +201,23 @@ gather! {
     /// Each linked runtime may answer for its GPU.
     #[gather]
     pub static ASKERS: scattered_collect::ScatteredSlice<Ask>;
+}
+
+/// Pack-backed kernel ABI rules for `settings` and `platform`.
+pub type PackRules = fn(&Settings, &LowerPlatform) -> Vec<&'static Rule>;
+
+gather! {
+    /// Linked pack loaders for ABI rules.
+    #[gather]
+    pub static PACKERS: scattered_collect::ScatteredSlice<PackRules>;
+}
+
+fn pack_rules(settings: &Settings, platform: &LowerPlatform) -> Vec<&'static Rule> {
+    let mut out = Vec::new();
+    for loader in PACKERS.iter() {
+        out.extend(loader(settings, platform));
+    }
+    out
 }
 
 /// The GPU platform a linked runtime reports, if any.
@@ -232,13 +253,17 @@ impl Device {
             return device(LowerPlatform::host(Limits::host(settings.host_lanes)));
         };
         if let Some(platform) = asked(settings, b) {
-            return device(LowerPlatform::default()).on(platform);
+            let mut out = device(LowerPlatform::default()).on(platform);
+            out.pack = pack_rules(settings, &out.platform);
+            return out;
         }
         // The backend name picks which kernel texts fit.
-        device(LowerPlatform {
+        let mut out = device(LowerPlatform {
             backend: b.name().into(),
             ..LowerPlatform::assumed(Limits::assumed())
-        })
+        });
+        out.pack = pack_rules(settings, &out.platform);
+        out
     }
 
     /// Where this machine keeps the samples for `platform`.
@@ -260,7 +285,9 @@ impl Device {
         // A runner runs one zone.
         device.cluster.zones.truncate(1);
         device.cluster.links.clear();
-        Ok(device.on(platform))
+        let mut out = device.on(platform);
+        out.pack = pack_rules(settings, &out.platform);
+        Ok(out)
     }
 
     /// The same device, choosing as `recipe` says.
@@ -446,9 +473,15 @@ impl Device {
         self.changed()
     }
 
-    /// Linked and made rules, by name.
+    /// Linked, pack and made rules, by name.
     pub fn rules(&self) -> Vec<&'static Rule> {
-        rules_with(&self.made)
+        if self.pack.is_empty() {
+            return rules_with(&self.made);
+        }
+        let mut extra = Vec::with_capacity(self.made.len() + self.pack.len());
+        extra.extend_from_slice(&self.made);
+        extra.extend_from_slice(&self.pack);
+        rules_with(&extra)
     }
 
     /// The spot precision for nodes labelled `label`.

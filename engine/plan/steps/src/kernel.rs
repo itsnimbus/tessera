@@ -401,6 +401,7 @@ pub fn kernel_identity(k: &dyn Kernel) -> (Arc<str>, u64) {
             id
         }
         Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash()),
+        Source::Prebuilt { entry, .. } => (Arc::from(entry.as_str()), source.hash()),
     }
 }
 
@@ -409,5 +410,6 @@ fn kernel_entry(k: &dyn Kernel) -> Arc<str> {
     match k.source() {
         Source::Fixed { entry, .. } => Arc::from(entry),
         Source::Made(body) => Arc::from(body.entry),
+        Source::Prebuilt { entry, .. } => Arc::from(entry),
     }
 }

@@ -523,7 +523,7 @@ fn cuda_experts_fast() {
     let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 4), (Context, 16)], &device).unwrap();
     let fast = |s: &&tessera_lower::Step| match s.kernel.source() {
         tessera_lower::Source::Fixed { entry, .. } => entry == "ptr_pmcgx_t",
-        tessera_lower::Source::Made(_) => false,
+        tessera_lower::Source::Made(_) | tessera_lower::Source::Prebuilt { .. } => false,
     };
     // Gate, up and down of each layer pass.
     let count = plan.steps.iter().filter(fast).count() as u64;
@@ -550,7 +550,7 @@ fn metal_experts_fast() {
     let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 4), (Context, 16)], &device).unwrap();
     let fast = |s: &&tessera_lower::Step| match s.kernel.source() {
         tessera_lower::Source::Fixed { entry, .. } => entry == "tm_pickmix_pmcgx_t",
-        tessera_lower::Source::Made(_) => false,
+        tessera_lower::Source::Made(_) | tessera_lower::Source::Prebuilt { .. } => false,
     };
     // Gate, up and down of each layer pass.
     let count = plan.steps.iter().filter(fast).count() as u64;

@@ -100,6 +100,13 @@ pub trait Device: Clone + Send + Sync + 'static {
         self.upload(dst, &tmp)
     }
     fn compile(&self, source: &str, entry: &str) -> Result<Self::Kernel, Error>;
+    /// Loads a prebuilt binary image and resolves `entry`.
+    fn load_image(&self, bytes: &[u8], entry: &str) -> Result<Self::Kernel, Error> {
+        let _ = (bytes, entry);
+        Err(Self::error(
+            "prebuilt kernel images are not supported".into(),
+        ))
+    }
     /// Whether `compile` would load a stored image.
     fn image_cached(&self, _source: &str, _entry: &str) -> bool {
         false

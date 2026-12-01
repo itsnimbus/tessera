@@ -416,6 +416,7 @@ fn entry(step: &Step) -> String {
     match step.kernel.source() {
         Source::Fixed { entry, .. } => entry.to_string(),
         Source::Made(body) => body.entry,
+        Source::Prebuilt { entry, .. } => entry,
     }
 }
 

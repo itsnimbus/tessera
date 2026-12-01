@@ -200,6 +200,7 @@ fn cache_key_hash() {
                     Ok(count)
                 },
                 |_, _| unreachable!(),
+                |_, _| unreachable!(),
             )
             .unwrap()
             .kernel

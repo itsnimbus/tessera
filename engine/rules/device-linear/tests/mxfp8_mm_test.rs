@@ -399,6 +399,7 @@ fn cuda_mxfp8_mx8_k2304() {
                         .map(|s| match s.kernel.source() {
                             Source::Fixed { entry, .. } => entry,
                             Source::Made(_) => "made",
+                            Source::Prebuilt { .. } => "prebuilt",
                         })
                         .collect();
                     panic!("expected {want_epi} for {m}x{n}x{k} mode={mode} o_mx8={o_mx8}, got {entries:?}");

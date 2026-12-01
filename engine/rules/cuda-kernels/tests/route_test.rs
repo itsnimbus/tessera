@@ -130,7 +130,7 @@ fn shift_input0_bytes(plan: &mut Plan, shift: usize) {
 fn step_entry(step: &Step) -> &'static str {
     match step.kernel.source() {
         Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => panic!("expected fixed source"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("expected fixed source"),
     }
 }
 

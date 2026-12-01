@@ -2015,6 +2015,8 @@ dependencies = [
 name = "tessera-device"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tessera-codegen",
  "tessera-engine-comm",
  "tessera-gpukit",

@@ -97,14 +97,14 @@ fn conv_commit_load_distinct() {
 fn cuda_text(src: Source) -> &'static str {
     match src {
         Source::Fixed { text, .. } => text[Backend::Cuda],
-        Source::Made(_) => panic!("expected fixed cuda source"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("expected fixed cuda source"),
     }
 }
 
 fn cuda_entry(src: Source) -> &'static str {
     match src {
         Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => panic!("expected fixed cuda source"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("expected fixed cuda source"),
     }
 }
 
