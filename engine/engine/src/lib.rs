@@ -951,7 +951,7 @@ impl Engine {
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
         self.runner.feed(&views)?;
         let fed = Instant::now();
-        self.runner.submit(self.runner.plan().forward())?;
+        self.submit_forward()?;
         let ran = Instant::now();
         let phases = [
             ("engine: plan", start, planned),

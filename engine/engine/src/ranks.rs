@@ -10,6 +10,8 @@ use tessera_kv::{DiskKv, DiskMsg, KvConfig, PageCopy, StoreStats, decode_msg};
 use tessera_lower::{Device, Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
+tessera_lower::knob!("forward", "graphs", 1, u64::MAX);
+
 /// Profile state preserved while an engine is evicted.
 pub(crate) struct ParkedProfile {
     pub(crate) carried: Option<(u64, Profile)>,
@@ -52,6 +54,19 @@ fn merge_carried(
 }
 
 impl Engine {
+    /// Runs the forward as `forward:graphs` launches, then waits.
+    pub(crate) fn submit_forward(&mut self) -> Result<(), Error> {
+        let steps = self.runner.plan().forward();
+        let graphs = self.device.knobs.get("forward", "graphs").unwrap_or(1);
+        let size = steps.len().div_ceil(graphs.clamp(1, steps.len().max(1)));
+        let mut at = steps.start;
+        while at + size < steps.end {
+            self.runner.queue(at..at + size)?;
+            at += size;
+        }
+        Ok(self.runner.submit(at..steps.end)?)
+    }
+
     /// Opens the rank `sums` names. Launches cross on `control`.
     pub fn open_ranked<T: Transport + 'static>(
         graph: Graph,

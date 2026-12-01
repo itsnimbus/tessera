@@ -119,6 +119,23 @@ fn answers_match(settings: &Settings) {
     );
 }
 
+#[test]
+fn split_forward_matches_interpreter() {
+    let mut recipe = Recipe::default();
+    recipe.shape.set("forward:graphs", 3).unwrap();
+    for settings in runs() {
+        let (g, weights, mut engine) = open_on(11, 1, Steps::Plain, recipe.clone(), &settings);
+        let prompt = [3u32, 9, 4];
+        let request = Request {
+            tokens: prompt.to_vec(),
+            max_tokens: 6,
+            ..Request::default()
+        };
+        let got = events(&mut engine, request);
+        assert_eq!(ids(&got), reference(&g, &weights, &prompt, 6));
+    }
+}
+
 /// Profiling names every step's kernel and every launch.
 #[test]
 fn profile_counts_launches() {
