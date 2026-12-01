@@ -34,6 +34,10 @@ knob!("argmax", "merge_threads", 32, 1024);
 knob!("argmax", "merge_max", 32, 4096);
 knob!("argmax", "radix_threads", 64, 1024);
 knob!("argmax", "cache_keys", 0, 1);
+knob!("argmax", "split_rows", 1, 1024);
+knob!("argmax", "split_min_width", 1024, 1_048_576);
+knob!("argmax", "part_min", 64, 65536);
+knob!("argmax", "part_max", 2, 4096);
 
 #[derive(Clone, Copy)]
 struct ArgmaxCfg {
@@ -936,9 +940,17 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
             bf16,
         }
     };
-    if k == 1 && rows < SPLIT_ROWS && width > SPLIT_MIN_WIDTH {
-        let parts = (port.groups / rows).clamp(2, width.div_ceil(PART_MIN));
-        let parts = parts.min(PART_MAX);
+    let split_rows = tree.knobs.get("argmax", "split_rows").unwrap_or(SPLIT_ROWS);
+    let split_min = tree
+        .knobs
+        .get("argmax", "split_min_width")
+        .unwrap_or(SPLIT_MIN_WIDTH);
+    let part_min = tree.knobs.get("argmax", "part_min").unwrap_or(PART_MIN);
+    let part_max = tree.knobs.get("argmax", "part_max").unwrap_or(PART_MAX);
+    if k == 1 && rows < split_rows && width > split_min {
+        let parts = (port.groups / rows)
+            .clamp(2, width.div_ceil(part_min).max(2))
+            .min(part_max);
         let part = pick(Stage::Part, &port.part, parts);
         return Some(Ok(split(part, pick(Stage::Fin, &port.fin, parts), x, rows)));
     }

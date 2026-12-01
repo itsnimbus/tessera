@@ -357,3 +357,26 @@ fn peaks_chunk_parity() {
         }
     }
 }
+
+#[test]
+fn argmax_split_knobs() {
+    use tessera_lower::Knobs;
+
+    let mut knobs = Knobs::default();
+    for spec in [
+        "argmax:split_rows=64",
+        "argmax:split_min_width=4096",
+        "argmax:part_min=512",
+        "argmax:part_max=128",
+    ] {
+        knobs.parse(spec).unwrap();
+    }
+    for bad in [
+        "argmax:split_rows=0",
+        "argmax:split_min_width=512",
+        "argmax:part_min=32",
+        "argmax:part_max=1",
+    ] {
+        assert!(knobs.parse(bad).is_err(), "expected {bad} to fail");
+    }
+}
