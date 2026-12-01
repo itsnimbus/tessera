@@ -30,6 +30,11 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+// Pulls the line holding `p` into L1 ahead of use.
+static __device__ __forceinline__ void prefetch_l1(const void* p) {
+    asm volatile("prefetch.global.L1 [%0];" ::"l"(p));
+}
+
 // Rotates one 128-vector and stores a B fragment.
 template <bool TURNED>
 static __device__ __forceinline__ void stage_row(const trellis::x_t* xp, const float (&sc)[4], u32* tab,
@@ -143,9 +148,10 @@ static __device__ __forceinline__ void mma_tile(
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
         u32 nb = min(CHUNK, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
-        u32 wpb = (nb <= 2u) ? (8u / nb) : 2u, b = j / wpb, r_base = j - b * wpb;
+        u32 sh = (nb <= 2u) ? 4u - nb : 1u, wpb = 1u << sh, b = j >> sh, r_base = j & (wpb - 1u);
         if (b < nb && r_base < nr) {
             u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
+            for (u32 r = r_base + wpb; r < nr; r += wpb) prefetch_l1(x + u64(row_of(r)) * k + col);
             float sc[4];
             if constexpr (TURNED) trellis::load4(su + col, sc);
             for (u32 r = r_base; r < nr; r += wpb) {
