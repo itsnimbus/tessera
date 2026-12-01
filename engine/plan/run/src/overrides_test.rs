@@ -206,3 +206,30 @@ fn cache_key_hash() {
     };
     assert_eq!((compile("a"), compile("b"), compile("a")), (1, 2, 1));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn edits_wake_watch() {
+    fn quiet(files: &mut Overrides<(String, Vec<String>)>) -> bool {
+        let stale = files.stale();
+        files.settle([]);
+        !stale
+    }
+    let dir = tessera_testkit::scratch(&format!("overrides-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = Overrides::new(dir.clone(), Backend::Cuda);
+    assert!(!quiet(&mut files));
+    assert!(quiet(&mut files));
+    std::fs::write(files.path("k"), "#include \"sub/h.cuh\"\n").unwrap();
+    assert!(!quiet(&mut files));
+    assert!(matches!(check(&mut files), Some(Outcome::Failed(_))));
+    assert!(quiet(&mut files));
+    // A header folder made after the scan is watched too.
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    assert!(!quiet(&mut files));
+    std::fs::write(dir.join("sub/h.cuh"), "int x;\n").unwrap();
+    assert!(!quiet(&mut files));
+    assert!(quiet(&mut files));
+    let _ = std::fs::remove_dir_all(&dir);
+}

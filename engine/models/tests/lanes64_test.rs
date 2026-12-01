@@ -33,31 +33,6 @@ const PRESETS: &[&str] = &[
     "qwen3_vl_text",
 ];
 
-/// Sites that stop at 64 lanes: preset, graph kind, term.
-const STOPS: &[&str] = &[
-    "deepseek step Op(Matmul)",
-    "glm53 forward Op(Matmul)",
-    "glm53 step Op(Matmul)",
-    "granite forward Op(Matmul)",
-    "granite step Op(Matmul)",
-    "hy4 forward Op(Matmul)",
-    "hy4 step Op(Matmul)",
-    "inkling2 forward Op(Matmul)",
-    "inkling2 small Op(Matmul)",
-    "inkling2 step Op(Matmul)",
-    "qwen2 forward Op(Matmul)",
-    "qwen2 step Op(Matmul)",
-    "qwen3 forward Op(Matmul)",
-    "qwen3 step Op(Matmul)",
-    "qwen3_vl_text forward Op(Matmul)",
-    "qwen3_vl_vision forward Op(Matmul)",
-    "qwen3_vl_vision small Op(Matmul)",
-    "qwen4_dense forward Op(Matmul)",
-    "qwen4_dense step Op(Matmul)",
-    "smollm2 forward Op(Matmul)",
-    "smollm2 step Op(Matmul)",
-];
-
 #[derive(Debug)]
 struct Stub(&'static str);
 
@@ -161,8 +136,7 @@ fn wide_stops() {
             }
         }
     }
-    let got: Vec<_> = stops.iter().map(String::as_str).collect();
-    assert_eq!(got, STOPS);
+    assert!(stops.is_empty(), "{stops:?}");
 }
 
 /// Token, position and sequence feeds for stepper rows.
@@ -274,9 +248,9 @@ macro_rules! wide_host {
 
 wide_host! {
     wide_glm53: "glm53" => ["hadamard", "indexer_warp", "lane_add3_norm", "lane_add3_norm_save", "lane_add_norm_save", "lane_center", "lane_layer_bias", "lane_norm", "lanes", "listed_attend", "mla_kv_scatter", "stacked_lanes", "tiled_64x64"];
-    wide_qwen3: "qwen3" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "tiled_64x64"];
+    wide_qwen3: "qwen3" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "norm_rope", "tiled_64x64"];
     wide_granite: "granite" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lane_softmax", "lanes", "listed_attend", "tiled_64x64"];
     wide_inkling2: "inkling2" => ["l2_clip_scatter", "lane_add_norm", "lane_add_rms", "lane_add_rms_save", "lane_norm", "lane_rms", "lane_softmax", "lanes", "listed_attend", "pair_lane_rms", "rms_scatter", "tiled_64x64"];
     wide_deepseek: "deepseek" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "mla_kv_scatter", "stacked_lanes", "tiled_64x64"];
-    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "rms_scatter", "tiled_64x64"];
+    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "norm_rope", "rms_scatter", "tiled_64x64"];
 }

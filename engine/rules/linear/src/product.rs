@@ -146,6 +146,41 @@ pub struct Product {
     pub near: Option<Near>,
 }
 
+/// How a kernel takes the rows: whole, or in chunks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rows {
+    /// Sums one thread group keeps.
+    pub cap: usize,
+    /// Each group sums `cap` rows of one column.
+    pub split: bool,
+}
+
+impl Rows {
+    /// `m` rows whole up to `most`, else chunks of `most`.
+    pub(crate) fn of(m: usize, most: usize, least: usize) -> Self {
+        match m > most {
+            true => Self {
+                cap: most,
+                split: true,
+            },
+            false => Self {
+                cap: m.max(least),
+                split: false,
+            },
+        }
+    }
+
+    /// The whole name or the split name of `kinds`.
+    pub(crate) fn kind(&self, kinds: [&'static str; 2]) -> &'static str {
+        kinds[usize::from(self.split)]
+    }
+}
+
+/// Whether the tile layouts do not fit the device's lanes.
+pub(crate) fn untiled(tree: &Tree) -> bool {
+    tree.lanes != tree.tile_lanes
+}
+
 /// The index of the output at `row` and `col`.
 pub fn place(row: Expr, col: Expr) -> Expr {
     let u64 = |e| Expr::cast(Ty::U64, e);
@@ -290,6 +325,72 @@ impl Product {
             unroll: 0,
             body: finish(&self.after, sum, place(Expr::var(row), col)),
         }
+    }
+
+    /// Thread groups per column: one, or one per chunk.
+    pub(crate) fn chunks(&self, rows: Rows) -> usize {
+        match rows.split {
+            true => self.m.div_ceil(rows.cap),
+            false => 1,
+        }
+    }
+
+    /// Rows the text fixes: none when split.
+    pub(crate) fn fixed_rows(&self, rows: Rows) -> usize {
+        match rows.split {
+            true => 0,
+            false => self.m,
+        }
+    }
+
+    /// The load key. Whole rows keep the plain key.
+    pub(crate) fn rows_key(&self, rows: Rows, extra: impl Hash) -> u64 {
+        match rows.split {
+            true => self.key_with((extra, "split")),
+            false => self.key_with(extra),
+        }
+    }
+
+    /// One launch. A split kernel also takes `m`.
+    pub(crate) fn rows_launch(&self, step: &Step, rows: Rows, shape: Shape) -> Vec<Launch> {
+        match rows.split {
+            true => self.launch(step, &[self.m, self.n, self.k], shape),
+            false => self.launch(step, &[self.n, self.k], shape),
+        }
+    }
+
+    /// Whether 32 bits index every thread, `per` to a group.
+    pub(crate) fn indexed(&self, rows: Rows, per: usize) -> bool {
+        let groups = self.n.checked_mul(self.chunks(rows));
+        let threads = groups.and_then(|g| g.checked_mul(per));
+        threads.is_some_and(|t| u32::try_from(t).is_ok())
+    }
+
+    /// Chunk rows from `start` on, through the stages.
+    pub(crate) fn split_rows(&self, rows: usize, sums: &str) -> Stmt {
+        let row = Expr::bin(BinOp::Add, Expr::var("base"), Expr::var("r"));
+        let sum = Expr::index(Expr::var(sums), Expr::var("r"));
+        let at = place(row.clone(), Expr::var("col"));
+        Stmt::For {
+            var: "r".into(),
+            from: Expr::Int(0),
+            to: Expr::Int(rows as i64),
+            step: Expr::Int(1),
+            unroll: 0,
+            body: vec![Stmt::If {
+                cond: Expr::bin(BinOp::Ge, row, Expr::var("start")),
+                then: finish(&self.after, sum, at),
+                els: Vec::new(),
+            }],
+        }
+    }
+
+    /// `read_bytes`, with `w` streamed once per chunk.
+    pub(crate) fn chunk_reads(&self, chunks: usize) -> Vec<f64> {
+        let mut reads = self.read_bytes();
+        let again = (1..chunks).map(|_| self.form.bytes(self.n * self.k) as f64);
+        reads.splice(2..2, again);
+        reads
     }
 
     /// The tree under an entry name that hashes its text.

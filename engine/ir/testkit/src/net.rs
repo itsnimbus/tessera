@@ -1,6 +1,6 @@
 //! Loopback TCP helpers with bounded timeouts for tests.
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -59,4 +59,58 @@ pub fn tcp_pair() -> io::Result<(TcpStream, TcpStream)> {
     let caller = tcp_connect(addr)?;
     let answer = tcp_accept(&listener)?;
     Ok((caller, answer))
+}
+
+/// Status, extra headers, and body returned by `http_serve`.
+pub struct HttpReply {
+    pub status: &'static str,
+    pub headers: Vec<String>,
+    pub body: Vec<u8>,
+}
+
+/// Serves loopback HTTP/1.1 requests until `/stop`.
+pub fn http_serve<F>(reply: F) -> (String, thread::JoinHandle<()>)
+where
+    F: Fn(&str, Option<&str>) -> HttpReply + Send + 'static,
+{
+    let listener = tcp_bind().expect("loopback listener");
+    let addr = listener.local_addr().expect("loopback address");
+    let server = thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = tcp_timeouts(&stream, TCP_TIMEOUT);
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let mut lines = req.lines();
+            let path = lines
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path == "/stop" {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                break;
+            }
+            let range = lines.find_map(|l| {
+                l.strip_prefix("Range: bytes=")
+                    .or_else(|| l.strip_prefix("range: bytes="))
+            });
+            let resp = reply(path, range);
+            let has_framing = resp.headers.iter().any(|h| {
+                let low = h.to_ascii_lowercase();
+                low.starts_with("content-length:") || low.starts_with("connection:")
+            });
+            let mut head = format!("HTTP/1.1 {}\r\n", resp.status);
+            for h in &resp.headers {
+                head.push_str(h);
+                head.push_str("\r\n");
+            }
+            if !has_framing {
+                head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&resp.body);
+        }
+    });
+    (format!("http://{addr}"), server)
 }

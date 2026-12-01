@@ -60,6 +60,9 @@ pub(crate) struct Prepared<K> {
     pub(crate) waits: Vec<bool>,
     pub(crate) resident: Vec<bool>,
     pub(crate) planned_marked: Vec<bool>,
+    pub(crate) step_marked: Vec<bool>,
+    /// The runner's `swaps` when `kernels` and `attrs` were current.
+    pub(crate) swaps: u64,
     pub(crate) attrs: Vec<Option<KernelAttrs>>,
     pub(crate) range_dims: HashMap<(usize, usize), Vec<DimName>>,
     pub(crate) bound: Vec<usize>,

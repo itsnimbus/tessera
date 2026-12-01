@@ -435,6 +435,12 @@ pub(super) fn check_lowering(
     }
     let warming = (o.progress).step("warm plans", Unit::Items, Some(buckets.len() as u64));
     let inner = warming.progress();
+    engine.building(inner.clone());
+    match engine.prebuild(buckets.iter().map(|&(_, r, p, c)| (r, p, c))) {
+        Err(e) if checking => return Err(format!("offline kernel build failed: {e}")),
+        Err(e) if show => eprintln!("warning: kernel build failed: {e}"),
+        _ => {}
+    }
     for (kind, rows, prefill, context) in buckets {
         let label = format!("warm {kind} {rows}");
         phase(&inner, label, |at| {
@@ -753,7 +759,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             let asker = (seat.asker(), load.asks.clone());
             let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
             tuner.attach(&mut engine);
-            Some(Arc::new(tuner.ranked(!o.ranks.alone())))
+            Some(Arc::new(tuner.ranked(!o.ranks.alone()).slots(o.slots)))
         }
         false => None,
     };

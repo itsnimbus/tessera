@@ -95,9 +95,12 @@ impl Engine {
             if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
                 lanes.apply(&t.patches);
             }
-            for &(page, copy, sparse) in &t.copies {
-                if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
-                    return Err(Error::RowPlace);
+            if !t.copies.is_empty() {
+                self.ensure_kept_plan()?;
+                for &(page, copy, sparse) in &t.copies {
+                    if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
+                        return Err(Error::RowPlace);
+                    }
                 }
             }
             self.run(&t.rows, &t.picks, t.head, t.wants)?;
@@ -151,11 +154,23 @@ impl Engine {
         }
     }
 
+    /// Sets or clears visual embeddings for `slot` locally without broadcast.
+    pub(crate) fn set_slot_visual_local(&mut self, slot: u32, visual: Option<VisualPrompt>) {
+        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
+            *cell = visual;
+        }
+    }
+
+    /// Removes and returns visual embeddings for `slot` locally without broadcast.
+    pub(crate) fn take_slot_visual_local(&mut self, slot: u32) -> Option<VisualPrompt> {
+        self.slot_visual
+            .get_mut(slot as usize)
+            .and_then(Option::take)
+    }
+
     /// Clears visual embeddings for `slot` locally without broadcast.
     pub(crate) fn clear_slot_visual_local(&mut self, slot: u32) {
-        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
-            *cell = None;
-        }
+        self.set_slot_visual_local(slot, None);
     }
 
     /// Whether `slot` currently holds a visual prompt.
@@ -480,6 +495,7 @@ impl Engine {
             return Err(Error::Stateful);
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
+        self.ensure_kept_plan()?;
         if cfg.tiers.len() == 1
             && let tessera_kv::StoreKind::Ram { bytes } = cfg.tiers[0].store
         {
@@ -526,6 +542,9 @@ impl Engine {
     pub(crate) fn disk_exec(&mut self, msg: DiskMsg, lead: bool) -> Result<usize, Error> {
         if msg.is_empty() || self.disk.is_none() {
             return Ok(0);
+        }
+        if matches!(msg, DiskMsg::Save(_) | DiskMsg::Load(_)) {
+            self.ensure_kept_plan()?;
         }
         if lead && self.control.as_ref().is_some_and(|c| c.rank() == 0) {
             let _ = self.told(&msg.encode())?;
@@ -592,6 +611,49 @@ impl Engine {
             let pairs = d.spill_pairs(pages, history);
             let _ = self.disk_exec(DiskMsg::Save(pairs), lead);
         }
+    }
+
+    /// Exchanges the minimum of `value` across all ranks.
+    pub(crate) fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        let mine = value as u32;
+        let Some(c) = self.control.as_mut() else {
+            return Ok(value);
+        };
+        let parts = c
+            .exchange(&mine.to_le_bytes())
+            .map_err(tessera_run::Error::from)?;
+        let f = |p: Vec<u8>| p.try_into().ok().map(u32::from_le_bytes);
+        Ok(parts.into_iter().filter_map(f).fold(mine, u32::min) as usize)
+    }
+
+    /// Local KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
+    pub(crate) fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
+        self.disk
+            .as_ref()
+            .map(|d| d.prefix_local(tokens, skip, false))
+    }
+
+    /// Loads `count` KV pages past `vram` into `pages`.
+    pub(crate) fn load_kv_pages(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+    ) -> Result<usize, Error> {
+        if self.disk.is_none() {
+            return Ok(0);
+        }
+        self.ensure_kept_plan()?;
+        let Some(disk) = self.disk.as_mut() else {
+            return Ok(0);
+        };
+        let run = &mut self.runner;
+        disk.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
+            run.upload_kept_pages(p, g, b)?
+                .then_some(())
+                .ok_or(Error::RowPlace)
+        })
     }
 }
 

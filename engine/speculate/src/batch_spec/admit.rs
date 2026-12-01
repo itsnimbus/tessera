@@ -17,7 +17,7 @@ impl Ask {
     pub(crate) fn of(pool: Stats, busy: bool, prompt: usize) -> Self {
         Self {
             busy,
-            free: pool.size.saturating_sub(pool.active),
+            free: pool.size.saturating_sub(pool.worst.max(pool.active)),
             prompt,
         }
     }

@@ -279,3 +279,14 @@ fn mixed_fits_validation() {
     assert_eq!(mix.count(&valid), Some(elems));
     assert_eq!(mix.count(&trunc), None);
 }
+
+#[test]
+fn mixed_bytes_exact() {
+    let widths = [3u32, 4, 3, 4];
+    let (buf, _) = alloc_mixed(128, 128, 1, &widths);
+    assert_eq!(crate::trellis::mixed_bytes(128, 128, &widths), buf.len());
+    assert!(
+        crate::trellis::mixed_bytes(128, 128, &widths)
+            < crate::trellis::TRELLIS_MIX.bytes(4 * 128 * 128)
+    );
+}

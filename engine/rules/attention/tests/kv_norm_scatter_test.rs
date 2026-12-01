@@ -95,7 +95,10 @@ fn kv_norm_scatter_matches() {
                     Tensor::u32(vec![n], pos.clone()),
                 ];
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                let dev = Device::guess(&settings).favoring("kv_norm_scatter");
+                let mut dev = Device::guess(&settings).favoring("kv_norm_scatter");
+                if window.is_some() {
+                    dev.knobs.parse("kv_norm_scatter:vec=1").unwrap();
+                }
                 let plan = lower(&g, 0, &[(Context, 32), (Rows, n as u64)], &dev).unwrap();
                 if settings.gpu().is_some() {
                     assert!(

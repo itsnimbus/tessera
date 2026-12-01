@@ -421,6 +421,7 @@ impl Body {
             scalars,
             headers: helpers.iter().map(Helper::text).collect(),
             body: lines.join("\n") + "\n",
+            lanes: self.lanes,
         }
     }
 }

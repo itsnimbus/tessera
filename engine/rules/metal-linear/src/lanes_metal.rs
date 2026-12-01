@@ -6,7 +6,16 @@ use tessera_graph::Order;
 use tessera_linear::{Product, Variant};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::finish;
-use tessera_lower::{Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
+use tessera_lower::module::Target;
+use tessera_lower::{
+    Backend, Draft, GUESS, Kernel, Knobs, Launch, Load, Needs, Shape, Step, T, Tree, knob,
+};
+
+knob!("lanes_metal", "max_rows", 1, 32);
+knob!("lanes_metal", "small_k", 32, 1024);
+knob!("lanes_metal", "small_n", 64, 4096);
+knob!("lanes_metal", "wide_simds", 1, 16);
+knob!("lanes_metal", "mrow_simds", 1, 16);
 
 /// Backends this rule skips (Metal / portable GPU only).
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -35,17 +44,11 @@ const SMALL_N: usize = 512;
 /// Columns computed per SIMD group in single-row wide-N mode.
 const WIDE_COLS: u32 = 4;
 
-/// SIMD groups per threadgroup in single-row wide-N mode.
+/// Default SIMD groups per threadgroup in single-row wide-N mode.
 const WIDE_SIMDS: u32 = 2;
 
-/// Threadgroup size for single-row wide-N mode.
-const WIDE_THREADS: u32 = WIDE_SIMDS * LANES as u32;
-
-/// SIMD groups per threadgroup in multi-row wide-N mode.
+/// Default SIMD groups per threadgroup in multi-row wide-N mode.
 const MROW_SIMDS: u32 = 4;
-
-/// Threadgroup size for multi-row wide-N mode.
-const MROW_THREADS: u32 = MROW_SIMDS * LANES as u32;
 
 /// Metal GEMV schedule for `(n, k)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +58,7 @@ enum Mode {
     /// One group per column, shared warp reduction.
     SmallN { simds: u32, pair: bool },
     /// Wide-N: 4 cols/SIMD for `m == 1`, weight-sharing for `m > 1`.
-    WideN { pair: bool },
+    WideN { simds: u32, pair: bool },
 }
 
 impl Mode {
@@ -73,23 +76,28 @@ impl Mode {
             } => 3,
             Self::SmallN { pair: false, .. } => 4,
             Self::SmallN { pair: true, .. } => 5,
-            Self::WideN { pair: false } => 6,
-            Self::WideN { pair: true } => 7,
+            Self::WideN { simds, pair } => 6 + (simds as u8 - 1) * 2 + u8::from(pair),
+        }
+    }
+
+    fn kernel_tag(self) -> usize {
+        match self {
+            Self::WideN { pair: false, .. } => 6,
+            Self::WideN { pair: true, .. } => 7,
+            other => other.tag() as usize,
         }
     }
 
     fn pair(self) -> bool {
         match self {
-            Self::SmallK { pair } | Self::SmallN { pair, .. } | Self::WideN { pair } => pair,
+            Self::SmallK { pair } | Self::SmallN { pair, .. } | Self::WideN { pair, .. } => pair,
         }
     }
 
-    fn threads(self, m: usize) -> usize {
+    fn threads(self, _m: usize) -> usize {
         match self {
             Self::SmallK { .. } => SUB_THREADS as usize,
-            Self::SmallN { simds, .. } => simds as usize * LANES,
-            Self::WideN { .. } if m > 1 => MROW_THREADS as usize,
-            Self::WideN { .. } => WIDE_THREADS as usize,
+            Self::SmallN { simds, .. } | Self::WideN { simds, .. } => simds as usize * LANES,
         }
     }
 
@@ -104,8 +112,8 @@ impl Mode {
         match self {
             Self::SmallK { .. } => n.div_ceil((SUB_THREADS / SUB) as usize),
             Self::SmallN { .. } => n,
-            Self::WideN { .. } if m > 1 => n.div_ceil(MROW_SIMDS as usize),
-            Self::WideN { .. } => n.div_ceil((WIDE_SIMDS * WIDE_COLS) as usize),
+            Self::WideN { simds, .. } if m > 1 => n.div_ceil(simds as usize),
+            Self::WideN { simds, .. } => n.div_ceil((simds * WIDE_COLS) as usize),
         }
     }
 
@@ -275,8 +283,7 @@ fn gemv_wide_n(
     #[build] form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
 ) {
-    let blk = gid() / WIDE_THREADS;
-    let simd = blk * WIDE_SIMDS + lid() / lanes;
+    let simd = gid() / lanes;
     let col0 = simd * WIDE_COLS;
     if col0 >= n {
         return;
@@ -357,16 +364,16 @@ impl LanesMetal {
             Mode::SmallN { simds, pair } => {
                 gemv_col_ir(lanes, m, simds, simds * lanes, pair, x_form, form, out_form)
             }
-            Mode::WideN { pair } if m > 1 => {
+            Mode::WideN { pair, .. } if m > 1 => {
                 gemv_col_ir(lanes, m, 1, lanes, pair, x_form, form, out_form)
             }
-            Mode::WideN { pair } => {
+            Mode::WideN { pair, .. } => {
                 gemv_wide_n_ir(lanes, if pair { 2 } else { 1 }, x_form, form, out_form)
             }
         };
         let key: Variant = (
             "lanes_metal",
-            mode.tag() as usize,
+            mode.kernel_tag(),
             x_form.name(),
             form.name(),
             out_form.name(),
@@ -468,23 +475,46 @@ fn lanes_metal_launches(k: &LanesMetal, step: &Step) -> Vec<Launch> {
     k.product.launch(step, &[n, depth], k.mode.shape(m, n))
 }
 
-fn pick_mode(n: usize, k: usize) -> Mode {
+fn pick_mode(knobs: &Knobs, target: &Target, m: usize, n: usize, k: usize) -> Mode {
     let pair = k.is_multiple_of((2 * WIDE) as usize);
-    if k <= SMALL_K {
+    let small_k = knobs
+        .at("lanes_metal", "small_k", target)
+        .unwrap_or(SMALL_K);
+    let small_n = knobs
+        .at("lanes_metal", "small_n", target)
+        .unwrap_or(SMALL_N);
+    if k <= small_k {
         Mode::SmallK { pair }
-    } else if n <= SMALL_N {
+    } else if n <= small_n {
         let simds = if n <= 128 { 8 } else { 4 };
         Mode::SmallN { simds, pair }
     } else {
-        Mode::WideN { pair }
+        let simds = if m > 1 {
+            knobs
+                .at("lanes_metal", "mrow_simds", target)
+                .map_or(MROW_SIMDS, |v| v as u32)
+        } else {
+            knobs
+                .at("lanes_metal", "wide_simds", target)
+                .map_or(WIDE_SIMDS, |v| v as u32)
+        };
+        Mode::WideN { simds, pair }
     }
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
+    let knobs = &tree.knobs;
+    let target = Target {
+        rows: product.m as u64,
+        chip: &tree.chip,
+    };
+    let max_rows = knobs
+        .at("lanes_metal", "max_rows", &target)
+        .unwrap_or(MAX_ROWS);
     if product.picked.is_some()
         || product.m == 0
-        || product.m > MAX_ROWS
+        || product.m > max_rows
         || !product.k.is_multiple_of(WIDE as usize)
     {
         return None;
@@ -493,7 +523,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if name != BF16_FORM.name() && name != F32_FORM.name() {
         return None;
     }
-    let mode = pick_mode(product.n, product.k);
+    let mode = pick_mode(knobs, &target, product.m, product.n, product.k);
     if u32::try_from(product.n).is_err()
         || product
             .k

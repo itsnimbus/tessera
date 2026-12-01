@@ -127,7 +127,9 @@ pub fn pack_step(a: DflyArgs<'_>) -> Result<DflyStep, Error> {
     let mut copies = Vec::new();
     let (ctx_kv_t, target_hid_t) = match a.taps {
         TapsIn::Device { addr, rows, stride } => {
-            if rows < a.ctx_len || stride < a.kv_width + a.hidden {
+            let packed = a.kv_width + a.hidden;
+            let stride = if stride == 0 { packed } else { stride };
+            if rows < a.ctx_len || stride < packed {
                 return Err(Error::Rows);
             }
             for r in 0..a.ctx_len {

@@ -42,10 +42,25 @@ pub(super) const SPEC_LEN: Flag = Flag {
     check: |v| v.parse::<usize>().is_ok_and(|k| k > 0),
 };
 
+/// Default adaptive spec length for multi-slot sparse MoE.
+pub(super) fn auto_batch_adaptive(
+    slots: usize,
+    explicit_len: bool,
+    moe: Option<(usize, usize)>,
+) -> bool {
+    slots > 1 && !explicit_len && moe.is_some_and(|(e, k)| k > 0 && k < e)
+}
+
 /// The draft-length policy, at most `limit` tokens.
-pub(super) fn spec_len(load: &Load, limit: usize, cost: CostModel, mtp_seeds: bool) -> SpecLen {
+pub(super) fn spec_len(
+    load: &Load,
+    limit: usize,
+    cost: CostModel,
+    mtp_seeds: bool,
+    auto_adaptive: bool,
+) -> SpecLen {
     let cap = load.count("--spec-len", limit).min(limit);
-    let spec = if load.on("--spec-adaptive") {
+    let spec = if load.on("--spec-adaptive") || auto_adaptive {
         SpecLen::adaptive(cap, cost)
     } else {
         SpecLen::fixed(cap).with_cost(cost)
@@ -358,9 +373,11 @@ fn serve_batch(
     kv_on: bool,
 ) -> Result<(), String> {
     let adaptive = sl.is_adaptive();
+    let knob = engine.knob_reader();
     let mut batch = BatchDFlash::new(engine, drafter)
         .map_err(|e| e.to_string())?
-        .with_spec_len(sl);
+        .with_spec_len(sl)
+        .with_knobs(knob);
     if adaptive {
         batch = batch.with_mode_tokens(mode_tokens(&generate));
     }
@@ -420,11 +437,17 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     )?;
     warm_drafter(o, &engine, &mut drafter)?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
+    let auto = auto_batch_adaptive(
+        o.slots,
+        load.given("--spec-len").is_some(),
+        engine.moe_shape(),
+    );
     let sl = fine_conf(spec_len(
         load,
         pair.block - 1,
         CostModel::dual_dflash(),
         false,
+        auto,
     ));
     if o.slots > 1 {
         return serve_batch(load, &mut engine, &mut drafter, generate, sl, kv_on);

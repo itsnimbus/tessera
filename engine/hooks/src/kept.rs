@@ -136,6 +136,20 @@ impl Kept {
         true
     }
 
+    /// Current and grown pool sizes that fit `need`.
+    pub fn grow_target(&self, need: usize, max: usize, percent: usize) -> Option<(usize, usize)> {
+        let cur = self.pool_pages();
+        if cur >= max || need <= cur {
+            return None;
+        }
+        Some((cur, (cur * percent / 100).max(need).min(max)))
+    }
+
+    /// Whether an idle pool exceeds `percent` of `min`.
+    pub fn oversized(&self, min: usize, percent: usize) -> bool {
+        min != 0 && self.pool_pages() * 100 > min * percent && self.is_idle()
+    }
+
     /// Pages needed to admit `prompt_len` when pool is short.
     pub fn grow_needed_for_admit(&self, prompt_len: usize) -> Option<usize> {
         if self.laned.is_none() || self.free.is_empty() {
@@ -149,6 +163,22 @@ impl Kept {
         let need_pages = need_rows.div_ceil(page);
         let shortfall = (self.pool.promised() + need_pages).saturating_sub(self.pool.spare());
         (shortfall > 0).then(|| self.pool.pages_total() + shortfall)
+    }
+
+    /// New pool rows `prompt` adds beyond any live shared prefix.
+    pub fn admit_need(&mut self, prompt: &[u32], limit: usize, drop: usize) -> usize {
+        if self.laned.is_none() {
+            return 0;
+        }
+        let shared = if limit > 0
+            && let Some((run, found)) = self.index.find(&self.pool, TAG, prompt, limit)
+            && !self.pool.is_retained(run)
+        {
+            found.saturating_sub(drop)
+        } else {
+            0
+        };
+        prompt.len().saturating_sub(shared)
     }
 
     /// A slot for `prompt`, and at most `limit` kept rows.
@@ -372,6 +402,9 @@ impl Kept {
 
     /// Grows each slot once, returning old lengths and copies.
     fn grow_peaks(&mut self, rows: &[crate::Row]) -> Result<Grown, Error> {
+        if self.laned.is_none() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let mut peaks: Vec<(u32, usize)> = Vec::new();
         for r in rows {
             let need = r.position as usize + 1;
@@ -383,6 +416,16 @@ impl Kept {
                 peaks.push((r.slot, need));
             }
         }
+        let mut asks = Vec::with_capacity(peaks.len());
+        for &(slot, need) in &peaks {
+            let run = self
+                .runs
+                .get(slot as usize)
+                .and_then(|r| *r)
+                .ok_or(Error::RowPlace)?;
+            asks.push((run, need));
+        }
+        self.pool.widen_all(&asks)?;
         let mut grown_slots = Vec::new();
         let mut copies = Vec::new();
         for (slot, need) in peaks {
@@ -505,6 +548,17 @@ impl Kept {
             }
         }
         priority
+    }
+
+    /// Whether `slot` can grow to `rows` without exceeding pool room.
+    pub fn can_grow(&self, slot: u32, rows: usize) -> bool {
+        if self.laned.is_none() {
+            return true;
+        }
+        let Some(run) = self.runs.get(slot as usize).and_then(|r| *r) else {
+            return false;
+        };
+        self.pool.can_widen(run, rows)
     }
 
     /// Paged: the slot's pages if changed, and COW copies.

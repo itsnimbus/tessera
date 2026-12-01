@@ -162,6 +162,7 @@ pub(crate) struct DraftCore {
     pub profile: Option<u64>,
     pub launches: u64,
     pub label: &'static str,
+    pub disk: Option<tessera_kv::DiskKv>,
 }
 
 impl DraftCore {
@@ -227,6 +228,7 @@ impl DraftCore {
             profile: settings.profile,
             launches: 0,
             label,
+            disk: None,
         })
     }
 

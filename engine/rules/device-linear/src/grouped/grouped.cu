@@ -4,8 +4,26 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+#ifndef PBF16_THREADS
+#define PBF16_THREADS 256
+#endif
+#ifndef PBF16_SCATTER_THREADS
+#define PBF16_SCATTER_THREADS 32
+#endif
 #ifndef PBF16_MIN_BLOCKS
 #define PBF16_MIN_BLOCKS 2
+#endif
+#ifndef PBF16_HIST_MIN_BLOCKS
+#define PBF16_HIST_MIN_BLOCKS 2
+#endif
+#ifndef PBF16_PREFIX_MIN_BLOCKS
+#define PBF16_PREFIX_MIN_BLOCKS 1
+#endif
+#ifndef PBF16_SCATTER_MIN_BLOCKS
+#define PBF16_SCATTER_MIN_BLOCKS 4
+#endif
+#ifndef CALIB_SYRK_MIN_BLOCKS
+#define CALIB_SYRK_MIN_BLOCKS 2
 #endif
 #ifndef PBF16_GM
 #define PBF16_GM 8u
@@ -78,7 +96,7 @@ static __device__ __forceinline__ u32 calib_decode_triu(u32 tidx, u32 blocks, u3
 }
 
 // Pass 1: per-block expert histogram with no global atomics.
-extern "C" __global__ __launch_bounds__(256, 2) void calib_sort_hist(
+extern "C" __global__ __launch_bounds__(PBF16_THREADS, PBF16_HIST_MIN_BLOCKS) void calib_sort_hist(
     const u32* ids, u32* block_hist, u32 total_picks, u32 experts, u32 first, u32 num_blocks) {
     __shared__ u32 sm[CALIB_MAX_EXPERTS];
     u32 tid = threadIdx.x;
@@ -101,7 +119,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void calib_sort_hist(
 }
 
 // Pass 2: deterministic prefix sums, counts, and M-tile table.
-extern "C" __global__ __launch_bounds__(256, 1) void calib_sort_prefix(
+extern "C" __global__ __launch_bounds__(PBF16_THREADS, PBF16_PREFIX_MIN_BLOCKS) void calib_sort_prefix(
     const u32* block_hist, u32* block_off, u32* offsets, long long* total_counts, u32* tile_meta,
     u32 experts, u32 num_blocks, u32 tile_m) {
     __shared__ u32 ec[CALIB_MAX_EXPERTS];
@@ -138,7 +156,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void calib_sort_prefix(
 }
 
 // Pass 3: stable per-block scatter into sorted pick permutation.
-extern "C" __global__ __launch_bounds__(32, 4) void calib_sort_scatter(
+extern "C" __global__ __launch_bounds__(PBF16_SCATTER_THREADS, PBF16_SCATTER_MIN_BLOCKS) void calib_sort_scatter(
     const u32* ids, const u32* block_off, const u32* offsets, u32* perm, u32 total_picks,
     u32 experts, u32 first, u32 num_blocks) {
     __shared__ u32 cur[CALIB_MAX_EXPERTS];
@@ -397,7 +415,7 @@ static __device__ __forceinline__ void syrk_body(
 }
 
 // Grouped upper-triangle SYRK over BF16 inputs.
-extern "C" __global__ __launch_bounds__(256, 2) void calib_syrk_bf16(
+extern "C" __global__ __launch_bounds__(PBF16_THREADS, CALIB_SYRK_MIN_BLOCKS) void calib_syrk_bf16(
     const u16* x, const u32* perm, const u32* offsets, float* acc_buf, u32 total_rows, u32 dim,
     u32 repeat, u32 full_out) {
     __shared__ syrk_smem sm;
@@ -405,7 +423,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void calib_syrk_bf16(
 }
 
 // Grouped upper-triangle SYRK over F32 inputs rounded to BF16.
-extern "C" __global__ __launch_bounds__(256, 2) void calib_syrk_f32(
+extern "C" __global__ __launch_bounds__(PBF16_THREADS, CALIB_SYRK_MIN_BLOCKS) void calib_syrk_f32(
     const float* x, const u32* perm, const u32* offsets, float* acc_buf, u32 total_rows, u32 dim,
     u32 repeat, u32 full_out) {
     __shared__ syrk_smem sm;
@@ -421,19 +439,21 @@ static __device__ __forceinline__ void calib_ldm_x4(u32 out[4], const void* smem
 
 constexpr u32 CALIB_GEMM_STRIDE = CALIB_BK + 8u;
 
+template <u32 BM>
 struct alignas(16) gemm_smem {
-    u16 a[2][CALIB_TILE][CALIB_GEMM_STRIDE];
+    u16 a[2][BM][CALIB_GEMM_STRIDE];
     u16 b[2][CALIB_TILE][CALIB_GEMM_STRIDE];
-    u32 rows[CALIB_TILE];
+    u32 rows[BM];
 };
 
+template <u32 BM>
 static __device__ __forceinline__ void pbf16_load_x(
-    const u16* x_ptr, const u32 src_rows[CALIB_TILE], u32 k0, u32 k,
-    u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
+    const u16* x_ptr, const u32 src_rows[BM], u32 k0, u32 k,
+    u16 dst[BM][CALIB_GEMM_STRIDE]) {
     u32 r_base = threadIdx.x >> 2;
     u32 k_sub = (threadIdx.x & 3u) << 3;
 #pragma unroll
-    for (u32 p = 0u; p < 2u; p++) {
+    for (u32 p = 0u; p < (BM >> 6); p++) {
         u32 lr = r_base + (p << 6);
         calib_load8_bf16<false>(x_ptr, src_rows[lr], k, k0 + k_sub, &dst[lr][k_sub]);
     }
@@ -459,11 +479,12 @@ static __device__ __forceinline__ void pbf16_store2(
     }
 }
 
-template <bool OUT_F32, bool FUSED>
+template <bool OUT_F32, bool FUSED, u32 BM>
 static __device__ __forceinline__ void pbf16_grouped_body(
     const u16* x_ptr, const u16* w0, const u16* w1, const u32* offsets, const u32* perm,
     const u32* tile_meta, void* out_ptr, u32 n, u32 k, u32 stride, u32 w_off, u32 repeat,
-    gemm_smem& sm) {
+    gemm_smem<BM>& sm) {
+    constexpr u32 MI = BM >> 6;
     u32 total_m = tile_meta[0];
     if (blockIdx.y >= total_m) return;
     u32 n_tiles = gridDim.x;
@@ -486,7 +507,7 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u) ? static_cast<u32>(__ffs(repeat) - 1)
                                                                 : 32u;
 
-    if (threadIdx.x < CALIB_TILE) {
+    if (threadIdx.x < BM) {
         u32 t = m0 + threadIdx.x;
         u32 r = 0xFFFFFFFFu;
         if (t < n_tok) {
@@ -497,9 +518,9 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     }
     prim::block_sync();
 
-    float acc[2][8][4];
+    float acc[MI][8][4];
 #pragma unroll
-    for (u32 mi = 0u; mi < 2u; mi++) {
+    for (u32 mi = 0u; mi < MI; mi++) {
 #pragma unroll
         for (u32 ni = 0u; ni < 8u; ni++) {
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
@@ -518,7 +539,7 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     u32 b_ld_c = ((lane >> 3) & 1u) << 3;
 
     u32 stage = 0u;
-    pbf16_load_x(x_ptr, sm.rows, 0u, k, sm.a[0]);
+    pbf16_load_x<BM>(x_ptr, sm.rows, 0u, k, sm.a[0]);
     pbf16_load_w(wb0, wb1, 0u, k, FUSED, sm.b[0]);
     calib_cp_commit();
     calib_cp_wait<0>();
@@ -528,17 +549,17 @@ static __device__ __forceinline__ void pbf16_grouped_body(
         u32 next_stage = stage ^ 1u;
         bool has_next = (k0 + CALIB_BK < k);
         if (has_next) {
-            pbf16_load_x(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]);
+            pbf16_load_x<BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]);
             pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.b[next_stage]);
             calib_cp_commit();
         }
 #pragma unroll
         for (u32 ks = 0u; ks < 2u; ks++) {
             u32 kb = ks << 4;
-            u32 a_frag[2][4];
+            u32 a_frag[MI][4];
 #pragma unroll
-            for (u32 mi = 0u; mi < 2u; mi++) {
-                u32 r0 = (wm << 5) + (mi << 4) + a_ld_r;
+            for (u32 mi = 0u; mi < MI; mi++) {
+                u32 r0 = ((wm * MI + mi) << 4) + a_ld_r;
                 calib_ldm_x4(a_frag[mi], &sm.a[stage][r0][kb + a_ld_c]);
             }
 #pragma unroll
@@ -549,10 +570,14 @@ static __device__ __forceinline__ void pbf16_grouped_body(
                 calib_ldm_x4(bf, &sm.b[stage][c0 + b_ld_r][kb + b_ld_c]);
                 u32 b0[2] = {bf[0], bf[1]};
                 u32 b1[2] = {bf[2], bf[3]};
-                calib_mma(acc[0][ni], a_frag[0], b0);
-                calib_mma(acc[1][ni], a_frag[1], b0);
-                calib_mma(acc[0][ni + 1u], a_frag[0], b1);
-                calib_mma(acc[1][ni + 1u], a_frag[1], b1);
+#pragma unroll
+                for (u32 mi = 0u; mi < MI; mi++) {
+                    calib_mma(acc[mi][ni], a_frag[mi], b0);
+                }
+#pragma unroll
+                for (u32 mi = 0u; mi < MI; mi++) {
+                    calib_mma(acc[mi][ni + 1u], a_frag[mi], b1);
+                }
             }
         }
         if (has_next) {
@@ -563,8 +588,8 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     }
 
 #pragma unroll
-    for (u32 mi = 0u; mi < 2u; mi++) {
-        u32 t_r0 = m0 + (wm << 5) + (mi << 4) + g;
+    for (u32 mi = 0u; mi < MI; mi++) {
+        u32 t_r0 = m0 + ((wm * MI + mi) << 4) + g;
         u32 t_r1 = t_r0 + 8u;
         bool ok0 = t_r0 < n_tok;
         bool ok1 = t_r1 < n_tok;
@@ -602,28 +627,32 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     }
 }
 
-#define PBF16_GEMM_DEF(NAME, OF)                                                                   \
-    extern "C" __global__ __launch_bounds__(256, PBF16_MIN_BLOCKS) void NAME(                      \
+#define PBF16_GEMM_DEF(NAME, OF, BM)                                                               \
+    extern "C" __global__ __launch_bounds__(PBF16_THREADS, PBF16_MIN_BLOCKS) void NAME(            \
         const u16* x, const u16* w, const u32* offsets, const u32* perm, const u32* tile_meta,     \
         void* out, u32 n, u32 k, u32 stride, u32 w_off, u32 repeat) {                              \
-        __shared__ gemm_smem sm;                                                                   \
-        pbf16_grouped_body<OF, false>(x, w, nullptr, offsets, perm, tile_meta, out, n, k, stride,  \
-                                      w_off, repeat, sm);                                          \
+        __shared__ gemm_smem<BM> sm;                                                               \
+        pbf16_grouped_body<OF, false, BM>(x, w, nullptr, offsets, perm, tile_meta, out, n, k,      \
+                                          stride, w_off, repeat, sm);                              \
     }
 
-PBF16_GEMM_DEF(pbf16_gemm_bf16_bf16, false)
-PBF16_GEMM_DEF(pbf16_gemm_bf16_f32, true)
+PBF16_GEMM_DEF(pbf16_gemm_bf16_bf16, false, CALIB_TILE)
+PBF16_GEMM_DEF(pbf16_gemm_bf16_f32, true, CALIB_TILE)
+PBF16_GEMM_DEF(pbf16_gemm_bm64_bf16_bf16, false, 64u)
+PBF16_GEMM_DEF(pbf16_gemm_bm64_bf16_f32, true, 64u)
 
-#define PBF16_GU_DEF(NAME, OF)                                                                     \
-    extern "C" __global__ __launch_bounds__(256, PBF16_MIN_BLOCKS) void NAME(                      \
+#define PBF16_GU_DEF(NAME, OF, BM)                                                                 \
+    extern "C" __global__ __launch_bounds__(PBF16_THREADS, PBF16_MIN_BLOCKS) void NAME(            \
         const u16* x, const u16* wg, const u16* wu, const u32* offsets, const u32* perm,           \
         const u32* tile_meta, void* out, u32 n, u32 k, u32 stride, u32 repeat) {                   \
-        __shared__ gemm_smem sm;                                                                   \
-        pbf16_grouped_body<OF, true>(x, wg, wu, offsets, perm, tile_meta, out, n, k, stride, 0u,   \
-                                     repeat, sm);                                                  \
+        __shared__ gemm_smem<BM> sm;                                                               \
+        pbf16_grouped_body<OF, true, BM>(x, wg, wu, offsets, perm, tile_meta, out, n, k, stride,   \
+                                         0u, repeat, sm);                                          \
     }
 
-PBF16_GU_DEF(pbf16_gu_bf16_bf16, false)
-PBF16_GU_DEF(pbf16_gu_bf16_f32, true)
+PBF16_GU_DEF(pbf16_gu_bf16_bf16, false, CALIB_TILE)
+PBF16_GU_DEF(pbf16_gu_bf16_f32, true, CALIB_TILE)
+PBF16_GU_DEF(pbf16_gu_bm64_bf16_bf16, false, 64u)
+PBF16_GU_DEF(pbf16_gu_bm64_bf16_f32, true, 64u)
 
 #endif

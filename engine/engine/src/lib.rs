@@ -17,6 +17,7 @@ use tessera_run::{Run, open};
 use tessera_run_device as _;
 
 mod model;
+mod owned;
 mod ple;
 #[cfg(test)]
 mod ple_test;
@@ -77,8 +78,9 @@ pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
-    Compute, Dtype, Filed, Knobs, Pick, Pins, Plan, Recipe, Report, SITES, Settings, Site, Weight,
-    WeightShare, form, kept_row_widths, knobs, labels, rules,
+    Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Recipe,
+    Report, SITES, Settings, Site, Weight, WeightShare, form, kept_row_widths, knobs, labels,
+    rules,
 };
 pub use tessera_mem::form as storage;
 pub use tessera_mem::{block, trellis};
@@ -178,6 +180,7 @@ pub struct Engine {
     disk: Option<tessera_kv::DiskKv>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
+    recurrent: bool,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
     /// Max tokens past a boundary before sliding rings wrap.
@@ -186,6 +189,8 @@ pub struct Engine {
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
     head_pref: HashMap<(usize, usize, Wants, Wants, u64), bool>,
+    /// Last plan carrying kept buffers before headless unembed.
+    pub(crate) kept_plan: Option<Plan>,
     /// Takes each finished profile in place of printing it.
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
 }
@@ -227,60 +232,6 @@ fn pad_candidates(lists: &[Vec<u32>]) -> (Vec<u32>, usize) {
         flat.extend(list.iter().chain(std::iter::repeat(&list[0])).take(k));
     }
     (flat, k)
-}
-
-/// Builds owned graph and stages whole attention weights.
-fn stage_owned(
-    base: &Graph,
-    full: usize,
-    (slots, context, min): (usize, usize, usize),
-    device: &Device,
-    runner: &mut dyn Run,
-) -> Result<(ranks::Variant, bool), Error> {
-    let Some((g, min)) = ranks::build_owned(base, min, true) else {
-        return Ok((None, false));
-    };
-    let extra: Vec<u32> = g
-        .weights
-        .iter()
-        .enumerate()
-        .filter(|(i, w)| w.ty.placement != base.weights[*i].ty.placement)
-        .map(|(i, _)| i as u32)
-        .collect();
-    if extra.is_empty() {
-        return Ok((Some((g, min)), false));
-    }
-    let ranks = device.division().ranks();
-    let probe = vec![
-        Row {
-            slot: 0,
-            token: 0,
-            position: 0,
-        };
-        ranks
-    ];
-    let (sizes, _) = launch_of(&probe, &[0], slots, context);
-    let mut tmp = Cache::default();
-    let Ok(plan) = tmp.lower(&g, full, &sizes, device) else {
-        return Ok((ranks::build_owned(base, min, false), false));
-    };
-    let extra_bytes: u64 = plan
-        .weights
-        .iter()
-        .filter(|l| extra.contains(&l.weight))
-        .map(|l| l.slot.bytes() as u64)
-        .sum();
-    // A paged runner's expert cache fills the budget.
-    let base_bytes = runner.base().planned();
-    let fits = runner
-        .base()
-        .budget()
-        .is_none_or(|b| base_bytes.saturating_add(extra_bytes) <= b);
-    if !fits {
-        return Ok((ranks::build_owned(base, min, false), false));
-    }
-    runner.stage_weights(&plan)?;
-    Ok((Some((g, min)), true))
 }
 
 /// Sizes and padded counts for `rows` returning `picks`.
@@ -412,9 +363,10 @@ impl Engine {
         let (unembed, draft_vocab_cap) = target::unembed_meta(&graph);
         let ring_chunk = schedule::ring_chunk(&graph);
         let ring_slack = tessera_lower::sliding_ring_slack(&graph);
-        let stateful = graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk > 0;
+        let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
+        let stateful = recurrent || ring_chunk > 0;
         let (owned, used_attn) = match place {
-            Some(_) if settings.own_rows > 0 => stage_owned(
+            Some(_) if settings.own_rows > 0 => owned::stage_owned(
                 &graph,
                 full,
                 (slots, context, settings.own_rows),
@@ -462,10 +414,12 @@ impl Engine {
             disk: None,
             pending_copies: Vec::new(),
             stateful,
+            recurrent,
             ring_chunk,
             ring_slack,
             verified: None,
             head_pref: HashMap::new(),
+            kept_plan: None,
             profiled: None,
         })
     }

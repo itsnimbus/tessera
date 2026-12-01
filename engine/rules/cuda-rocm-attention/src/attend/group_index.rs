@@ -7,12 +7,13 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Tree, sites,
+    Arg, ByBackend, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read,
+    Shape, Source, Step, T, Tree, sites,
 };
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
 const SCORE_BATCH: usize = 64;
+tessera_lower::knob!("fast_group_index", "score_batch", 1, 1024);
 const THREADS: usize = 128;
 
 /// Wide loads each pool thread moves per row.
@@ -41,12 +42,14 @@ fn gi_source(entry: &'static str) -> Source {
     order = Order::PerConfig,
     source = gi_source("tessera_group_pool"),
     launches = gpool_launches,
+    commit = gpool_commit,
     load = gpool_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.raw_ctx, self.ratio, self.dim, self.rope), (self.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_bf16))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.raw_ctx, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_bf16))),
     unproven,
 )]
 struct FastGroupPool {
     seqs: usize,
+    keeping: Keeping,
     rows: Extent,
     context: usize,
     raw_ctx: usize,
@@ -71,6 +74,10 @@ fn gpool_emits(_: &FastGroupPool, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
+fn gpool_commit(k: &FastGroupPool) -> Option<KernelRef> {
+    k.keeping.twin(|keeping| FastGroupPool { keeping, ..*k })
+}
+
 fn gpool_accepts(k: &FastGroupPool, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => io_match(k.kv_bf16, form),
@@ -78,8 +85,8 @@ fn gpool_accepts(k: &FastGroupPool, input: usize, form: &dyn Stored) -> bool {
         2 => io_match(k.ape_bf16, form),
         3 => io_match(k.kn_bf16, form),
         4 | 5 => form.name() == "u32",
-        6 => form.name() == "f32",
-        7 => io_match(k.g_bf16, form),
+        6 => io_match(k.g_bf16, form),
+        7 => form.name() == "f32",
         _ => false,
     }
 }
@@ -122,11 +129,12 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
         step.read(3),
         step.read(4),
         step.read(5),
-        step.read(6),
         step.read(7),
+        k.keeping.keep(step),
+        step.read(6),
         table,
         Arg::count(k.seqs),
-        Arg::size(k.rows),
+        Arg::size(k.keeping.rows(k.rows)),
         Arg::count(max_groups),
         Arg::count(k.ratio),
         Arg::count(k.dim),
@@ -166,6 +174,7 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     unproven,
 )]
 struct FastGroupBatch {
+    batch: usize,
     rows: usize,
     max_groups: usize,
     context: usize,
@@ -230,7 +239,7 @@ fn gbatch_launches(k: &FastGroupBatch, step: &Step) -> Vec<Launch> {
     } else {
         k.max_groups.div_ceil(128).max(1)
     };
-    let batch = k.rows.clamp(1, SCORE_BATCH);
+    let batch = k.batch;
     let mut out = Vec::new();
     let mut m0 = 0usize;
     while m0 < k.rows {
@@ -308,10 +317,12 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
     let g_bf16 = q_bf16;
     let tc = site.heads == 16 && site.dim == 128 && g_bf16;
-    let batch = rows.clamp(1, SCORE_BATCH);
+    let get = super::tune::reader(tree, "fast_group_index", rows);
+    let batch = rows.clamp(1, get("score_batch").unwrap_or(SCORE_BATCH));
     let scratch_len = batch * max_groups;
     let pool = FastGroupPool {
         seqs: site.seqs,
+        keeping: tree.keeping(),
         rows: site.rows,
         context,
         raw_ctx,
@@ -336,12 +347,13 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             Read::Node(kn),
             Read::Node(slots),
             Read::Node(site.positions),
-            Read::Kept(rk),
             Read::Kept(gk),
+            Read::Kept(rk),
         ],
         scratch_len,
     );
     let sel = FastGroupBatch {
+        batch,
         rows,
         max_groups,
         context,

@@ -35,22 +35,13 @@ const fn required(_: &Port) -> &'static [&'static str] {
     &["warps", "cols", "pitch"]
 }
 
-const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
-const COLS: usize = tessera_lower::module::at(&DEFINES, "cols");
-const PITCH: usize = tessera_lower::module::at(&DEFINES, "pitch");
-
-/// The text's value of the define at `slot`.
-fn read(tune: Tune, slot: usize) -> usize {
-    tune.0[slot].expect("the text reads each define")
-}
-
 fn threads(tune: Tune) -> usize {
-    read(tune, WARPS) * LANES
+    tune.warps() * LANES
 }
 
 /// Two gates, each with two stages of float rows.
 fn group_bytes(tune: Tune) -> usize {
-    2 * 2 * read(tune, WARPS) * read(tune, PITCH) * 4
+    2 * 2 * tune.warps() * tune.pitch() * 4
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,12 +116,12 @@ fn gate_mm_norm_load(k: &GateMmNorm, _: usize) -> Option<Load> {
     let g_bytes = (4 * s.rows * s.rank) as f64;
     let w_bytes = (2 * s.width * s.rank) as f64;
     let nw_bytes = ((if s.w_bf16 { 2 } else { 4 }) * s.width) as f64;
-    let groups = s.rows.div_ceil(read(k.tune, WARPS));
+    let groups = s.rows.div_ceil(k.tune.warps());
     let ks = s.rank / 16;
     Some(Load {
         threads: groups * threads,
         group: threads,
-        trips: s.width.div_ceil(read(k.tune, COLS)) as f64,
+        trips: s.width.div_ceil(k.tune.cols()) as f64,
         trip: Ops {
             float: 24.0,
             int: (8 * ks + 12) as f64,
@@ -171,7 +162,7 @@ fn gate_mm_norm_launches(k: &GateMmNorm, step: &Step) -> Vec<Launch> {
         Arg::count(usize::from(s.w_bf16)),
     ];
     let shape = Shape::Grid {
-        across: s.rows.div_ceil(read(k.tune, WARPS)),
+        across: s.rows.div_ceil(k.tune.warps()),
         down: 1,
         threads: threads(k.tune),
     };

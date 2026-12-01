@@ -6,32 +6,17 @@ mod tuner_test;
 
 use crate::wire::{bad, refuse};
 use crate::{Slot, reply};
-use serde::Deserialize;
 use serde_json::Value;
 use tessera_tasks::api::{Model, Tune};
 pub(crate) use tuner::{Tuner, reopen};
 
-/// The body of a measure request.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Measure {
-    /// Prompt tokens, so prefill runs at this many rows.
-    prompt_tokens: usize,
-    /// Tokens to decode after the prompt.
-    tokens: usize,
-}
-
-/// Profiles one answer of `body`'s length on the model.
+/// Profiles answers on the model, as `body` asks.
 fn measure(m: &Model, tune: &dyn Tune, body: &[u8]) -> Result<Value, String> {
-    let ask: Measure = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let generator = m
         .generator
         .as_deref()
         .ok_or("the model does not generate")?;
-    let words = "The quick brown fox jumps over the lazy dog. ".repeat(ask.prompt_tokens);
-    let mut prompt = m.tokens.encode(&words).map_err(|e| e.to_string())?;
-    prompt.truncate(ask.prompt_tokens.max(1));
-    tune.measure(prompt, ask.tokens, generator)
+    tune.measure(body, m.tokens.as_ref(), generator)
 }
 
 /// Answers `path` with the model's tuner, or 404 without `--tune`.

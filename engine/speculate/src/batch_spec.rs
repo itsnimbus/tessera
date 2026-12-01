@@ -10,7 +10,9 @@ use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, take};
-use tessera_engine_hooks::{Error, Event, Hooks, Reason, Request, Row, TapsBuf, TapsIn, VerifyOut};
+use tessera_engine_hooks::{
+    Error, Event, Hooks, Reason, Request, Row, TapsBuf, TapsIn, VerifyOut, VisualPrompt,
+};
 use tessera_lower::Wants;
 
 pub(crate) mod admit;
@@ -21,9 +23,16 @@ mod admit_test;
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
 
 pub(crate) mod mode;
+use mode::Mode;
 #[cfg(test)]
 mod mode_test;
+mod preempt;
+pub(crate) mod tuned;
+#[cfg(test)]
+mod tuned_test;
 mod wire;
+use preempt::{PausedActive, PausedPrefill, ResumeState};
+pub(crate) use preempt::{notify_kept, queue_request};
 pub(crate) use wire::{RoundHost, drive_follow, drive_step};
 
 /// Prompt snapshot length and peak rows of a kept tail.
@@ -38,6 +47,8 @@ pub(crate) struct BatchCore<'a> {
     pub(crate) free: Vec<u32>,
     pub(crate) kept: Option<Kept>,
     pub(crate) admit: Box<dyn admit::Admit>,
+    /// KV pool growth, then idle pool size, as percents.
+    pub(crate) pool: [usize; 2],
     pub(crate) hash: u32,
 }
 
@@ -72,6 +83,7 @@ impl<'a> BatchCore<'a> {
             free,
             kept,
             admit: Box::new(admit::Headroom::default()),
+            pool: [200, 200],
             hash: FNV_SEED,
         }
     }
@@ -103,14 +115,19 @@ impl<'a> BatchCore<'a> {
     }
 
     /// Frees `slot`, or keeps its tail when `exact` is set.
-    pub(crate) fn retire(&mut self, slot: u32, mut history: Vec<u32>, exact: Option<Snap>) {
+    pub(crate) fn retire(
+        &mut self,
+        slot: u32,
+        mut history: Vec<u32>,
+        exact: Option<Snap>,
+    ) -> Option<VisualPrompt> {
         let cut = self.target.slot_visual_cut(slot, history.len());
         if exact.is_some() && cut < history.len() {
             history.clear();
         } else {
             history.truncate(cut);
         }
-        self.target.clear_slot_visual_local(slot);
+        let visual = self.target.take_slot_visual_local(slot);
         if exact.is_none() && !self.target.stateful() {
             self.target
                 .spill_kv(self.kept.as_ref(), slot, &history, false);
@@ -120,6 +137,7 @@ impl<'a> BatchCore<'a> {
             (Some(kept), None) => kept.finish(slot, history),
             (None, _) => self.free.push(slot),
         }
+        visual
     }
 
     /// Expands the target paged KV pool when `front_len` needs headroom.
@@ -135,7 +153,7 @@ impl<'a> BatchCore<'a> {
         if cur >= max || need <= cur {
             return;
         }
-        let target = (cur * 2).max(need).min(max);
+        let target = self.grown(cur).max(need).min(max);
         if let Ok(got) = self.target.resize_kv_pool(target)
             && let Some(kept) = &mut self.kept
         {
@@ -146,14 +164,13 @@ impl<'a> BatchCore<'a> {
     /// Picks a slot for the front waiting request.
     pub(crate) fn admit_front<T: Default>(
         &mut self,
-        (gated, busy, charge): (bool, bool, bool),
+        (gated, busy, extra): (bool, bool, usize),
         pick: impl FnOnce(&mut Kept, &Request) -> Option<(u32, T)>,
     ) -> Option<(u32, T)> {
         let Some(kept) = &mut self.kept else {
             return self.free.pop().map(|slot| (slot, T::default()));
         };
         let (front, _) = self.waiting.front()?;
-        let extra = if charge { front.tokens.len() } else { 0 };
         if gated
             && !self
                 .admit
@@ -280,33 +297,6 @@ pub(crate) fn prefill_len(n: usize, pos: usize, chunk: usize, greedy: bool) -> u
         len = n - 1 - pos;
     }
     len
-}
-
-/// Emits a prefix-reuse event when `skip` rows were kept.
-pub(crate) fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
-    if skip > 0
-        && let Some(cb) = sink
-    {
-        let _ = cb(Event::Kept(skip));
-    }
-}
-
-/// Validates and appends `request` to `waiting`, or finishes at once.
-pub(crate) fn queue_request(
-    waiting: &mut VecDeque<(Request, Sink)>,
-    max_ctx: usize,
-    request: Request,
-    mut sink: Sink,
-) {
-    if request.tokens.is_empty() || request.tokens.len() > max_ctx {
-        sink(Event::Done(Reason::Context));
-        return;
-    }
-    if request.max_tokens == 0 {
-        sink(Event::Done(Reason::Length));
-        return;
-    }
-    waiting.push_back((request, sink));
 }
 
 /// One active request decoded inside a shared speculative batch.
@@ -453,6 +443,7 @@ pub(crate) struct PrefillSeq {
     pub(crate) drop_before: usize,
     pub(crate) d_ctx_pos: usize,
     pub(crate) d_buf: Vec<f32>,
+    pub(crate) resumed: Option<ResumeState>,
 }
 
 /// Multi-slot continuous-batching MTP and optional DFlash decoder.
@@ -464,8 +455,10 @@ pub struct BatchMtp<'a> {
     pub(crate) spec_len: SpecLen,
     pub(crate) prefilling: VecDeque<PrefillSeq>,
     pub(crate) active: Vec<ActiveSeq>,
+    pub(crate) paused_active: VecDeque<PausedActive>,
+    pub(crate) paused_prefill: VecDeque<PausedPrefill>,
     pub(crate) reuse: bool,
-    pub(crate) mode: Box<dyn mode::Mode>,
+    pub(crate) mode: mode::Lone,
 }
 
 impl<'a> BatchMtp<'a> {
@@ -496,14 +489,22 @@ impl<'a> BatchMtp<'a> {
             spec_len,
             prefilling: VecDeque::new(),
             active: Vec::new(),
+            paused_active: VecDeque::new(),
+            paused_prefill: VecDeque::new(),
             reuse: false,
-            mode: Box::new(mode::Lone::default()),
+            mode: mode::Lone::default(),
         })
     }
 
     /// Configures adaptive or fixed draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
         self.spec_len = spec_len;
+        self
+    }
+
+    /// Sets spare KV rows kept before admitting another request.
+    pub fn with_admit_headroom(mut self, rows: usize) -> Self {
+        self.core.admit = Box::new(admit::Headroom { rows });
         self
     }
 
@@ -547,9 +548,12 @@ macro_rules! batch_methods {
                 queue_request(&mut self.core.waiting, self.core.max_ctx, request, sink);
             }
 
-            /// Whether any answer is waiting, prefilling, or decoding.
+            /// Whether any answer is waiting, prefilling, decoding, or paused.
             pub fn busy(&self) -> bool {
-                !self.core.waiting.is_empty() || !self.prefilling.is_empty() || !self.active.is_empty()
+                !self.core.waiting.is_empty()
+                    || !self.prefilling.is_empty()
+                    || !self.active.is_empty()
+                    || self.has_paused()
             }
 
             /// Runs one round: admit, prefill, verify, and draft.
@@ -572,6 +576,9 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
     fn core(&mut self) -> &mut BatchCore<'a> {
         &mut self.core
     }
+    fn lone(&mut self) -> Option<&mut mode::Lone> {
+        Some(&mut self.mode)
+    }
     fn is_busy(&self) -> bool {
         self.busy()
     }
@@ -583,12 +590,14 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             .collect()
     }
     fn admit_local(&mut self) -> Vec<Admitted> {
-        if self.active.iter().any(|s| s.cancelled) {
+        if self.active.iter().any(|s| s.cancelled) || self.has_paused() {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let can_reuse = self.can_reuse();
-        let paged = self.core.target.lanes().is_some();
+        let (mut out, can_reuse, paged) = (
+            Vec::new(),
+            self.can_reuse(),
+            self.core.target.lanes().is_some(),
+        );
         while let Some((front_len, front_vis)) = self
             .core
             .waiting
@@ -604,16 +613,21 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
                 let _ = self.grow_kv_pool(need);
             }
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
-            let Some((slot, skip)) =
-                self.core
-                    .admit_front((paged, busy, !can_reuse || front_vis), |kept, req| {
-                        crate::batch_dual::admit_one(
-                            kept,
-                            &req.tokens,
-                            can_reuse && req.visual.is_none(),
-                        )
-                    })
-            else {
+            let extra = match (&mut self.core.kept, self.core.waiting.front()) {
+                (Some(k), Some((req, _))) => {
+                    let reuse_req = can_reuse && !front_vis;
+                    let limit = if reuse_req {
+                        front_len.saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    k.admit_need(&req.tokens, limit, usize::from(reuse_req))
+                }
+                _ => front_len,
+            };
+            let Some((slot, skip)) = self.core.admit_front((paged, busy, extra), |kept, req| {
+                crate::batch_dual::admit_one(kept, &req.tokens, can_reuse && req.visual.is_none())
+            }) else {
                 break;
             };
             out.push(self.core.pop_admitted(slot, skip));
@@ -643,16 +657,6 @@ impl BatchMtp<'_> {
         self.reuse && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
     }
 
-    pub(crate) fn retire_slot(&mut self, slot: u32, mut history: Vec<u32>, mtp_valid: usize) {
-        if self.can_reuse() {
-            history.truncate(mtp_valid.min(self.core.max_ctx));
-            self.core.retire(slot, history, None);
-        } else {
-            self.core.retire(slot, Vec::new(), None);
-        }
-        self.maybe_shrink_kv_pool();
-    }
-
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         if !admitted.is_empty() {
             if self.active.len() == 1 && self.active[0].solo.is_some() {
@@ -666,8 +670,8 @@ impl BatchMtp<'_> {
                 && self.mode.solo(self.flight(), admitted.len());
             let can_reuse = self.can_reuse();
             for mut item in admitted {
+                let item_reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
                 if follower && let Some(kept) = &mut self.core.kept {
-                    let item_reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
                     let Some((slot, _)) =
                         crate::batch_dual::admit_one(kept, &item.request.tokens, item_reuse)
                     else {
@@ -675,54 +679,67 @@ impl BatchMtp<'_> {
                     };
                     debug_assert_eq!(slot, item.slot);
                 }
-                notify_kept(&mut item.sink, item.skip);
+                let skip =
+                    self.restore_store_mtp(item.slot, &item.request.tokens, item.skip, item_reuse)?;
+                notify_kept(&mut item.sink, skip);
                 let n = item.request.tokens.len();
                 let win = solo_admit
                     .then(|| self.dual.as_ref()?.dflash.sliding_window())
                     .flatten();
                 let drop_before = if solo_admit {
-                    win.map_or(item.skip, |w| n.saturating_sub(w).max(item.skip))
+                    win.map_or(skip, |w| n.saturating_sub(w).max(skip))
                 } else if self.can_batch_dflash() {
-                    item.skip + self.initial_df_base(n.saturating_sub(item.skip))
+                    skip + self.initial_df_base(n.saturating_sub(skip))
                 } else {
-                    item.skip
+                    skip
                 };
                 self.prefilling.push_back(PrefillSeq {
                     slot: item.slot,
                     request: item.request,
                     sink: item.sink,
-                    pos: item.skip,
-                    mtp_valid: item.skip,
+                    pos: skip,
+                    mtp_valid: skip,
                     solo_mode: solo_admit,
                     drop_before,
                     d_ctx_pos: 0,
                     d_buf: Vec::new(),
+                    resumed: None,
                 });
             }
         }
+        self.resume_paused()?;
         if !self.prefilling.is_empty() {
-            if !self.prefilling[0].solo_mode && self.can_batch_dflash() {
+            if !self.prefilling[0].solo_mode
+                && self.prefilling[0].resumed.is_none()
+                && self.can_batch_dflash()
+            {
                 self.dual_prefill_step()?;
             } else {
                 self.prefill_step()?;
             }
         }
         self.active.sort_by_key(|s| s.slot);
-        if self.active.is_empty() {
-            return Ok(());
+        let res = if self.active.is_empty() {
+            Ok(())
+        } else if self.active.len() == 1 && self.active[0].solo.is_some() {
+            self.verify_solo()
+        } else if self.can_batch_dflash() {
+            self.dual_verify_and_draft()
+        } else {
+            self.verify_and_draft()
+        };
+        if let Some(kept) = &self.core.kept {
+            kept.publish();
         }
-        if self.active.len() == 1 && self.active[0].solo.is_some() {
-            return self.verify_solo();
-        }
-        if self.can_batch_dflash() {
-            return self.dual_verify_and_draft();
-        }
-        self.verify_and_draft()
+        res
     }
 
     /// Advances the head prefilling sequence by one chunk.
     fn prefill_step(&mut self) -> Result<(), Error> {
         let mut seq = self.prefilling.pop_front().expect("prefill seq");
+        if seq.resumed.is_some() {
+            return self.prefill_resumed_step(seq);
+        }
         let n = seq.request.tokens.len();
         let pos0 = seq.pos;
         let len = prefill_len(
@@ -735,7 +752,19 @@ impl BatchMtp<'_> {
         let mut rows = Vec::with_capacity(len);
         let chunk = &seq.request.tokens[pos0..pos0 + len];
         span(&mut rows, seq.slot, pos0, chunk.iter().copied());
-        self.ensure_pages(&rows)?;
+        loop {
+            match self.ensure_pages(&rows) {
+                Ok(()) => break,
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
+                    continue;
+                }
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if !self.active.is_empty() => {
+                    self.pause_prefill_seq(seq);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if pos0 + len < n {
             let taps = self.core.target.step_taps_only(&rows)?;
             let shifted = &seq.request.tokens[pos0 + 1..pos0 + len + 1];
@@ -839,9 +868,17 @@ impl BatchMtp<'_> {
     }
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
+        let (rows, spans, sampling) = loop {
+            let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
+            match self.ensure_pages(&rows) {
+                Ok(()) => break (rows, spans, sampling),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let s_count = self.active.len();
-        let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
-        self.ensure_pages(&rows)?;
         let peek = self.core.target.stateful() && spans.iter().any(|&(_, k)| k > 0);
         let (mut out, raw_taps) = self.step_verify_batch(&rows, sampling, peek)?;
         let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));

@@ -45,6 +45,10 @@ pub(super) fn mxfp8_pre_len(m: usize, k: usize) -> usize {
     (m * k / 128) * 33
 }
 
+pub(super) fn r64_is_k512(k: usize, ks: usize) -> bool {
+    k.is_multiple_of(512) && ((k / 256) / ks).is_multiple_of(2)
+}
+
 pub(super) fn mx8_defs(
     blk: Option<(&'static str, u32)>,
     x_io: MxIo,
@@ -146,11 +150,13 @@ fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
     needs = mx8_mm_needs(self),
     order = Order::PerConfig,
     source = mx8_source_with(
-        match (self.r64, self.ks > 1) {
-            (true, true) => "tessera_mm_mxfp8_r64_mx8_sk",
-            (true, false) => "tessera_mm_mxfp8_r64_mx8",
-            (false, true) => "tessera_mm_mxfp8_mx8_sk",
-            (false, false) => "tessera_mm_mxfp8_mx8",
+        match (self.r64, self.ks > 1, r64_is_k512(self.k, self.ks)) {
+            (true, true, true) => "tessera_mm_mxfp8_r64_mx8_sk",
+            (true, false, true) => "tessera_mm_mxfp8_r64_mx8",
+            (true, true, false) => "tessera_mm_mxfp8_r64_mx8_k256_sk",
+            (true, false, false) => "tessera_mm_mxfp8_r64_mx8_k256",
+            (false, true, _) => "tessera_mm_mxfp8_mx8_sk",
+            (false, false, _) => "tessera_mm_mxfp8_mx8",
         },
         mx8_defs(
             self.min_blocks.map(|v| {
@@ -244,20 +250,29 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
     } else if k.mode == 2 {
         reads.push(o_elem * k.n as f64);
     }
-    let step = if k.r64 { 512.0 } else { 128.0 };
+    let k512 = k.r64 && r64_is_k512(k.k, k.ks);
+    let step = if k512 { 512.0 } else { 128.0 };
     let mut load = Load {
         threads: groups * 256,
         group: 256,
         trips: k.k as f64 / (step * k.ks as f64),
         reads,
         written: y_elem * (k.ks * k.m * k.n) as f64,
-        flight: 1024.0,
+        flight: if k.r64 { 16.0 } else { 1024.0 },
         ..Load::default()
     };
     load.trip.fresh = 1.0;
-    load.trip.loads = if k.r64 { 10.25 } else { 8.5 };
+    load.trip.loads = if k.r64 {
+        if k512 { 10.25 } else { 3.0 }
+    } else {
+        8.5
+    };
     load.trip.width = 16.0;
-    load.trip.fp8_flops = (2 * 128 * 128 * 128 / 256) as f64;
+    load.trip.fp8_flops = if k.r64 && !k512 {
+        (2 * 64 * 64 * 128 / 256) as f64
+    } else {
+        (2 * 128 * 128 * 128 / 256) as f64
+    };
     Some(load)
 }
 
@@ -460,29 +475,61 @@ fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     Some(site)
 }
 
-pub(crate) fn propose_mm_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_mm_site(tree, at, mx8_site)?;
+fn draft_mx8_128(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
+    let f = if wide { mx8_wide_site } else { mx8_site };
+    let (site, epi) = match_mm_site(tree, at, f)?;
     Some(draft_mx8(site, epi, false))
+}
+
+pub(crate) fn propose_mm_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    draft_mx8_128(tree, at, false)
+}
+
+fn mx8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
+    let mut site = mx8_site(tree, mat)?;
+    if !site.x_mx8 && tree.compute_at(mat) != Compute::Bf16 {
+        return None;
+    }
+    if set_ks(tree, "fast_mm_mxfp8_mx8_sk", site.k / 256).is_some()
+        || set_ks(tree, "fast_mm_mxfp8_sk", site.k / 256).is_some()
+    {
+        return None;
+    }
+    let ks = mxfp8_tile_ks(site.m, site.n, site.k, 128, 96, 48, 160);
+    if ks <= site.ks {
+        return None;
+    }
+    site.ks = ks;
+    site.min_blocks = tree
+        .knobs
+        .get("fast_mm_mxfp8_mx8_sk", "min_blocks")
+        .map(|v| v as u32);
+    Some(site)
+}
+
+pub(crate) fn propose_mm_mx8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    draft_mx8_128(tree, at, true)
 }
 
 fn mx8_r64_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
     if site.form.name() != "mxfp8"
         || site.x_mx8
+        || tree.compute_at(mat) != Compute::Bf16
         || site.m <= 16
         || site.m > 64
-        || site.n < 512
-        || !site.k.is_multiple_of(512)
+        || site.n < 256
+        || !site.k.is_multiple_of(256)
     {
         return None;
     }
-    let chunks512 = site.k / 512;
-    let nb64 = site.n.div_ceil(64);
-    site.ks = if chunks512 <= 1 || nb64 >= 32 {
+    let chunks = site.k / 256;
+    let base = site.n.div_ceil(64) * site.m.div_ceil(64);
+    site.ks = if chunks <= 1 || base >= 32 {
         1
     } else {
-        let cap = 4usize.min(chunks512);
-        pick_divisor(chunks512, 48usize.div_ceil(nb64).clamp(1, cap), cap)
+        let cap = 4usize.min(chunks);
+        pick_divisor(chunks, 48usize.div_ceil(base).clamp(1, cap), cap)
     };
     site.min_blocks = None;
     site.prep_min_blocks = tree
@@ -496,12 +543,41 @@ fn mx8_r64_site(tree: &Tree, mat: T) -> Option<MmSite> {
     Some(site)
 }
 
-pub(crate) fn propose_mm_mx8_r64(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_cuda_site(tree, at, mx8_r64_site)?;
+fn draft_r64_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
+    let f = if wide {
+        mx8_r64_wide_site
+    } else {
+        mx8_r64_site
+    };
+    let (site, epi) = match_cuda_site(tree, at, f)?;
     if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || epilogue::code(epi.mode) == EPI_BIAS_ADD {
         return None;
     }
     Some(draft_mx8(site, epi, true))
+}
+
+pub(crate) fn propose_r64_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    draft_r64_mx8(tree, at, false)
+}
+
+fn mx8_r64_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
+    let mut site = mx8_r64_site(tree, mat)?;
+    let chunks = site.k / 256;
+    let base = site.n.div_ceil(64) * site.m.div_ceil(64);
+    if chunks <= 1 || base >= 128 {
+        return None;
+    }
+    let cap = if base >= 32 { 6 } else { 9 }.min(chunks);
+    let ks = pick_divisor(chunks, 160usize.div_ceil(base).clamp(1, cap), cap);
+    if ks <= site.ks {
+        return None;
+    }
+    site.ks = ks;
+    Some(site)
+}
+
+pub(crate) fn propose_r64_mx8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    draft_r64_mx8(tree, at, true)
 }
 
 pub(super) fn mxfp8_ks(n: usize, k: usize, wide: bool, target: usize) -> usize {

@@ -69,6 +69,11 @@ fn flags_pick_entries() {
     assert!(matches!(both, Ok(Pick::Given(flags)) if flags.len() == 2));
     o.flag("--task", "image".into()).unwrap();
     assert!(pick(&o).is_err());
+    assert!(!super::draft::auto_batch_adaptive(1, false, Some((128, 8))));
+    assert!(!super::draft::auto_batch_adaptive(4, false, None));
+    assert!(!super::draft::auto_batch_adaptive(4, false, Some((8, 8))));
+    assert!(!super::draft::auto_batch_adaptive(4, true, Some((128, 8))));
+    assert!(super::draft::auto_batch_adaptive(4, false, Some((128, 8))));
 }
 
 #[test]

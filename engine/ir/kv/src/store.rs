@@ -146,6 +146,21 @@ pub fn page_keys(seed: [u64; 2], tokens: &[u32], page: usize) -> Vec<PageKey> {
     out
 }
 
+/// Chained content keys for shifted-token pages (`tokens[0..=(p + 1) * page]`).
+pub(crate) fn shifted_page_keys(seed: [u64; 2], tokens: &[u32], page: usize) -> Vec<PageKey> {
+    if page == 0 || tokens.len() <= page {
+        return Vec::new();
+    }
+    let full = (tokens.len() - 1) / page;
+    let mut cur = seed;
+    let mut out = Vec::with_capacity(full);
+    for p in 0..full {
+        cur = siphash_pair(cur, &tokens[p * page..(p + 1) * page]);
+        out.push(PageKey(siphash_pair(cur, &[tokens[(p + 1) * page]])));
+    }
+    out
+}
+
 /// Counters for one on-disk KV page store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreStats {
@@ -576,10 +591,34 @@ impl DiskKv {
         self.store.prefix(keys)
     }
 
+    /// Local prefix match past `skip`: `(vram_pages, hit_pages)`.
+    pub fn prefix_local(&self, tokens: &[u32], skip: usize, shifted: bool) -> (usize, usize) {
+        let (vram, keys) = self.missing_keys_with(tokens, skip, shifted);
+        (vram, self.prefix(&keys))
+    }
+
+    fn keys_for(&self, tokens: &[u32], shifted: bool) -> Vec<PageKey> {
+        if shifted {
+            shifted_page_keys(self.seed, tokens, self.page)
+        } else {
+            page_keys(self.seed, tokens, self.page)
+        }
+    }
+
     /// Disk keys for full pages past `skip` cached rows.
     pub fn missing_keys(&self, tokens: &[u32], skip: usize) -> (usize, Vec<PageKey>) {
+        self.missing_keys_with(tokens, skip, false)
+    }
+
+    /// Disk keys past `skip` cached rows, optionally shifted.
+    pub fn missing_keys_with(
+        &self,
+        tokens: &[u32],
+        skip: usize,
+        shifted: bool,
+    ) -> (usize, Vec<PageKey>) {
         let vram = skip / self.page;
-        let keys = page_keys(self.seed, tokens, self.page);
+        let keys = self.keys_for(tokens, shifted);
         let rest = if keys.len() > vram {
             keys[vram..].to_vec()
         } else {
@@ -590,10 +629,20 @@ impl DiskKv {
 
     /// Physical-page and key pairs to spill for `history`.
     pub fn spill_pairs(&self, pages: &[u32], history: &[u32]) -> Vec<(u32, PageKey)> {
+        self.spill_pairs_with(pages, history, false)
+    }
+
+    /// Physical-page and key pairs to spill for `history`, optionally shifted.
+    pub fn spill_pairs_with(
+        &self,
+        pages: &[u32],
+        history: &[u32],
+        shifted: bool,
+    ) -> Vec<(u32, PageKey)> {
         pages
             .iter()
             .copied()
-            .zip(page_keys(self.seed, history, self.page))
+            .zip(self.keys_for(history, shifted))
             .collect()
     }
 
@@ -609,6 +658,42 @@ impl DiskKv {
             .copied()
             .zip(keys.into_iter().take(hit))
             .collect()
+    }
+
+    /// Loads `count` KV pages past `vram` matching `tokens` into `pages`.
+    pub fn load_pages_for<E>(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+        io_err: impl FnMut(io::Error) -> E,
+        write: impl FnMut(&[u32], usize, &mut [u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.load_pages_for_with(pages, tokens, vram, count, false, io_err, write)
+    }
+
+    /// Loads `count` KV pages past `vram` matching `tokens`, optionally shifted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_pages_for_with<E>(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+        shifted: bool,
+        io_err: impl FnMut(io::Error) -> E,
+        write: impl FnMut(&[u32], usize, &mut [u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let (got_vram, keys) = self.missing_keys_with(tokens, vram * self.page, shifted);
+        if got_vram != vram || keys.len() < count {
+            return Ok(0);
+        }
+        let pairs = Self::load_pairs_slice(pages, keys, vram, count);
+        self.load_pairs(&pairs, io_err, write)
     }
 
     /// Runs `msg` against this local store, returning `(count, sync)`.

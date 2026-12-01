@@ -163,3 +163,18 @@ fn evicted_cow_skips() {
     assert_eq!(pool.grow(b, 4).unwrap(), []);
     assert_eq!(*pool.pages(b).unwrap().last().unwrap(), tail);
 }
+
+#[test]
+fn widen_all_is_atomic() {
+    let mut pool = Pool::new(3, 4, Box::new(Oldest::default()));
+    let a = pool.reserve(T, 4, 4).unwrap();
+    let b = pool.reserve(T, 4, 4).unwrap();
+    assert!(pool.can_widen(a, 8));
+    let before = pool.digest();
+    assert_eq!(pool.widen_all(&[(a, 8), (b, 8)]), Err(Error::NoRoom(2)));
+    assert_eq!(pool.digest(), before);
+    pool.release(b).unwrap();
+    assert!(pool.can_widen(a, 12));
+    pool.widen_all(&[(a, 8)]).unwrap();
+    assert_eq!(pool.grow(a, 8).unwrap(), []);
+}

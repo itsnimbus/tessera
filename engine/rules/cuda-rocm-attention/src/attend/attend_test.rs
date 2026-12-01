@@ -128,6 +128,7 @@ fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
     )
     .unwrap();
     tree.knobs = dev.knobs.clone();
+    tree.chip.clone_from(&dev.platform.arch);
     tree
 }
 
@@ -139,12 +140,8 @@ fn check_ring(g: &Graph, mla: bool, want: &'static str) {
         let (_, layout, ring) = tree.kept_layout(0).unwrap();
         assert_eq!(layout.name(), "ring");
         assert!(ring < 4096);
-        let got = if mla {
-            check_mla(&tree, tree.outputs[0].0)
-        } else {
-            check_gqa(&tree, tree.outputs[0].0)
-        };
-        let mut drafts = got.unwrap().unwrap();
+        let check = if mla { check_mla } else { check_gqa };
+        let mut drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
         assert_eq!(drafts[0].kernel.name(), want);
         if !mla {
             let reads: Vec<tessera_lower::Slot> =
@@ -220,28 +217,38 @@ fn ring_attend_matches() {
 #[test]
 fn mla_attend_knobs() {
     let g = ring_graph(32, 1, MLA_WIDTH as u64, true);
-    let base_dev = Device::default().pinned(Pins::default().kept(BF16_FORM));
+    let mut base_dev = Device::default().pinned(Pins::default().kept(BF16_FORM));
+    base_dev.platform.arch = "sm_120".into();
     let mut tuned_dev = base_dev.clone();
-    tuned_dev.knobs.parse("fast_mla_attend:splits=4").unwrap();
-    tuned_dev
-        .knobs
-        .parse("fast_mla_attend:min_blocks=4")
-        .unwrap();
-    tuned_dev
-        .knobs
-        .parse("fast_mla_attend:reduce_threads=128")
-        .unwrap();
+    for setting in [
+        "split_goal=4,rows=1,chip=sm_120",
+        "splits=1,rows=2",
+        "splits=1,chip=sm_80",
+        "min_blocks=4",
+        "reduce_threads=128",
+    ] {
+        tuned_dev
+            .knobs
+            .parse(&format!("fast_mla_attend:{setting}"))
+            .unwrap();
+    }
     let (t_base, t_tuned) = (ring_tree(&g, &base_dev, 1), ring_tree(&g, &tuned_dev, 1));
     let d_base = check_mla(&t_base, t_base.outputs[0].0).unwrap().unwrap();
     let d_tuned = check_mla(&t_tuned, t_tuned.outputs[0].0).unwrap().unwrap();
     assert_eq!(d_base.len(), 2);
     assert_eq!(d_tuned.len(), 2);
+    assert_eq!(d_tuned[0].kernel.sizes().last(), Some(&2));
     assert_ne!(d_base[0].kernel.identity(), d_tuned[0].kernel.identity());
     let Source::Fixed { text, .. } = d_tuned[0].kernel.source() else {
         panic!("expected fixed source");
     };
     assert!(text[tessera_lower::Backend::Cuda].contains("#define MLA_MIN_BLOCKS 4"));
     assert_eq!(d_tuned[1].kernel.needs().group_threads, 128);
+    assert_eq!(d_base[1].kernel.source().entry(), "tessera_mla_reduce");
+    assert_eq!(
+        d_tuned[1].kernel.source().entry(),
+        "t128_tessera_mla_reduce"
+    );
 }
 
 #[test]
@@ -305,8 +312,7 @@ fn mla_fp8_opt() {
     assert!(out_f16 > 0.85);
 }
 
-#[test]
-fn indexer_knobs() {
+fn indexer_graph() -> Graph {
     let mut g = Graph::new(vec![
         Dim::bounded(Seqs, 2),
         Dim::bounded(Rows, 8),
@@ -403,6 +409,12 @@ fn indexer_knobs() {
             node: out,
         }],
     });
+    g
+}
+
+#[test]
+fn indexer_knobs() {
+    let g = indexer_graph();
     let base_dev = Device::default().pinned(Pins::default().kept(FP8_FORM));
     let mut opt_dev = base_dev.clone();
     opt_dev.knobs.parse("fast_indexer:fp8_q=0").unwrap();
@@ -448,7 +460,7 @@ fn mla64_wins() {
     let d64 = check_mla64(&tree, tree.outputs[0].0).unwrap().unwrap();
     assert_eq!(d64[0].kernel.name(), "fast_mla_attend_64");
     assert_eq!(d64[0].kernel.needs().dynamic_shared, MLA64_SMEM);
-    let mut plat = tessera_lower::Platform::host(tessera_lower::Limits {
+    let mut plat = tessera_lower::LowerPlatform::host(tessera_lower::Limits {
         lanes: 32,
         group_bytes: 48 * 1024,
         group_threads: 1024,
@@ -477,7 +489,8 @@ fn kernel_flattens() {
         "MLA_DEF(tessera_mla_attend_int4,",
         "const T* k_host, const T* v_host",
         "kv_row_tier(",
-        "tessera_gqa_reduce(",
+        "void REDUCE_FORM(GQA_REDUCE_NAME)(",
+        "void REDUCE_FORM(MLA_REDUCE_NAME)(",
         "tessera_mla_attend_fp8_v512(",
         "tessera_indexer_fp8",
         "tessera_indexer_mx8(",
@@ -510,24 +523,59 @@ fn attend_bf16_io_defines() {
         g.nodes[0].ty.dtype = DType::Bf16;
         let dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(BF16_FORM));
         let tree = ring_tree(&g, &dev, 1);
-        let drafts = if mla {
-            check_mla(&tree, tree.outputs[0].0).unwrap().unwrap()
-        } else {
-            check_gqa(&tree, tree.outputs[0].0).unwrap().unwrap()
-        };
+        let check = if mla { check_mla } else { check_gqa };
+        let drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
         assert_eq!(drafts.len(), 2);
-        let Source::Fixed { text: a_txt, .. } = drafts[0].kernel.source() else {
-            panic!("expected fixed source");
+        let cuda = |i: usize| match drafts[i].kernel.source() {
+            Source::Fixed { text, .. } => text[tessera_lower::Backend::Cuda],
+            Source::Made(_) => panic!("expected fixed source"),
         };
-        let Source::Fixed { text: r_txt, .. } = drafts[1].kernel.source() else {
-            panic!("expected fixed source");
-        };
-        let cuda_a = a_txt[tessera_lower::Backend::Cuda];
-        let cuda_r = r_txt[tessera_lower::Backend::Cuda];
+        let (cuda_a, cuda_r) = (cuda(0), cuda(1));
         assert!(drafts[0].kernel.accepts(0, BF16_FORM));
         assert!(drafts[0].kernel.accepts(5, BF16_FORM));
         assert!(cuda_a.contains("#define X_BF16 1"));
         assert!(!cuda_a.contains("#define Y_BF16 1"));
         assert!(cuda_r.contains("#define Y_BF16 1"));
     }
+}
+
+#[test]
+fn reducer_override_storage() {
+    use tessera_run::overrides::{Overrides, Pending};
+
+    let dir = tessera_testkit::scratch(&format!("attend-reduce-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = Overrides::<()>::new(dir.clone(), Backend::Cuda);
+    for mla in [true, false] {
+        let (rule, width) = if mla {
+            ("fast_mla_attend", MLA_WIDTH)
+        } else {
+            ("fast_gqa_attend", GQA_WIDTH)
+        };
+        let g = ring_graph(16, 1, width as u64, mla);
+        let key = |form| {
+            let mut dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(form));
+            dev.knobs
+                .parse(&format!("{rule}:reduce_threads=256"))
+                .unwrap();
+            let tree = ring_tree(&g, &dev, 1);
+            let check = if mla { check_mla } else { check_gqa };
+            let drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
+            let Source::Fixed { text, entry } = drafts[1].kernel.source() else {
+                panic!("expected fixed reducer");
+            };
+            (entry, text[Backend::Cuda])
+        };
+        let (f32_key, source) = key(F32_FORM);
+        let (bf16_key, _) = key(BF16_FORM);
+        assert_eq!(bf16_key, format!("bf16_{f32_key}"));
+        std::fs::write(files.path(f32_key), source).unwrap();
+        assert!(matches!(
+            files.scan(f32_key, false, String::new),
+            Some(Pending::Compile { .. })
+        ));
+        assert!(files.scan(bf16_key, false, String::new).is_none());
+        std::fs::remove_file(files.path(f32_key)).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
 }

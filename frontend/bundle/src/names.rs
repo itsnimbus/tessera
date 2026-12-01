@@ -72,11 +72,20 @@ const ROLES: &[(&str, &[&[&str]])] = &[
         &[
             &["embed", "tokens"],
             &["token", "embd"],
+            &["llm", "embed"],
             &["embed"],
             &["wte"],
         ],
     ),
-    ("head", &[&["lm", "head"], &["output"]]),
+    (
+        "head",
+        &[
+            &["lm", "head"],
+            &["llm", "unembed"],
+            &["unembed"],
+            &["output"],
+        ],
+    ),
     (
         "norm",
         &[

@@ -513,7 +513,8 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
         });
     }
 
-    fn replay_graph(&self, graph: &Graph) -> Result<(), Error> {
+    fn replay_graph(&self, graph: &Graph, chunks: (usize, usize)) -> Result<(), Error> {
+        let (first_chunk, next_chunk) = (chunks.0.clamp(8, 256), chunks.1.clamp(32, 2048));
         let data = &graph.0;
         if data.owner != self.id() {
             return Err(Error::Metal(
@@ -525,18 +526,14 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
         autoreleasepool(|_| {
             PENDING.with(|slot| {
                 let mut pending = slot.borrow_mut();
-                if let Some(p) = &*pending
-                    && p.owner != self.id()
-                {
+                if pending.as_ref().is_some_and(|p| p.owner != self.id()) {
                     let _ = pending.take().map(|other| other.finish(&mut ops));
                 }
-                let mut want = data.initial_concurrent;
-                let mut attached = false;
-                let mut last_pipe = 0usize;
-                let mut resident_enc = 0usize;
+                let (mut want, mut attached) = (data.initial_concurrent, false);
+                let (mut last_pipe, mut resident_enc) = (0usize, 0usize);
                 let mut chunk_limit = match &*pending {
-                    Some(p) if !p.flushed.is_empty() || p.dispatches >= FIRST_CHUNK => NEXT_CHUNK,
-                    _ => FIRST_CHUNK,
+                    Some(p) if !p.flushed.is_empty() || p.dispatches >= first_chunk => next_chunk,
+                    _ => first_chunk,
                 };
                 for (idx, op) in data.ops.iter().enumerate() {
                     match op {
@@ -546,13 +543,12 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
                                 && want
                                 && p.dispatches > 0
                             {
-                                let more = data.last_dispatch.is_some_and(|last| idx < last);
-                                if p.dispatches >= chunk_limit && more {
-                                    // Committing the chunk acts as a full device barrier.
+                                if p.dispatches >= chunk_limit
+                                    && data.last_dispatch.is_some_and(|last| idx < last)
+                                    && p.flushed.len() + 2 < MAX_COMMAND_BUFFERS
+                                {
                                     p.rotate(want, true, &mut ops)?;
-                                    last_pipe = 0;
-                                    resident_enc = 0;
-                                    chunk_limit = NEXT_CHUNK;
+                                    (last_pipe, resident_enc, chunk_limit) = (0, 0, next_chunk);
                                 } else {
                                     p.fence(|enc| {
                                         enc.memoryBarrierWithScope(MTLBarrierScope::Buffers)
@@ -578,15 +574,14 @@ kernel void p(device bfloat *a [[buffer(0)]]) {
                                 p.keep.push(Arc::clone(data));
                                 attached = true;
                             }
-                            if p.dispatches >= chunk_limit * 2 {
+                            if p.dispatches >= chunk_limit * 2
+                                && p.flushed.len() + 2 < MAX_COMMAND_BUFFERS
+                            {
                                 p.rotate(want, true, &mut ops)?;
-                                last_pipe = 0;
-                                resident_enc = 0;
-                                chunk_limit = NEXT_CHUNK;
+                                (last_pipe, resident_enc, chunk_limit) = (0, 0, next_chunk);
                             } else if p.cmd.is_none() || p.concurrent != want || p.enc.is_none() {
                                 let _ = p.ensure_mode(want, true, &mut ops)?;
-                                last_pipe = 0;
-                                resident_enc = 0;
+                                (last_pipe, resident_enc) = (0, 0);
                             }
                             let enc = p.enc.as_ref().expect("opened encoder");
                             let enc_ptr = Retained::as_ptr(enc) as usize;
@@ -995,6 +990,10 @@ impl Device for Context {
     }
 
     fn replay(&self, graph: &Self::Graph) -> Result<(), Error> {
-        self.replay_graph(graph)
+        self.replay_graph(graph, (FIRST_CHUNK, NEXT_CHUNK))
+    }
+
+    fn replay_chunks(&self, graph: &Self::Graph, chunks: (usize, usize)) -> Result<(), Error> {
+        self.replay_graph(graph, chunks)
     }
 }

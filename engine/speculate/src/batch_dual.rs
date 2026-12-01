@@ -1,5 +1,6 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
+use crate::batch_spec::mode::Mode;
 use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
@@ -76,15 +77,12 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let Some(kept) = &self.core.kept else {
+        let max = self.max_pool_pages();
+        let percent = self.core.pool[0];
+        let grow = |k: &Kept| k.grow_target(min_pages, max, percent);
+        let Some((cur, target)) = self.core.kept.as_ref().and_then(grow) else {
             return Ok(false);
         };
-        let cur = kept.pool_pages();
-        let max = self.max_pool_pages();
-        if cur >= max || min_pages <= cur {
-            return Ok(false);
-        }
-        let target = (cur * 2).max(min_pages).min(max);
         let got = self.core.target.resize_kv_pool(target)?;
         if self.drafter.lanes().is_some()
             && let Err(e) = self.drafter.resize_kv_pool(got)
@@ -99,14 +97,22 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn maybe_shrink_kv_pool(&mut self) {
-        if !self.active.is_empty() || !self.prefilling.is_empty() || !self.core.waiting.is_empty() {
+        if !self.active.is_empty()
+            || !self.prefilling.is_empty()
+            || !self.paused_active.is_empty()
+            || !self.paused_prefill.is_empty()
+            || !self.core.waiting.is_empty()
+        {
             return;
         }
-        let Some(kept) = &self.core.kept else {
-            return;
-        };
         let min = self.core.target.min_pool_pages();
-        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
+        let keep = self.core.pool[1];
+        if !self
+            .core
+            .kept
+            .as_ref()
+            .is_some_and(|k| k.oversized(min, keep))
+        {
             return;
         }
         if self.core.target.resize_kv_pool(min).is_ok() {
@@ -132,7 +138,7 @@ impl<'a> BatchMtp<'a> {
                     if cur >= max {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
-                    let target = (cur * 2).max(cur + extra).min(max);
+                    let target = self.core.grown(cur).max(cur + extra).min(max);
                     if !self.grow_kv_pool(target)? {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
@@ -207,6 +213,9 @@ impl<'a> BatchMtp<'a> {
             return Err(Error::Rows);
         }
         let width = target.draft_taps()?;
+        if depth.max(dflash.block().saturating_sub(1)) > target.exact_tail_slack() {
+            return Err(Error::Stateful);
+        }
         let d_width = dflash.tap_width();
         let m_width = drafter.hidden();
         if width != d_width + m_width {
@@ -452,9 +461,17 @@ impl<'a> BatchMtp<'a> {
             active_idxs.push(idx);
             jobs.push(job);
         }
+        let mut chain_n = chain_n;
         if chain_n >= 2 && self.drafter.lanes().is_some() {
             for j in &jobs {
-                self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1)?;
+                match self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1) {
+                    Ok(()) => {}
+                    Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => {
+                        chain_n = 1;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         let mut batch_specs = Vec::new();
@@ -500,9 +517,13 @@ impl<'a> BatchMtp<'a> {
         shifted: Vec<u32>,
         taps: TapsBuf,
     ) -> Result<(), Error> {
-        let avail = self.depth.min(act.room(self.core.max_ctx));
+        let mut avail = self.depth.min(act.room(self.core.max_ctx));
         if avail >= 2 && self.drafter.lanes().is_some() {
-            self.ensure_slot_pages(act.slot, n + avail - 1)?;
+            match self.ensure_slot_pages(act.slot, n + avail - 1) {
+                Ok(()) => {}
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => avail = 1,
+                Err(e) => return Err(e),
+            }
         }
         if avail == 0 {
             act.drafts = Vec::new();

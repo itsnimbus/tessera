@@ -1,7 +1,7 @@
 //! Settings read once from the environment, passed down.
 
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use tessera_engine::{Asks, Attic, Backend, Memory, Pick, Reads, Settings};
 
@@ -115,7 +115,7 @@ struct Env {
     dump_sites: Option<PathBuf>,
     lower_report: Option<PathBuf>,
     device: Option<usize>,
-    /// Display-carveout lender: `1`/`on`, `off`, or socket path.
+    /// Display-carveout lender: `1`/`on`, `off`, `attic`, `dispram`, or socket.
     attic: Option<String>,
     /// Key file for the display-carveout lender.
     attic_key_file: Option<PathBuf>,
@@ -194,6 +194,7 @@ pub fn env_vars() -> Vec<String> {
         .map(|f| format!("TESSERA_{}", f.to_ascii_uppercase()))
         .collect();
     for extra in [
+        "DISPRAM_SOCKET",
         "HF_HOME",
         "HF_HUB_CACHE",
         "HF_TOKEN",
@@ -315,7 +316,10 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         dump_sites: env.dump_sites,
         lower_report: env.lower_report,
         device: env.device,
-        attic: parse_attic(env.attic.as_deref(), env.attic_key_file, &var),
+        attic: env
+            .attic
+            .as_deref()
+            .and_then(|v| parse_attic(v, env.attic_key_file, &var, kindling_host())),
         split_rows: env.split_rows.unwrap_or(4096),
         own_rows: env.own_rows.unwrap_or(64),
         vision_path: env.vision_path,
@@ -370,7 +374,45 @@ fn reads(value: &str) -> Reads {
     }
 }
 
-/// Default `spark-attic` settings, honoring `SPARK_ATTIC_*` overrides.
+/// Whether `path` is a Linux mount point.
+#[cfg(target_os = "linux")]
+fn mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::metadata(parent) else {
+        return false;
+    };
+    if meta.dev() != parent_meta.dev() {
+        return true;
+    }
+    let target = path.to_string_lossy();
+    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    text.lines()
+        .any(|line| line.split_whitespace().nth(4) == Some(target.as_ref()))
+}
+
+/// Whether `path` is a Linux mount point.
+#[cfg(not(target_os = "linux"))]
+fn mount_point(_path: &Path) -> bool {
+    false
+}
+
+/// Whether this host boots Kindling OS.
+fn kindling_host() -> bool {
+    mount_point(Path::new(Attic::KINDLING_MOUNT))
+}
+
+/// Default carveout lender settings, honoring lender environment overrides.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 pub fn attic_default() -> Attic {
     let var = |k: &str| {
@@ -378,31 +420,72 @@ pub fn attic_default() -> Attic {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
-    Attic {
-        socket: var("SPARK_ATTIC_SOCK").unwrap_or_else(|| PathBuf::from(Attic::DEFAULT_SOCKET)),
-        key_file: var("SPARK_ATTIC_KEY_FILE")
-            .unwrap_or_else(|| PathBuf::from(Attic::DEFAULT_KEY_FILE)),
+    attic_auto(var("TESSERA_ATTIC_KEY_FILE"), &var, kindling_host())
+}
+
+/// Builds ordered display-carveout lenders for auto-detection.
+fn attic_auto(
+    key_file: Option<PathBuf>,
+    var: &dyn Fn(&str) -> Option<PathBuf>,
+    kindling: bool,
+) -> Attic {
+    let read_var = |k: &str| var(k).filter(|p| !p.as_os_str().is_empty());
+    let spark_sock = read_var("SPARK_ATTIC_SOCK");
+    let spark_key = key_file.or_else(|| read_var("SPARK_ATTIC_KEY_FILE"));
+    let dispram_sock = read_var("DISPRAM_SOCKET");
+    let has_spark = spark_sock.is_some() || spark_key.is_some();
+    let has_dispram = dispram_sock.is_some();
+    let spark = Attic::spark_attic(
+        spark_sock.unwrap_or_else(|| PathBuf::from(Attic::DEFAULT_SOCKET)),
+        spark_key.unwrap_or_else(|| PathBuf::from(Attic::DEFAULT_KEY_FILE)),
+    );
+    let dispram =
+        Attic::dispram(dispram_sock.unwrap_or_else(|| PathBuf::from(Attic::DISPRAM_SOCKET)));
+    if has_spark && !has_dispram {
+        spark
+    } else if has_dispram && !has_spark {
+        dispram
+    } else if kindling {
+        dispram.then(spark)
+    } else {
+        spark.then(dispram)
     }
 }
 
 /// Parses `TESSERA_ATTIC` and `TESSERA_ATTIC_KEY_FILE`.
 fn parse_attic(
-    value: Option<&str>,
+    raw: &str,
     key_file: Option<PathBuf>,
     var: &dyn Fn(&str) -> Option<PathBuf>,
+    kindling: bool,
 ) -> Option<Attic> {
-    let raw = value?;
-    let socket = match raw {
-        "0" | "off" | "false" => return None,
-        "1" | "on" | "true" => {
-            var("SPARK_ATTIC_SOCK").unwrap_or_else(|| PathBuf::from(Attic::DEFAULT_SOCKET))
+    let read_var = |k: &str| var(k).filter(|p| !p.as_os_str().is_empty());
+    match raw {
+        "0" | "off" | "false" => None,
+        "1" | "on" | "true" => Some(attic_auto(key_file, var, kindling)),
+        "attic" | "spark-attic" => Some(Attic::spark_attic(
+            read_var("SPARK_ATTIC_SOCK").unwrap_or_else(|| PathBuf::from(Attic::DEFAULT_SOCKET)),
+            key_file
+                .or_else(|| read_var("SPARK_ATTIC_KEY_FILE"))
+                .unwrap_or_else(|| PathBuf::from(Attic::DEFAULT_KEY_FILE)),
+        )),
+        "dispram" => Some(Attic::dispram(
+            read_var("DISPRAM_SOCKET").unwrap_or_else(|| PathBuf::from(Attic::DISPRAM_SOCKET)),
+        )),
+        other => {
+            let socket = PathBuf::from(other);
+            if let Some(key) = key_file.or_else(|| read_var("SPARK_ATTIC_KEY_FILE")) {
+                return Some(Attic::spark_attic(socket, key));
+            }
+            let spark = Attic::spark_attic(socket.clone(), PathBuf::from(Attic::DEFAULT_KEY_FILE));
+            let dispram = Attic::dispram(socket);
+            Some(if kindling || other == Attic::DISPRAM_SOCKET {
+                dispram.then(spark)
+            } else {
+                spark.then(dispram)
+            })
         }
-        other => PathBuf::from(other),
-    };
-    let key_file = key_file
-        .or_else(|| var("SPARK_ATTIC_KEY_FILE"))
-        .unwrap_or_else(|| PathBuf::from(Attic::DEFAULT_KEY_FILE));
-    Some(Attic { socket, key_file })
+    }
 }
 
 #[cfg(test)]

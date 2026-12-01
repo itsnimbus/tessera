@@ -15,6 +15,12 @@ pub enum Unsupported {
     Unread { node: usize },
     #[error("node {node} reads a rotated weight other than as a matmul has no lowering rule")]
     Turned { node: usize },
+    #[error("node {node} in {form} needs a 2-D weight, got {rank}-D")]
+    TurnedRank {
+        node: usize,
+        form: &'static str,
+        rank: usize,
+    },
     #[error("node {node} in {form} needs rows of {align} has no lowering rule")]
     Align {
         node: usize,

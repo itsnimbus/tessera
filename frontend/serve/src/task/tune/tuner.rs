@@ -1,6 +1,6 @@
 //! Explains, applies and measures recipes on a running generator.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -9,9 +9,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 use tessera_engine::turns::Asker;
 use tessera_engine::{Asks, Engine, Graph, Launch, Op, PathSeg, Plan, Probe, Profile, Ranks};
-use tessera_engine::{BASES, KnobEntry, Knobs, LAYOUTS, MODULES, Recipe, Report, SITES, Target};
+use tessera_engine::{
+    BASES, KNOB_TABLES, KnobEntry, KnobRead, KnobTable, Knobs, LAYOUTS, MODULES, Recipe, Report,
+    SITES, Target,
+};
 use tessera_engine::{form, labels, layers};
-use tessera_tasks::api::{Generator, Params, Step, Tune};
+use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
 
 /// The body of an explain or apply request.
 #[derive(Deserialize)]
@@ -33,6 +36,142 @@ struct Ask {
 enum Rows {
     One(usize),
     Each(Vec<usize>),
+}
+
+/// The text a measure repeats when the request gives none.
+const SENTENCE: &str = "The quick brown fox jumps over the lazy dog. ";
+
+/// The body of a measure request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Measure {
+    /// Prompt tokens, so prefill runs at this many rows.
+    prompt_tokens: usize,
+    /// Tokens to decode after the prompt.
+    tokens: usize,
+    /// Answers that run at once. One by default.
+    #[serde(default = "one")]
+    streams: usize,
+    /// Text each stream cycles through. Periodic text can repeat prompts.
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn one() -> usize {
+    1
+}
+
+/// One prompt per stream. See `marked` and `cycled`.
+pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>>, String> {
+    let encode = |text: &str| tokens.encode(text).map_err(|e| e.to_string());
+    let Some(text) = &ask.text else {
+        let body = encode(&SENTENCE.repeat(ask.prompt_tokens))?;
+        let mut out = Vec::with_capacity(ask.streams);
+        for i in 0..ask.streams {
+            let mut prompt = encode(&marked(i, ask.streams))?;
+            prompt.extend_from_slice(&body);
+            prompt.truncate(ask.prompt_tokens.max(1));
+            out.push(prompt);
+        }
+        return Ok(out);
+    };
+    let once = encode(text)?;
+    if once.is_empty() {
+        return Err("`text` has no tokens".into());
+    }
+    Ok(cycled(&once, ask))
+}
+
+/// Stream `i`'s lead character and number. None for one stream.
+fn marked(i: usize, streams: usize) -> String {
+    if streams == 1 {
+        return String::new();
+    }
+    // Best effort: tokenizers may still share a first token.
+    let leads = usize::from(b'~' - b'!') + 1;
+    let lead = char::from(b'!' + (i % leads) as u8);
+    format!("{lead} {i}\n")
+}
+
+/// Stream `i` starts `i / streams` into `once`, cycling.
+fn cycled(once: &[u32], ask: &Measure) -> Vec<Vec<u32>> {
+    let mut out = Vec::with_capacity(ask.streams);
+    for i in 0..ask.streams {
+        let cycled = once.iter().cycle().skip(i * once.len() / ask.streams);
+        out.push(cycled.take(ask.prompt_tokens.max(1)).copied().collect());
+    }
+    out
+}
+
+/// One stream's answer, with seconds from the measure's start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub(super) struct Ran {
+    pub(super) prompt_tokens: usize,
+    pub(super) tokens: usize,
+    /// Prompt tokens that kept rows covered.
+    pub(super) cached: usize,
+    /// Seconds to the first token. None without tokens.
+    pub(super) first: Option<f64>,
+    /// Seconds to the last token. None without tokens.
+    pub(super) last: Option<f64>,
+    /// Seconds to the answer's end.
+    pub(super) seconds: f64,
+}
+
+/// Answers every prompt at once through `generator`.
+pub(super) fn run(
+    prompts: Vec<Vec<u32>>,
+    tokens: usize,
+    generator: &dyn Generator,
+) -> Result<Vec<Ran>, String> {
+    let start = Instant::now();
+    let (done, finished) = channel();
+    let count = prompts.len();
+    for (at, prompt) in prompts.into_iter().enumerate() {
+        let (done, prompt_tokens) = (done.clone(), prompt.len());
+        let (mut first, mut last, mut seen) = (None, None, 0);
+        let sink = move |step| {
+            let now = start.elapsed().as_secs_f64();
+            // A cut stop's last token shows only in `Done`.
+            let count = match &step {
+                Step::Token { .. } => seen + 1,
+                Step::Text { token, .. } => *token,
+                Step::Done { tokens, .. } => *tokens,
+            };
+            if count > seen {
+                seen = count;
+                first.get_or_insert(now);
+                last = Some(now);
+            }
+            let Step::Done { tokens, cached, .. } = step else {
+                return true;
+            };
+            let ran = Ran {
+                prompt_tokens,
+                tokens,
+                cached,
+                first,
+                last,
+                seconds: now,
+            };
+            let _ = done.send((at, ran));
+            false
+        };
+        let params = Params {
+            max_tokens: tokens,
+            ..Params::default()
+        };
+        generator
+            .generate(prompt, params, Box::new(sink))
+            .map_err(|e| e.to_string())?;
+    }
+    drop(done);
+    let mut out = vec![Ran::default(); count];
+    for _ in 0..count {
+        let (at, ran) = finished.recv().map_err(|e| e.to_string())?;
+        out[at] = ran;
+    }
+    Ok(out)
 }
 
 /// Where an apply is.
@@ -113,6 +252,8 @@ pub(crate) struct Tuner {
     profiles: (Mutex<Receiver<Ranks>>, Sender<Ranks>),
     /// Other ranks follow this one, so reloads are refused.
     ranked: bool,
+    /// Answers the engine runs at once.
+    slots: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -149,12 +290,19 @@ impl Tuner {
             asks: asks.unwrap_or_default(),
             profiles: (Mutex::new(profiles), sender),
             ranked: false,
+            slots: 1,
         }
     }
 
     /// The same tuner, refusing reloads when other ranks follow.
     pub(crate) fn ranked(mut self, ranked: bool) -> Self {
         self.ranked = ranked;
+        self
+    }
+
+    /// The same tuner, measuring up to `slots` answers at once.
+    pub(crate) fn slots(mut self, slots: usize) -> Self {
+        self.slots = slots;
         self
     }
 
@@ -216,7 +364,11 @@ impl Tuner {
         };
         let (backend, chip) = probe.chip();
         let rules = plan.steps.iter().map(|s| s.rule).collect();
-        out["values"] = values(&rules, backend, &Target { rows, chip }, &recipe.shape);
+        let mut vals = values(&rules, backend, &Target { rows, chip }, &recipe.shape);
+        if let Value::Array(list) = &mut vals {
+            list.extend(plain_values(&report.knobs));
+        }
+        out["values"] = vals;
         out["target"] = json!({"rows": rows, "chip": chip});
         Ok(out)
     }
@@ -278,6 +430,18 @@ pub(super) fn values(
     Value::Array(out)
 }
 
+/// Each plain knob read recorded while explaining a plan.
+pub(super) fn plain_values(reads: &[KnobRead]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(reads.len());
+    for r in reads {
+        out.push(json!({
+            "kind": "plain", "rule": r.rule, "kernel": r.kernel, "name": r.name,
+            "value": r.value, "default": r.default, "from": r.from, "chosen": r.chosen,
+        }));
+    }
+    out
+}
+
 /// Entries of `name` as JSON.
 fn entries_of(entries: &[KnobEntry], name: &str) -> Vec<Value> {
     let mut out = Vec::new();
@@ -287,8 +451,17 @@ fn entries_of(entries: &[KnobEntry], name: &str) -> Vec<Value> {
     out
 }
 
+/// Plain knob override entries from `tables` as JSON.
+pub(super) fn plain_entries(tables: &[KnobTable], kernel: &str, name: &str) -> Vec<Value> {
+    tables
+        .iter()
+        .filter(|t| t.kernel == kernel)
+        .flat_map(|t| entries_of(t.entries, name))
+        .collect()
+}
+
 /// A knob as JSON, with any kernel base values.
-pub(super) fn knob_row(kernel: &str, name: &str, range: (u64, u64)) -> Value {
+fn knob_row(kernel: &str, name: &str, range: (u64, u64), default: Option<u64>) -> Value {
     let mut row = json!({"kernel": kernel, "name": name, "least": range.0, "most": range.1});
     let held = BASES.iter().find_map(|b| {
         let d = b.defines.iter().find(|d| d.name == name)?;
@@ -296,6 +469,11 @@ pub(super) fn knob_row(kernel: &str, name: &str, range: (u64, u64)) -> Value {
     });
     let Some((base, d)) = held else {
         row["kind"] = json!("plain");
+        row["default"] = json!(default);
+        let entries = plain_entries(&KNOB_TABLES, kernel, name);
+        if !entries.is_empty() {
+            row["entries"] = json!(entries);
+        }
         return row;
     };
     let mut files = Vec::new();
@@ -463,6 +641,33 @@ fn bytes(plan: &Plan) -> Value {
     json!({"scratch": sums[0], "weights": sums[1], "kept": sums[2]})
 }
 
+/// Per-rank kernel times, and each key's slowest time.
+fn slowest(ranks: &Ranks) -> (Value, Vec<Value>) {
+    let mut spent = serde_json::Map::new();
+    let mut each = Vec::new();
+    for profile in ranks.profiles.iter().flatten() {
+        let mut mine = serde_json::Map::new();
+        for (key, s) in &profile.spent {
+            let attrs = s.attrs.map(|a| {
+                json!({
+                    "regs": a.regs, "local": a.local_bytes, "shared": a.shared_bytes,
+                    "ctas": a.ctas_per_sm,
+                })
+            });
+            let row = json!({"seconds": s.seconds, "count": s.count, "attrs": attrs});
+            mine.insert(key.clone(), row.clone());
+            let slower = spent
+                .get(key)
+                .is_none_or(|was| was["seconds"].as_f64() < Some(s.seconds));
+            if slower {
+                spent.insert(key.clone(), row);
+            }
+        }
+        each.push(Value::Object(mine));
+    }
+    (Value::Object(spent), each)
+}
+
 impl Tune for Tuner {
     fn schema(&self) -> Value {
         let probe = lock(&self.probe);
@@ -476,7 +681,7 @@ impl Tune for Tuner {
         }
         let mut knobs = Vec::new();
         for k in tessera_engine::knobs() {
-            knobs.push(knob_row(k.kernel, k.name, (k.least, k.most)));
+            knobs.push(knob_row(k.kernel, k.name, (k.least, k.most), k.default));
         }
         let mut weights = Vec::new();
         for w in &probe.graph().weights {
@@ -501,6 +706,7 @@ impl Tune for Tuner {
             "layouts": layouts,
             "weights": weights,
             "prefill_rows": self.chunk,
+            "slots": self.slots,
             "ranked": self.ranked,
             "layers": self.layers,
         })
@@ -525,61 +731,31 @@ impl Tune for Tuner {
 
     fn measure(
         &self,
-        prompt: Vec<u32>,
-        tokens: usize,
+        ask: &[u8],
+        tokens: &dyn Tokens,
         generator: &dyn Generator,
     ) -> Result<Value, String> {
+        let ask: Measure = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
+        if !(1..=self.slots).contains(&ask.streams) {
+            return Err(format!("`streams` takes 1 to {}", self.slots));
+        }
+        let prompts = prompts(tokens, &ask)?;
         let profiles = lock(&self.profiles.0);
         while profiles.try_recv().is_ok() {}
         let ticket = self.asks.hold();
-        let (done, finished) = channel();
-        let sink = move |step| match step {
-            Step::Done { tokens, .. } => {
-                let _ = done.send(tokens);
-                false
-            }
-            _ => true,
-        };
-        let (start, prompt_tokens) = (Instant::now(), prompt.len());
-        let params = Params {
-            max_tokens: tokens,
-            ..Params::default()
-        };
-        generator
-            .generate(prompt, params, Box::new(sink))
-            .map_err(|e| e.to_string())?;
-        let made = finished.recv().map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        let streams = run(prompts, ask.tokens, generator)?;
         let seconds = start.elapsed().as_secs_f64();
         // Profiling stops at the engine's next step: wake it.
         drop(ticket);
         self.asker.asked();
         let ranks = profiles.recv().map_err(|e| e.to_string())?;
-        // The slowest rank sets each key's time.
-        let mut spent = serde_json::Map::new();
-        let mut each = Vec::new();
-        for profile in ranks.profiles.iter().flatten() {
-            let mut mine = serde_json::Map::new();
-            for (key, s) in &profile.spent {
-                let attrs = s.attrs.map(|a| {
-                    json!({
-                        "regs": a.regs, "local": a.local_bytes, "shared": a.shared_bytes,
-                        "ctas": a.ctas_per_sm,
-                    })
-                });
-                let row = json!({"seconds": s.seconds, "count": s.count, "attrs": attrs});
-                mine.insert(key.clone(), row.clone());
-                let slower = spent
-                    .get(key)
-                    .is_none_or(|was| was["seconds"].as_f64() < Some(s.seconds));
-                if slower {
-                    spent.insert(key.clone(), row);
-                }
-            }
-            each.push(Value::Object(mine));
-        }
+        let (spent, each) = slowest(&ranks);
+        let prompt_tokens: usize = streams.iter().map(|s| s.prompt_tokens).sum();
+        let made: usize = streams.iter().map(|s| s.tokens).sum();
         Ok(json!({
             "launches": ranks.launches, "prompt_tokens": prompt_tokens, "tokens": made,
-            "seconds": seconds, "spent": spent, "ranks": each,
+            "seconds": seconds, "spent": spent, "ranks": each, "streams": streams,
         }))
     }
 

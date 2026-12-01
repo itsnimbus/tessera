@@ -427,3 +427,38 @@ fn stateful_exact_reuse() {
         assert_eq!(ids2[1], plain_one(&diverged, 4));
     }
 }
+
+#[test]
+fn batch_dflash_knobs() {
+    let (t_graph, d_graph) = toy_pair(32);
+    let tw = weights(&t_graph, &mut Noise(83));
+    let dw = weights(&d_graph, &mut Noise(89));
+    let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7, 3, 4, 6], 6), (&[4, 2, 6], 5)];
+    let settings = Settings::default();
+    let run = |shape: &[&str], chunk: Option<usize>| {
+        let mut recipe = paged_recipe(true);
+        for flag in shape {
+            recipe.shape.parse(flag).unwrap();
+        }
+        let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
+        let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+        let knob = te.knob_reader();
+        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap().with_knobs(knob);
+        if let Some(rows) = chunk {
+            batch = batch.with_prefill_chunk(rows);
+        }
+        stepped(&mut batch, prompts)
+    };
+    let (steps, want) = run(&[], None);
+    // Two prompt rows a step: more steps, the same tokens.
+    let (chunked, got) = run(&["batch:rows=2"], None);
+    assert!(chunked > steps && got == want, "{chunked} vs {steps}");
+    // `--max-batch-rows` goes after the knobs and wins.
+    assert_eq!(run(&["batch:rows=2"], Some(2048)), (steps, want.clone()));
+    let pool = [
+        "kv:grow_percent=150",
+        "kv:keep_percent=1000",
+        "spec:headroom_rows=0",
+    ];
+    assert_eq!(run(&pool, None).1, want);
+}

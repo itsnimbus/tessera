@@ -1,6 +1,7 @@
 //! Work every backend's plan runner does.
 
 use crate::held::Held;
+use crate::kernels::Pending;
 use crate::{Backed, Error, HostPool};
 use std::collections::HashMap;
 use std::fmt;
@@ -15,7 +16,7 @@ use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
 use tessera_lower::form::{F32_FORM, Load};
 use tessera_lower::{
-    Arg, Extent, Filed, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
+    Arg, Extent, Filed, Knobs, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
 };
 use tessera_mem::{Tensor, View, copy};
 use tessera_profile::Profile;
@@ -297,10 +298,12 @@ pub trait Run {
     ) -> Result<bool, Error> {
         self.check_ready()?;
         let (plan, mut tmp) = (self.plan().clone(), Vec::new());
+        let (mut needed, mut matched) = (false, false);
         for &c in cs {
             if c.rows == 0 || c.rows > g || c.from == c.to {
                 continue;
             }
+            needed = true;
             for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
                 if info.context <= 1
                     || info.page_rows as usize != g
@@ -308,6 +311,7 @@ pub trait Run {
                 {
                     continue;
                 }
+                matched = true;
                 let (pe, ce) = (g * info.width as usize, c.rows * info.width as usize);
                 let (sb, db) = (c.from as usize * pe, c.to as usize * pe);
                 let (so, do_, cl) = (s.form.offset(sb), s.form.offset(db), s.form.bytes(ce));
@@ -329,7 +333,7 @@ pub trait Run {
                 }
             }
         }
-        Ok(true)
+        Ok(!needed || matched)
     }
 
     /// Opens a device-mapped host KV pool of `pages`.
@@ -397,6 +401,12 @@ pub trait Run {
 
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
+    /// Adds the uncached kernels of `plan` to `jobs`.
+    fn gather(&mut self, _plan: &Plan, _jobs: &mut Vec<Pending>) {}
+    /// Builds `jobs` at once, for later plans to take up.
+    fn build(&mut self, _jobs: Vec<Pending>) -> Result<(), Error> {
+        Ok(())
+    }
     /// Stages extra weight arenas from `plan` before loading.
     fn stage_weights(&mut self, _plan: &Plan) -> Result<(), Error> {
         Ok(())
@@ -447,6 +457,8 @@ pub trait Run {
     }
     /// How to launch from now on, where the device can.
     fn launching(&mut self, _: Launching) {}
+    /// Active recipe knobs and chip arch for runtime execution.
+    fn knobs(&mut self, _: &Knobs, _: &str) {}
     /// Runs resident steps through `grid` from now on.
     fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
         drop(grid);

@@ -93,7 +93,11 @@ static __device__ __forceinline__ float pf_warp_sum(float v) {
 }
 
 // Fused norm and multi-output trellis input rotation per 8-row tile.
+#if !defined(TESSERA_HIP) && defined(DTR_FORCE_FP16)
+extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void dtr_prep_fused_f16(
+#else
 extern "C" __global__ __launch_bounds__(256, DTR_PREP_BLK) void dtr_prep_fused(
+#endif
     const pf_x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
     const float* suh2, float* out, u32 m, u32 k, float eps, u32 count, u32 flags) {
     u32 r0 = blockIdx.y << 3u, nblk = k >> 7u;

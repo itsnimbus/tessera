@@ -11,6 +11,7 @@ pub mod glm53_vision;
 pub mod hy4;
 pub mod inkling2;
 pub mod keys;
+pub mod kimi_k31;
 pub mod mla;
 pub mod mtp;
 pub mod nanogpt;

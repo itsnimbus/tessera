@@ -1,5 +1,7 @@
 //! Native MTP speculative decoding: one-layer MLA drafter and loop.
 
+mod kv;
+
 use crate::SpecStats;
 use crate::draft_vocab::DraftVocabState;
 pub(crate) use crate::mtp_headless::take_cols;
@@ -158,20 +160,8 @@ impl MtpDrafter {
         self.hidden
     }
 
-    /// Copies leading rows of shared KV pages on this drafter.
-    pub(crate) fn copy_kept_pages(
-        &mut self,
-        page: usize,
-        copies: &[tessera_kv::PageCopy],
-    ) -> Result<(), Error> {
-        self.core
-            .runner
-            .copy_kept_pages(page, copies, None)?
-            .then_some(())
-            .ok_or(Error::RowPlace)
-    }
-
-    pub(crate) fn lanes(&self) -> Option<&Lanes> {
+    /// Read-only access to the drafter's paged KV map.
+    pub fn lanes(&self) -> Option<&Lanes> {
         self.core.lanes.as_ref()
     }
 

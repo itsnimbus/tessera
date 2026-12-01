@@ -130,10 +130,8 @@ impl StageHost {
         kv_form: &'static dyn Stored,
     ) -> Option<(Self, usize)> {
         kept.page()?;
-        let min_rows = tree
-            .knobs
-            .get(rule, "host_stage_min_rows")
-            .unwrap_or(DEFAULT_MIN_ROWS);
+        let get = super::tune::reader(tree, rule, rows);
+        let min_rows = get("host_stage_min_rows").unwrap_or(DEFAULT_MIN_ROWS);
         if min_rows == 0 || rows < min_rows || picks == 0 {
             return None;
         }
@@ -141,10 +139,7 @@ impl StageHost {
         if row_bytes == 0 || !row_bytes.is_multiple_of(16) {
             return None;
         }
-        let budget_mb = tree
-            .knobs
-            .get(rule, "host_stage_mb")
-            .unwrap_or(DEFAULT_BUDGET_MB);
+        let budget_mb = get("host_stage_mb").unwrap_or(DEFAULT_BUDGET_MB);
         let cap = stage_cap(rows, picks, row_bytes, budget_mb << 20);
         if cap == 0 {
             return None;

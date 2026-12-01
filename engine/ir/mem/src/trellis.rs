@@ -613,14 +613,11 @@ fn mixed_shape_ok(shape: &Shape) -> bool {
     if shape.inp == 0 || shape.out == 0 || shape.side > INPUT_SIDE {
         return false;
     }
-    if !shape.inp.is_multiple_of(16) || !shape.out.is_multiple_of(16) {
-        return false;
-    }
-    if shape.inp > 16 && !shape.out.is_multiple_of(ENTRY) {
-        return false;
-    }
     let input_side = (shape.side & 0xFFFF) == INPUT_SIDE;
-    !(input_side && shape.out > ENTRY && !shape.inp.is_multiple_of(ENTRY))
+    shape.inp.is_multiple_of(16)
+        && shape.out.is_multiple_of(16)
+        && (shape.inp <= 16 || shape.out.is_multiple_of(ENTRY))
+        && !(input_side && shape.out > ENTRY && !shape.inp.is_multiple_of(ENTRY))
 }
 
 /// A mixed set's table: each matrix's offset and width.
@@ -784,19 +781,25 @@ impl Form for TrellisMix {
     }
 }
 
+/// Byte size of a mixed-width expert set.
+pub fn mixed_bytes(inp: usize, out: usize, widths: &[u32]) -> usize {
+    let bits: usize = widths.iter().map(|&k| k as usize).sum();
+    (MIX_TABLE + MIX_ROW * widths.len()).next_multiple_of(16) + inp * out / 8 * bits
+}
+
 /// A mixed set's buffer, and each matrix's offset.
 pub fn alloc_mixed(inp: usize, out: usize, side: u32, widths: &[u32]) -> (Vec<u8>, Vec<usize>) {
     let mut end = (MIX_TABLE + MIX_ROW * widths.len()).next_multiple_of(16);
     let mut at = Vec::with_capacity(widths.len());
-    for k in widths {
+    for &k in widths {
         at.push(end);
-        end += inp * out * *k as usize / 8;
+        end += inp * out * k as usize / 8;
     }
     let mut bytes = alloc_packed(inp, out, side, end - HEAD);
     bytes[HEAD..HEAD + 4].copy_from_slice(&(widths.len() as u32).to_le_bytes());
-    for (m, (offset, k)) in at.iter().zip(widths).enumerate() {
+    for (m, (&off, &k)) in at.iter().zip(widths).enumerate() {
         let row = MIX_TABLE + MIX_ROW * m;
-        bytes[row..row + 8].copy_from_slice(&(*offset as u64).to_le_bytes());
+        bytes[row..row + 8].copy_from_slice(&(off as u64).to_le_bytes());
         bytes[row + 8..row + 12].copy_from_slice(&k.to_le_bytes());
     }
     (bytes, at)
@@ -804,10 +807,8 @@ pub fn alloc_mixed(inp: usize, out: usize, side: u32, widths: &[u32]) -> (Vec<u8
 
 /// The header, then the entries in the release's layout.
 pub fn packed(inp: usize, out: usize, side: u32, entries: &[u8]) -> Vec<u8> {
-    let shape = Shape { inp, out, side };
-    let mut bytes = Vec::with_capacity(HEAD + entries.len());
-    bytes.extend_from_slice(&shape.write());
-    bytes.extend_from_slice(entries);
+    let mut bytes = alloc_packed(inp, out, side, entries.len());
+    bytes[HEAD..].copy_from_slice(entries);
     bytes
 }
 

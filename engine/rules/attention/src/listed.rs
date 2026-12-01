@@ -19,6 +19,7 @@ const WIDE: u32 = 4;
 const WARPS: u32 = 8;
 
 knob!("listed_fused", "warps", 1, 32);
+knob!("listed_fused", "reg_slots", 4, MAX_SLOTS as u64);
 
 /// Floats of a head one lane holds in registers.
 const MAX_SLOTS: usize = 20;
@@ -612,27 +613,33 @@ impl Sizes {
 
     /// Checks whether `width` fits `lanes` lanes' registers.
     fn check_fused(&self, lanes: usize) -> Result<(), String> {
+        self.check_fused_cap(lanes, MAX_SLOTS)
+    }
+
+    fn check_fused_cap(&self, lanes: usize, slots: usize) -> Result<(), String> {
         if !self.width.is_multiple_of(WIDE as usize) {
             return Err(format!(
                 "head width {} is not a multiple of {WIDE}",
                 self.width
             ));
         }
-        let most = MAX_SLOTS * lanes;
+        let most = slots * lanes;
         if self.width > most {
             return Err(format!("head width {} exceeds max {most}", self.width));
         }
         Ok(())
     }
 
-    /// Single-launch split-K attention when width fits.
-    fn fused(self, reads: [T; 8], warps: u32, lanes: usize) -> Option<Vec<Draft>> {
-        self.check_fused(lanes).ok()?;
-        Some(vec![Draft::new(
-            ListedAttend(self, warps, 1, lanes),
-            reads,
-            self.len,
-        )])
+    fn check_slots(&self, tree: &Tree) -> Result<(), String> {
+        let target = tessera_lower::module::Target {
+            rows: (self.lists() / self.heads) as u64,
+            chip: &tree.chip,
+        };
+        let slots = tree
+            .knobs
+            .at("listed_fused", "reg_slots", &target)
+            .unwrap_or(MAX_SLOTS);
+        self.check_fused_cap(tree.lanes, slots)
     }
 }
 
@@ -976,12 +983,17 @@ fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .knobs
         .get("listed_fused", "warps")
         .map_or(WARPS, |w| w as u32);
-    sizes.fused(reads, warps, tree.lanes)
+    sizes.check_slots(tree).ok()?;
+    Some(vec![Draft::new(
+        ListedAttend(sizes, warps, 1, tree.lanes),
+        reads,
+        sizes.len,
+    )])
 }
 
 fn why_fused(tree: &Tree, at: T) -> Option<String> {
     let (sizes, _) = site(tree, at)?;
-    sizes.check_fused(tree.lanes).err()
+    sizes.check_slots(tree).err()
 }
 
 tessera_lower::rule!("listed", propose);

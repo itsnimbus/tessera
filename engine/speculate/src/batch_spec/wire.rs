@@ -1,5 +1,7 @@
 //! Wire codec and rank loop for batched speculative rounds.
 
+use super::mode::Lone;
+use super::tuned::Policy;
 use super::{Admitted, BatchCore};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::sample::Sampling;
@@ -9,6 +11,10 @@ use tessera_run::Error as RunError;
 /// Shared coordinator and follower lifecycle for batched speculative loops.
 pub(crate) trait RoundHost<'a> {
     fn core(&mut self) -> &mut BatchCore<'a>;
+    /// Solo mode thresholds of MTP batches.
+    fn lone(&mut self) -> Option<&mut Lone> {
+        None
+    }
     fn is_busy(&self) -> bool;
     fn collect_cancelled(&self) -> Vec<u32>;
     fn admit_local(&mut self) -> Vec<Admitted>;
@@ -30,13 +36,14 @@ pub(crate) fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Erro
     let admitted = host.admit_local();
     let timing = host.take_timing();
     let hash = host.core().hash;
+    let policy = Policy::of(host);
     for a in &admitted {
         host.core()
             .target
             .set_slot_visual(a.slot, a.request.visual.clone());
     }
     if host.core().target.rank().is_some() {
-        let msg = encode_round(hash, &cancelled, &admitted, timing);
+        let msg = encode_round(hash, &cancelled, &admitted, timing, policy);
         let _ = host.core().target.told(&msg)?;
     }
     host.apply_timing(timing);
@@ -57,12 +64,13 @@ pub(crate) fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Erro
         let Some(told) = host.core().target.told(&mine)? else {
             return Ok(());
         };
-        let Some((want_hash, cancelled, admitted, timing)) = decode_round(&told) else {
+        let Some((want_hash, cancelled, admitted, timing, policy)) = decode_round(&told) else {
             return Ok(());
         };
         if want_hash != host.core().hash {
             return Err(RunError::OutputsDisagree.into());
         }
+        policy.set(host);
         host.apply_timing(timing);
         host.retire_slots(&cancelled);
         host.run_round(admitted, true)?;
@@ -77,6 +85,7 @@ pub(crate) fn encode_round(
     cancelled: &[u32],
     admitted: &[Admitted],
     timing: Option<(u32, f64)>,
+    policy: Policy,
 ) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.u32(BATCH_STEP_TAG)
@@ -99,10 +108,11 @@ pub(crate) fn encode_round(
             w.u32(0);
         }
     }
+    policy.encode(&mut w);
     w.0
 }
 
-pub(crate) type DecodedRound = (u32, Vec<u32>, Vec<Admitted>, Option<(u32, f64)>);
+pub(crate) type DecodedRound = (u32, Vec<u32>, Vec<Admitted>, Option<(u32, f64)>, Policy);
 
 pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     let mut r = Reader(bytes);
@@ -138,5 +148,6 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
         1 => Some((r.u32()?, r.f64()?)),
         _ => return None,
     };
-    Some((hash, cancelled, admitted, timing))
+    let policy = Policy::decode(&mut r)?;
+    Some((hash, cancelled, admitted, timing, policy))
 }

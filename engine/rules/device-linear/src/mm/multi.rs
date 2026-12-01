@@ -1,6 +1,6 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
-use super::mx8::{MX8_R64_SMEM, MxIo, Mxfp8Prep, mx8_defs, mxfp8_pre_len};
+use super::mx8::{MX8_R64_SMEM, MxIo, Mxfp8Prep, mx8_defs, mxfp8_pre_len, r64_is_k512};
 use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
@@ -9,7 +9,7 @@ use tessera_linear::io::{pick_divisor, x_accepts};
 use tessera_linear::{MatmulBase, check_mm_base_with};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
 /// Two or three sibling MXFP8 projections launched on one grid.
@@ -60,31 +60,36 @@ impl FastMmMulti {
     }
 
     fn entry(self) -> &'static str {
-        match (self.tier, self.dbuf, self.count, self.ks > 1) {
-            (0, _, 2, false) => "tessera_mm_mxfp8_r8_m2",
-            (0, _, 3, false) => "tessera_mm_mxfp8_r8_m3",
-            (1, _, 2, false) => "tessera_mm_mxfp8_r16_m2",
-            (1, _, 3, false) => "tessera_mm_mxfp8_r16_m3",
-            (2, _, 2, false) => "tessera_mm_mxfp8_r32_m2",
-            (2, _, 3, false) => "tessera_mm_mxfp8_r32_m3",
-            (3, false, 2, false) => "tessera_mm_mxfp8_r64_m2",
-            (3, false, 3, false) => "tessera_mm_mxfp8_r64_m3",
-            (3, true, 2, false) => "tessera_mm_mxfp8_r64_dbuf_m2",
-            (3, true, 3, false) => "tessera_mm_mxfp8_r64_dbuf_m3",
-            (4, _, 2, false) => "tessera_mm_mxfp8_r64_mx8_m2",
-            (4, _, 3, false) => "tessera_mm_mxfp8_r64_mx8_m3",
-            (0, _, 2, true) => "tessera_mm_mxfp8_r8_m2_sk",
-            (0, _, 3, true) => "tessera_mm_mxfp8_r8_m3_sk",
-            (1, _, 2, true) => "tessera_mm_mxfp8_r16_m2_sk",
-            (1, _, 3, true) => "tessera_mm_mxfp8_r16_m3_sk",
-            (2, _, 2, true) => "tessera_mm_mxfp8_r32_m2_sk",
-            (2, _, 3, true) => "tessera_mm_mxfp8_r32_m3_sk",
-            (3, false, 2, true) => "tessera_mm_mxfp8_r64_m2_sk",
-            (3, false, 3, true) => "tessera_mm_mxfp8_r64_m3_sk",
-            (3, true, 2, true) => "tessera_mm_mxfp8_r64_dbuf_m2_sk",
-            (3, true, 3, true) => "tessera_mm_mxfp8_r64_dbuf_m3_sk",
-            (4, _, 2, true) => "tessera_mm_mxfp8_r64_mx8_m2_sk",
-            (4, _, 3, true) => "tessera_mm_mxfp8_r64_mx8_m3_sk",
+        let k512 = r64_is_k512(self.k, self.ks);
+        match (self.tier, self.dbuf, self.count, self.ks > 1, k512) {
+            (0, _, 2, false, _) => "tessera_mm_mxfp8_r8_m2",
+            (0, _, 3, false, _) => "tessera_mm_mxfp8_r8_m3",
+            (1, _, 2, false, _) => "tessera_mm_mxfp8_r16_m2",
+            (1, _, 3, false, _) => "tessera_mm_mxfp8_r16_m3",
+            (2, _, 2, false, _) => "tessera_mm_mxfp8_r32_m2",
+            (2, _, 3, false, _) => "tessera_mm_mxfp8_r32_m3",
+            (3, false, 2, false, _) => "tessera_mm_mxfp8_r64_m2",
+            (3, false, 3, false, _) => "tessera_mm_mxfp8_r64_m3",
+            (3, true, 2, false, _) => "tessera_mm_mxfp8_r64_dbuf_m2",
+            (3, true, 3, false, _) => "tessera_mm_mxfp8_r64_dbuf_m3",
+            (4, _, 2, false, true) => "tessera_mm_mxfp8_r64_mx8_m2",
+            (4, _, 3, false, true) => "tessera_mm_mxfp8_r64_mx8_m3",
+            (4, _, 2, false, false) => "tessera_mm_mxfp8_r64_mx8_k256_m2",
+            (4, _, 3, false, false) => "tessera_mm_mxfp8_r64_mx8_k256_m3",
+            (0, _, 2, true, _) => "tessera_mm_mxfp8_r8_m2_sk",
+            (0, _, 3, true, _) => "tessera_mm_mxfp8_r8_m3_sk",
+            (1, _, 2, true, _) => "tessera_mm_mxfp8_r16_m2_sk",
+            (1, _, 3, true, _) => "tessera_mm_mxfp8_r16_m3_sk",
+            (2, _, 2, true, _) => "tessera_mm_mxfp8_r32_m2_sk",
+            (2, _, 3, true, _) => "tessera_mm_mxfp8_r32_m3_sk",
+            (3, false, 2, true, _) => "tessera_mm_mxfp8_r64_m2_sk",
+            (3, false, 3, true, _) => "tessera_mm_mxfp8_r64_m3_sk",
+            (3, true, 2, true, _) => "tessera_mm_mxfp8_r64_dbuf_m2_sk",
+            (3, true, 3, true, _) => "tessera_mm_mxfp8_r64_dbuf_m3_sk",
+            (4, _, 2, true, true) => "tessera_mm_mxfp8_r64_mx8_m2_sk",
+            (4, _, 3, true, true) => "tessera_mm_mxfp8_r64_mx8_m3_sk",
+            (4, _, 2, true, false) => "tessera_mm_mxfp8_r64_mx8_k256_m2_sk",
+            (4, _, 3, true, false) => "tessera_mm_mxfp8_r64_mx8_k256_m3_sk",
             _ => unreachable!("multi supports 2 or 3 outputs"),
         }
     }
@@ -96,7 +101,7 @@ fn multi_needs(k: &FastMmMulti) -> Needs {
         return Needs {
             dynamic_shared: MX8_R64_SMEM,
             mxfp8_tile: true,
-            ..needs(Backend::Cuda, 0, 256)
+            ..needs(Backend::Cuda, split_pad, 256)
         };
     }
     if k.tier == 3 {
@@ -201,20 +206,29 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         reads.push(sk_bytes);
         written += sk_bytes;
     }
-    let k_step = if k.tier == 4 { 512.0 } else { 256.0 };
+    let k512 = k.tier == 4 && r64_is_k512(k.k, k.ks);
+    let k_step = if k.tier == 4 {
+        if k512 { 512.0 } else { 128.0 }
+    } else {
+        256.0
+    };
     let mut load = Load {
         threads: gx * threads,
         group: threads,
         trips: k.k as f64 / (k_step * k.ks as f64),
         reads,
         written,
-        flight: 1024.0,
+        flight: if k.tier == 4 { 16.0 } else { 1024.0 },
         ..Load::default()
     };
     load.trip.fresh = 1.0;
     if k.tier == 4 {
-        load.trip.fp8_flops = (2 * 64 * 64 * 512 / 256) as f64;
-        load.trip.loads = 10.25;
+        load.trip.fp8_flops = if k512 {
+            (2 * 64 * 64 * 512 / 256) as f64
+        } else {
+            (2 * 64 * 64 * 128 / 256) as f64
+        };
+        load.trip.loads = if k512 { 10.25 } else { 3.0 };
         load.trip.width = 16.0;
     } else if k.tier == 3 && k.dbuf {
         load.trip.held = 80.0;
@@ -273,12 +287,20 @@ fn has_fused_reader(tree: &Tree, t: T) -> bool {
     if tree.root(t) {
         return false;
     }
-    ((t.0 + 1)..tree.len() as u32).map(T).any(|u| {
-        tree.node(u).args.contains(&t)
-            && matches!(
-                tree.node(u).term,
-                Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_))
-            )
+    let mut reader = None;
+    for u in ((t.0 + 1)..tree.len() as u32).map(T) {
+        if tree.node(u).args.contains(&t) {
+            if reader.is_some() {
+                return false;
+            }
+            reader = Some(u);
+        }
+    }
+    reader.is_some_and(|u| {
+        matches!(
+            tree.node(u).term,
+            Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_))
+        )
     })
 }
 
@@ -446,11 +468,35 @@ pub(super) fn propose_mm_multi_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>
     propose_mm_multi_for(tree, at, false)
 }
 
-pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (first, group, total_nb) = find_multi_group(tree, at, 9, 512)?;
-    if !group.iter().all(|&(_, _, n)| n.is_multiple_of(64)) {
+fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
+    let (first, group, total_nb) = find_multi_group(tree, at, 9, 256)?;
+    if !group
+        .iter()
+        .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
+    {
         return None;
     }
+    let chunks = first.k / 256;
+    let total_nb64 = total_nb / 4;
+    let base_ks = if chunks <= 1 || total_nb64 >= 32 {
+        1
+    } else {
+        let cap = 4usize.min(chunks);
+        pick_divisor(chunks, 48usize.div_ceil(total_nb64).clamp(1, cap), cap)
+    };
+    let ks = if wide {
+        if chunks <= 1 || total_nb64 >= 128 {
+            return None;
+        }
+        let cap = if total_nb64 >= 32 { 6 } else { 9 }.min(chunks);
+        let wide_ks = pick_divisor(chunks, 160usize.div_ceil(total_nb64).clamp(1, cap), cap);
+        if wide_ks <= base_ks {
+            return None;
+        }
+        wide_ks
+    } else {
+        base_ks
+    };
     let take = group.len();
     let mut ns = [0usize; 3];
     let mut reads = Vec::with_capacity(1 + take);
@@ -459,14 +505,6 @@ pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ns[idx] = n;
         reads.push(Read::Node(w));
     }
-    let chunks512 = first.k / 512;
-    let total_nb64 = total_nb / 4;
-    let ks = if chunks512 <= 1 || total_nb64 >= 32 {
-        1
-    } else {
-        let cap = 4usize.min(chunks512);
-        pick_divisor(chunks512, 48usize.div_ceil(total_nb64).clamp(1, cap), cap)
-    };
     let prep = Mxfp8Prep {
         m: first.m,
         k: first.k,
@@ -493,4 +531,12 @@ pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Draft::new(prep, [Read::Node(first.x)], mxfp8_pre_len(first.m, first.k)),
         finish_multi_draft(kernel, reads, &group, total_nb),
     ])
+}
+
+pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    draft_multi_mx8(tree, at, false)
+}
+
+pub(super) fn propose_multi_mx8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    draft_multi_mx8(tree, at, true)
 }

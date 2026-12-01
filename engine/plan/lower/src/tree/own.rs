@@ -5,7 +5,7 @@ use crate::Share;
 use crate::form::{F32_FORM, Load, writable};
 use crate::select::Home;
 use crate::tree::{Node, RING_CHUNK, T, Term, Tree};
-use crate::{Error, Size};
+use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
@@ -307,22 +307,26 @@ impl<'a> Tree<'a> {
         self.kept_rings = kept_rings;
     }
 
-    /// A rotated weight's leaves: codes, `suh` and `svh`.
+    /// A rotated 2-D weight's leaves: codes, `suh` and `svh`.
     pub(super) fn turned(
         &mut self,
         weight: u32,
         (shape, extents): (&[usize], &[Extent]),
         share: Option<Share>,
+        form: &'static dyn Load,
         codes: &'static dyn Load,
         from: NodeId,
-    ) -> [T; 3] {
-        let leaf = |part: u8, axis: usize, form: &'static dyn Load| {
+    ) -> Result<[T; 3], Unsupported> {
+        let (&[rows, cols], &[e_rows, e_cols]) = (shape, extents) else {
+            return Err(Unsupported::TurnedRank {
+                node: from.0 as usize,
+                form: form.name(),
+                rank: shape.len(),
+            });
+        };
+        let leaf = |part: u8, dims, f: &'static dyn Load| {
             let term = Term::Leaf(Home::Part(weight, part));
-            let dims = match part {
-                0 => (shape.to_vec(), extents.to_vec()),
-                _ => (vec![shape[axis]], vec![extents[axis]]),
-            };
-            Node::new(term, Vec::new(), dims, form, from)
+            Node::new(term, Vec::new(), dims, f, from)
         };
         let along = |axis: u32| {
             let cut = |s: Share| Share {
@@ -332,12 +336,14 @@ impl<'a> Tree<'a> {
             };
             share.filter(|s| s.axis == axis).map(cut)
         };
-        let f32 = crate::form::F32_FORM;
-        [
-            self.add(leaf(0, 0, codes), share),
-            self.add(leaf(1, 1, f32), along(1)),
-            self.add(leaf(2, 0, f32), along(0)),
-        ]
+        Ok([
+            self.add(
+                leaf(0, (vec![rows, cols], vec![e_rows, e_cols]), codes),
+                share,
+            ),
+            self.add(leaf(1, (vec![cols], vec![e_cols]), F32_FORM), along(1)),
+            self.add(leaf(2, (vec![rows], vec![e_rows]), F32_FORM), along(0)),
+        ])
     }
 
     /// `x` through a rotated matmul: scale, turn, codes, turn, scale.

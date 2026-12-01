@@ -8,7 +8,7 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::INT4_FORM;
-use tessera_lower::{Device, Limits, Pins, Platform, Source, View, lower};
+use tessera_lower::{Device, Limits, LowerPlatform, Pins, Source, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -64,7 +64,7 @@ fn draw(shape: Vec<usize>, amp: f32, rng: &mut Noise) -> Tensor {
 
 fn plan_i4(
     g: &Graph,
-    plat: Platform,
+    plat: impl Into<LowerPlatform>,
     set: Option<&Settings>,
     ctx: u64,
     rows: u64,
@@ -89,7 +89,7 @@ fn plan_i4(
 
 #[test]
 fn mla_int4_dispatch() {
-    let mut pre = Platform::host(Limits {
+    let mut pre = LowerPlatform::host(Limits {
         lanes: 32,
         group_bytes: 48 * 1024,
         group_threads: 1024,

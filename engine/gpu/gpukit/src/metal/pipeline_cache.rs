@@ -12,6 +12,7 @@ use objc2_metal::{
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -132,20 +133,77 @@ pub(super) fn key<'a>(arch: &'a str, expanded: &'a str, entry: &'a str) -> Cache
     }
 }
 
-/// A library read from a stored binary archive.
+const UNCHECKED: u8 = 0;
+const LOADABLE: u8 = 1;
+const UNLOADABLE: u8 = 2;
+
+static ARCHIVE_LOAD: AtomicU8 = AtomicU8::new(UNCHECKED);
+
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(raw))
+}
+
+fn be_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    let raw: [u8; 8] = bytes.get(at..at + 8)?.try_into().ok()?;
+    Some(u64::from_be_bytes(raw))
+}
+
+/// The `MTLB` slice inside a serialized archive.
+fn mtlb_slice(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.starts_with(b"MTLB") {
+        return Some(bytes);
+    }
+    let magic = be_u32(bytes, 0)?;
+    let count = usize::try_from(be_u32(bytes, 4)?).ok()?;
+    let (stride, wide) = match magic {
+        0xcbfe_babe => (20, false),
+        0xcbfe_babf => (32, true),
+        _ => return None,
+    };
+    let table_end = 8usize.checked_add(count.checked_mul(stride)?)?;
+    if table_end > bytes.len() {
+        return None;
+    }
+    for i in 0..count {
+        let base = 8 + i * stride;
+        let (off, len) = match wide {
+            false => (
+                be_u32(bytes, base + 8)? as usize,
+                be_u32(bytes, base + 12)? as usize,
+            ),
+            true => (
+                usize::try_from(be_u64(bytes, base + 8)?).ok()?,
+                usize::try_from(be_u64(bytes, base + 16)?).ok()?,
+            ),
+        };
+        let end = off.checked_add(len)?;
+        if let Some(slice) = bytes.get(off..end)
+            && slice.starts_with(b"MTLB")
+        {
+            return Some(slice);
+        }
+    }
+    None
+}
+
+/// A library read from a stored cache file.
 pub(super) fn load(device: &Device, path: &Path) -> Option<Library> {
     std::fs::metadata(path).ok().filter(|m| m.len() > 0)?;
     let url = file_url(path)?;
     device.newLibraryWithURL_error(&url).ok()
 }
 
-/// Saves `entry` in an archive. Metal loads archives as libraries.
+/// Saves `entry` as a loadable Metal library.
 pub(super) fn store(
     device: &Device,
     library: &ProtocolObject<dyn MTLLibrary>,
     entry: &str,
     path: &Path,
 ) {
+    if ARCHIVE_LOAD.load(Ordering::Relaxed) == UNLOADABLE {
+        return;
+    }
     let Some(function) = library.newFunctionWithName(&NSString::from_str(entry)) else {
         return;
     };
@@ -165,6 +223,25 @@ pub(super) fn store(
         let url = file_url(tmp).ok_or_else(|| std::io::Error::other("path not UTF-8"))?;
         archive
             .serializeToURL_error(&url)
-            .map_err(|e| std::io::Error::other(e.localizedDescription().to_string()))
+            .map_err(|e| std::io::Error::other(e.localizedDescription().to_string()))?;
+        let raw = std::fs::read(tmp)?;
+        let mtlb = mtlb_slice(&raw);
+        if let Some(slice) = mtlb
+            && slice.len() < raw.len()
+        {
+            std::fs::write(tmp, slice)?;
+        }
+        let state = ARCHIVE_LOAD.load(Ordering::Relaxed);
+        if state == LOADABLE && mtlb.is_some() {
+            return Ok(());
+        }
+        if load(device, tmp).is_some() {
+            ARCHIVE_LOAD.store(LOADABLE, Ordering::Relaxed);
+            return Ok(());
+        }
+        if state == UNCHECKED {
+            ARCHIVE_LOAD.store(UNLOADABLE, Ordering::Relaxed);
+        }
+        Err(std::io::Error::other("stored archive is not loadable"))
     });
 }

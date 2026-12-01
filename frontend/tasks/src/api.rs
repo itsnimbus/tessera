@@ -370,11 +370,11 @@ pub trait Tune: Send + Sync {
     fn explain(&self, ask: &[u8]) -> Result<serde_json::Value, String>;
     /// Reloads the model under the recipe in `ask`.
     fn apply(&self, ask: &[u8]) -> Result<serde_json::Value, String>;
-    /// Answers `prompt` through `generator`, profiling each kernel.
+    /// Runs the answers `ask` sets through `generator`, profiling each kernel.
     fn measure(
         &self,
-        prompt: Vec<u32>,
-        tokens: usize,
+        ask: &[u8],
+        tokens: &dyn Tokens,
         generator: &dyn Generator,
     ) -> Result<serde_json::Value, String>;
 }

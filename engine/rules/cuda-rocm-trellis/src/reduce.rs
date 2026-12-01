@@ -228,7 +228,7 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
         tessera_lower::Source::rocm(src, "rocm_dtr_prep")
     } else {
         prefill_source_with(
-            "dtr_prep",
+            if self.mx8 { "dtr_prep" } else { "dtr_prep_f16" },
             prefill_dtr_defs(
                 self.mx8,
                 true,

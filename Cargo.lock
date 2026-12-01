@@ -1968,6 +1968,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-linear",
  "tessera-lower",
  "tessera-rocm-kernels",
  "tessera-run",
@@ -2622,6 +2623,7 @@ dependencies = [
 name = "tessera-run"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rayon",
  "scattered-collect",
  "serde",

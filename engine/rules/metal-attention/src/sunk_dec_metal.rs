@@ -6,7 +6,15 @@ use tessera_attention::listed::Sizes;
 use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::module::Target;
+use tessera_lower::{
+    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, knob,
+};
+
+knob!("sunk_dec_metal", "splits", 1, 32);
+knob!("sunk_dec_metal", "target_groups", 1, 256);
+knob!("sunk_dec_metal", "min_keys", 64, 4096);
+knob!("sunk_dec_metal", "bq32", 0, 1);
 
 const LACKS: &[Backend] = Backend::Metal.others();
 const WIDTH: usize = 128;
@@ -251,7 +259,7 @@ fn reduce_launches(k: &SunkDecReduce, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn fits(s: &Sizes) -> Option<u32> {
+fn fits(s: &Sizes, min_keys: usize) -> Option<u32> {
     if !s.ragged || s.from_list || s.width != WIDTH {
         return None;
     }
@@ -262,7 +270,7 @@ fn fits(s: &Sizes) -> Option<u32> {
         return None;
     }
     let rows = (s.len / s.width) / s.heads;
-    if !(MIN_ROWS..=MAX_ROWS).contains(&rows) || s.keys.most() < MIN_KEYS {
+    if !(MIN_ROWS..=MAX_ROWS).contains(&rows) || s.keys.most() < min_keys {
         return None;
     }
     if s.q_form.name() != F32_FORM.name() || s.out_form.name() != F32_FORM.name() {
@@ -281,9 +289,19 @@ fn fits(s: &Sizes) -> Option<u32> {
 }
 
 pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (sunk, reads) = sited(tree, at, |s| fits(s).is_some())?;
+    let knobs = &tree.knobs;
+    let (sunk, reads) = sited(tree, at, |s| fits(s, 64).is_some())?;
     let sizes = sunk.0;
-    let kv_bf16 = fits(&sizes)?;
+    let lists = sizes.len / sizes.width;
+    let rows = lists / sizes.heads;
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let min_keys = knobs
+        .at("sunk_dec_metal", "min_keys", &target)
+        .unwrap_or(MIN_KEYS);
+    let kv_bf16 = fits(&sizes, min_keys)?;
     let [q, k, v, slots, pos, sinks, rel] = reads;
     let (rel_a, rel_b, rel_mode) = match rel {
         Read::Node(t) => match peel_rel(tree, &sizes, t) {
@@ -292,19 +310,25 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         },
         _ => (rel, rel, 0),
     };
-    let lists = sizes.len / sizes.width;
-    let rows = lists / sizes.heads;
     let gqa = sizes.heads / sizes.kv_heads;
     let q_tot = rows * gqa;
-    let bq = if q_tot <= 16 || (sizes.seqs > 1 && rows > 8 && rows <= 16 && 4 * gqa <= 16) {
-        16
-    } else {
-        32
+    let bq = match knobs.at("sunk_dec_metal", "bq32", &target) {
+        Some(0) => 16,
+        Some(_) => 32,
+        None if q_tot <= 16 || (sizes.seqs > 1 && rows > 8 && rows <= 16 && 4 * gqa <= 16) => 16,
+        None => 32,
     };
     let q_step = q_step_for(bq, gqa);
     let base_groups = sizes.kv_heads * q_tot.div_ceil(q_step);
-    let cap = (sizes.keys.most() / 64).clamp(1, 8);
-    let splits = TARGET_GROUPS.div_ceil(base_groups).clamp(1, cap);
+    let target_groups = knobs
+        .at("sunk_dec_metal", "target_groups", &target)
+        .unwrap_or(TARGET_GROUPS);
+    let splits = if let Some(s) = knobs.at("sunk_dec_metal", "splits", &target) {
+        s.clamp(1, (sizes.keys.most() / 32).clamp(1, 32))
+    } else {
+        let cap = (sizes.keys.most() / 64).clamp(1, 8);
+        target_groups.div_ceil(base_groups).clamp(1, cap)
+    };
     let spec = Spec {
         sizes,
         bq,

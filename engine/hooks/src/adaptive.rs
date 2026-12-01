@@ -27,7 +27,7 @@ impl StepCost {
     /// Seeds step-latency EKF from `(base_ms, per_row_ms, draft_ms)` and MoE shape.
     pub fn new(seed: (f64, f64, f64), moe: Option<(usize, usize)>) -> Self {
         let (base_ms, per_row_ms, draft_ms) = seed;
-        let moe = moe.filter(|&(e, k)| e > 0 && k > 0 && k <= e);
+        let moe = moe.filter(|&(e, k)| e > 0 && k > 0 && k < e);
         let (experts, top_k, x, p) = match moe {
             Some((e, k)) => (
                 e as f64,

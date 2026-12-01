@@ -32,10 +32,10 @@ fn reads_variables() {
     );
     assert_eq!(
         s.attic,
-        Some(tessera_engine::Attic {
-            socket: std::path::PathBuf::from("/tmp/attic.sock"),
-            key_file: std::path::PathBuf::from("/tmp/attic.key"),
-        })
+        Some(tessera_engine::Attic::spark_attic(
+            std::path::PathBuf::from("/tmp/attic.sock"),
+            std::path::PathBuf::from("/tmp/attic.key"),
+        ))
     );
     // Knobs replace the settings until an empty list restores them.
     let set = |k: &str, v: &str| crate::knobs(&[(k.to_string(), v.to_string())]);
@@ -59,4 +59,53 @@ fn decide_stops_unbuilt_gpu() {
     assert_eq!(decide(Some(Pick::Cpu), || None, cuda), Ok(Pick::Cpu));
     assert_eq!(decide(None, || None, || None), Ok(Pick::Host));
     assert_eq!(decide(None, cuda, || None), Ok(Pick::Gpu(Backend::Cuda)));
+}
+
+#[test]
+fn parses_attic_lenders() {
+    use std::path::PathBuf;
+    use tessera_engine::Attic;
+
+    let none = |_: &str| None;
+    let only = |name: &'static str, path: &'static str| {
+        move |k: &str| (k == name).then(|| PathBuf::from(path))
+    };
+    let spark_def = Attic::spark_attic(
+        PathBuf::from(Attic::DEFAULT_SOCKET),
+        PathBuf::from(Attic::DEFAULT_KEY_FILE),
+    );
+    let dispram_def = Attic::dispram(PathBuf::from(Attic::DISPRAM_SOCKET));
+
+    assert_eq!(crate::parse_attic("off", None, &none, false), None);
+    assert_eq!(
+        crate::parse_attic("1", None, &none, false),
+        Some(spark_def.clone().then(dispram_def.clone()))
+    );
+    assert_eq!(
+        crate::parse_attic("1", None, &none, true),
+        Some(dispram_def.clone().then(spark_def))
+    );
+    let custom_d = only("DISPRAM_SOCKET", "/tmp/d.sock");
+    assert_eq!(
+        crate::parse_attic("1", None, &custom_d, false),
+        Some(Attic::dispram(PathBuf::from("/tmp/d.sock")))
+    );
+    assert_eq!(
+        crate::parse_attic("dispram", None, &custom_d, false),
+        Some(Attic::dispram(PathBuf::from("/tmp/d.sock")))
+    );
+    assert_eq!(
+        crate::parse_attic("attic", Some(PathBuf::from("/tmp/k")), &none, true),
+        Some(Attic::spark_attic(
+            PathBuf::from(Attic::DEFAULT_SOCKET),
+            PathBuf::from("/tmp/k"),
+        ))
+    );
+    assert_eq!(
+        crate::parse_attic(Attic::DISPRAM_SOCKET, None, &none, false),
+        Some(dispram_def.then(Attic::spark_attic(
+            PathBuf::from(Attic::DISPRAM_SOCKET),
+            PathBuf::from(Attic::DEFAULT_KEY_FILE),
+        )))
+    );
 }

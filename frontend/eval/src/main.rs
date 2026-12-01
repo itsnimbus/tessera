@@ -16,7 +16,7 @@ use tessera_engine::{Engine, Pins, PleStore, Recipe, Row, Steps};
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 const USAGE: &str = "usage: tessera-eval --model <path> [--recipe <json>] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--m <list>] [--new <n>] \
-[--prompt <text>] [--reference <dir>] [--context <rows>] [--slices <json>] \
+[--prompt <text>] [--reference <dir>] [--context <rows>] [--slices <json>] [--head-dtype <form>] \
 [--embed <texts.json> [--vectors <file>]] [--embed-bench <list>] [--warmup <n>] [--iters <n>] [--dimensions <n>] [--forward <texts.json>]";
 
 /// A checkpoint's slices, as a manifest for the model tests.
@@ -68,6 +68,8 @@ struct Args {
     require_fast_path: bool,
     /// Weights may page from the host.
     allow_weight_streaming: bool,
+    /// Repacks the untied head projection into this form.
+    head_dtype: Option<String>,
 }
 
 fn args() -> Option<Args> {
@@ -92,6 +94,7 @@ fn args() -> Option<Args> {
         explain_lowering: false,
         require_fast_path: false,
         allow_weight_streaming: false,
+        head_dtype: None,
     };
     let mut given = std::env::args().skip(1);
     while let Some(flag) = given.next() {
@@ -135,6 +138,13 @@ fn args() -> Option<Args> {
             "--dimensions" => args.dimensions = Some(value.parse().ok()?),
             "--vectors" => args.vectors = Some(value.into()),
             "--forward" => args.forward = Some(value.into()),
+            "--head-dtype" => {
+                let form = tessera_engine::form::named(&value)?;
+                if !form.packs() || form.name() == "int4" {
+                    return None;
+                }
+                args.head_dtype = Some(form.name().into());
+            }
             _ => return None,
         }
     }
@@ -235,7 +245,7 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
         Some(path) => tessera_bundle::names::rules(&std::fs::read_to_string(path)?)?,
         None => Vec::new(),
     };
-    let loaded = tessera_bundle::load_named(
+    let mut loaded = tessera_bundle::load_named(
         &args.model,
         [slots, args.context as u64],
         &rules,
@@ -243,6 +253,9 @@ fn evaluate(args: &Args) -> Result<Report, Failure> {
         &Default::default(),
         args.manifest.as_deref(),
     )?;
+    if let Some(form) = args.head_dtype.as_deref() {
+        loaded = tessera_bundle::repack_head(loaded, form, 1)?;
+    }
     let mut recipe = match &args.recipe {
         Some(path) => Recipe::load(path)?,
         None => Recipe {

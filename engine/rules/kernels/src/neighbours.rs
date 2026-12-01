@@ -118,13 +118,6 @@ const fn required(_: &Port) -> &'static [&'static str] {
 
 /// Four lane groups load and multiply one tile.
 const THREADS: usize = 128;
-const TILE: usize = tessera_lower::module::at(&DEFINES, "tile");
-const PITCH: usize = tessera_lower::module::at(&DEFINES, "pitch");
-
-/// The text's value of the define at `slot`.
-fn read(tune: Tune, slot: usize) -> usize {
-    tune.0[slot].expect("the text reads each define")
-}
 
 /// Tiled 3x3 convolution in one backend's file.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -155,12 +148,12 @@ struct Ported {
 
 impl Ported {
     fn tile(&self) -> usize {
-        read(self.tune, TILE)
+        self.tune.tile()
     }
 
     /// Two operand tiles of floats.
     fn group_bytes(&self) -> usize {
-        2 * self.tile() * read(self.tune, PITCH) * 4
+        2 * self.tile() * self.tune.pitch() * 4
     }
 
     fn entry(&self) -> &'static str {

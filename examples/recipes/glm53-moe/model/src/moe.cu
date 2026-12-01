@@ -236,10 +236,22 @@ static __device__ __forceinline__ u32 tok_at(uint4 t, u32 r) {
   return (w >> ((r & 1u) << 4u)) & 0xFFFFu;
 }
 
-static __device__ __forceinline__ u32 slot_tok_at(const Plan* plan, bool is_sh, u32 r0_sh, u32 rs, u32 r) {
-  if (is_sh) return r0_sh + r;
-  u32 w = plan->slot_tok[rs][r >> 1u];
+static __device__ __forceinline__ u32 slot_tok_at(const Plan* plan, bool is_sh, u32 idx, u32 r) {
+  if (is_sh) return idx + r;
+  u32 w = plan->slot_tok[idx][r >> 1u];
   return (w >> ((r & 1u) << 4u)) & 0xFFFFu;
+}
+
+static __device__ __forceinline__ bool slot_has_reuse(
+    const Plan* plan, bool is_sh, u32 n_sh, u32 rs, u32 e) {
+#if GLM53_USE_MX8 && GLM53_PF1_SLOTS > 1u
+  if (is_sh) return n_sh > 1u;
+  return (rs > 0u && plan->slot_expert[rs - 1u] == e) ||
+         (rs + 1u < plan->n_slots && plan->slot_expert[rs + 1u] == e);
+#else
+  (void)plan; (void)is_sh; (void)n_sh; (void)rs; (void)e;
+  return false;
+#endif
 }
 
 #define DISPATCH_KB(HOT, COLD, KVAR, BVAR, ...)                                           \
@@ -264,20 +276,20 @@ static __device__ __forceinline__ u32 slot_tok_at(const Plan* plan, bool is_sh, 
 // Picks the tile count for NVAR rows.
 #define DISPATCH_NT(BODY, NVAR, ...)                                                       \
   do {                                                                                     \
-    if ((NVAR) <= 8u) { BODY<K, BOOK, 1u>(__VA_ARGS__); }                                  \
-    else if ((NVAR) <= 16u) { BODY<K, BOOK, 2u>(__VA_ARGS__); }                            \
-    else if ((NVAR) <= 32u) { BODY<K, BOOK, 4u>(__VA_ARGS__); }                            \
-    else { BODY<K, BOOK, 8u>(__VA_ARGS__); }                                               \
+    if ((NVAR) <= 8u) { BODY<K, BOOK, 1u, SH>(__VA_ARGS__); }                              \
+    else if ((NVAR) <= 16u) { BODY<K, BOOK, 2u, SH>(__VA_ARGS__); }                        \
+    else if ((NVAR) <= 32u) { BODY<K, BOOK, 4u, SH>(__VA_ARGS__); }                        \
+    else { BODY<K, BOOK, 8u, SH>(__VA_ARGS__); }                                           \
   } while (0)
 
 #if GLM53_PF1_SLOTS == 1u
-#define DISPATCH_PF_NT(BODY, NVAR, ...) BODY<K, BOOK, 1u>(__VA_ARGS__)
+#define DISPATCH_PF_NT(BODY, NVAR, ...) BODY<K, BOOK, 1u, SH>(__VA_ARGS__)
 #elif GLM53_PF1_SLOTS <= 4u
 #define DISPATCH_PF_NT(BODY, NVAR, ...)                                                    \
   do {                                                                                     \
-    if ((NVAR) <= 8u) { BODY<K, BOOK, 1u>(__VA_ARGS__); }                                  \
-    else if ((NVAR) <= 16u) { BODY<K, BOOK, 2u>(__VA_ARGS__); }                            \
-    else { BODY<K, BOOK, 4u>(__VA_ARGS__); }                                               \
+    if ((NVAR) <= 8u) { BODY<K, BOOK, 1u, SH>(__VA_ARGS__); }                              \
+    else if ((NVAR) <= 16u) { BODY<K, BOOK, 2u, SH>(__VA_ARGS__); }                        \
+    else { BODY<K, BOOK, 4u, SH>(__VA_ARGS__); }                                           \
   } while (0)
 #else
 #define DISPATCH_PF_NT(BODY, NVAR, ...) DISPATCH_NT(BODY, NVAR, __VA_ARGS__)
@@ -289,9 +301,31 @@ static __device__ __forceinline__ u32 slot_tok_at(const Plan* plan, bool is_sh, 
     if (IS_SH) { HOT<GLM53_SH_K, GLM53_SH_BOOK>(__VA_ARGS__); }                            \
     else { HOT<GLM53_K, GLM53_BOOK>(__VA_ARGS__); }                                        \
   } while (0)
+#if GLM53_USE_MX8
+#define DISPATCH_PF(HOT, COLD, IS_SH, KVAR, BVAR, ...)                                    \
+  do {                                                                                     \
+    if (IS_SH) { HOT<GLM53_SH_K, GLM53_SH_BOOK, 1>(__VA_ARGS__); }                         \
+    else { HOT<GLM53_K, GLM53_BOOK, 0>(__VA_ARGS__); }                                     \
+  } while (0)
+#else
+#define DISPATCH_PF(HOT, COLD, IS_SH, KVAR, BVAR, ...)                                    \
+  do {                                                                                     \
+    if (IS_SH) { HOT<GLM53_SH_K, GLM53_SH_BOOK, 2>(__VA_ARGS__); }                         \
+    else { HOT<GLM53_K, GLM53_BOOK, 2>(__VA_ARGS__); }                                     \
+  } while (0)
+#endif
 #else
 #define DISPATCH_FC(HOT, COLD, IS_SH, KVAR, BVAR, ...)                                    \
   DISPATCH_KB(HOT, COLD, KVAR, BVAR, __VA_ARGS__)
+#define DISPATCH_PF(HOT, COLD, IS_SH, KVAR, BVAR, ...)                                    \
+  do {                                                                                     \
+    if ((BVAR) && (KVAR) == 3u) { HOT<3u, trellis::BOOK_MUL1, 2>(__VA_ARGS__); }           \
+    else if ((BVAR) && (KVAR) == 4u) { COLD<4u, trellis::BOOK_MUL1, 2>(__VA_ARGS__); }     \
+    else if ((BVAR) && (KVAR) == 2u) { COLD<2u, trellis::BOOK_MUL1, 2>(__VA_ARGS__); }     \
+    else if ((KVAR) == 3u) { COLD<3u, trellis::BOOK_MCG, 2>(__VA_ARGS__); }                \
+    else if ((KVAR) == 4u) { COLD<4u, trellis::BOOK_MCG, 2>(__VA_ARGS__); }                \
+    else { COLD<2u, trellis::BOOK_MCG, 2>(__VA_ARGS__); }                                  \
+  } while (0)
 #endif
 
 // Noinline wrapper that calls the callee given last.
@@ -535,53 +569,38 @@ extern "C" __global__ __launch_bounds__(256, FC1_TURN_MIN_BLOCKS) void glm53_fc1
   else { u32 e = plan->slot_expert[rs]; n = plan->slot_count[rs]; gsu = gate_su + (u64)e * hidden; usu = up_su + (u64)e * hidden; signs = signs_in; }
   u32* dst_blk = reinterpret_cast<u32*>(x_out) + ((u64)slot * nblk + c0) * (16u * MX8_TILE);
   pf_turn_slot_blk(x, signs, gsu, usu, dst_blk, sm, c0, hidden, n,
-                   [&](u32 r) { return slot_tok_at(plan, is_sh, r0_sh, rs, r); });
+                   [&](u32 r) { return slot_tok_at(plan, is_sh, is_sh ? r0_sh : rs, r); });
 #else
   (void)x; (void)plan_in; (void)signs_in; (void)gate_su; (void)up_su; (void)sh_gate_su; (void)sh_up_su; (void)x_out; (void)rows; (void)hidden;
 #endif
 }
 
 // Prefill fused gate, up, and SwiGLU into bfrag tiles.
-template <u32 K, u32 BOOK, u32 NT>
+template <u32 K, u32 BOOK, u32 NT, int SH>
 static __device__ __forceinline__ void fc1_pf_body(
     const float* x, const Plan* plan, const u32* x_slot, const float* signs, const float* gsu, bytes gate,
     const float* gsv, const float* usu, bytes up, const float* usv, const float* dsu,
-    u32* act_dst, Pf1Smem& sm, bool is_sh, u32 r0_sh, u32 rs, u32 m, u32 c, u32 hidden, u32 n) {
+    u32* act_dst, Pf1Smem& sm, u32 flags, u32 idx, u32 m, u32 c, u32 hidden, u32 n) {
   constexpr u32 TB = 32u * K;
+  bool is_sh = (SH == 1) ? true : (SH == 0) ? false : ((flags & 1u) != 0u);
+  bool has_reuse = (flags & 2u) != 0u;
   u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, nblk = hidden >> 7u;
   Mat Wg = matrix(gate), Wu = matrix(up);
   u32 sGg = (Wg.input_side ? (Wg.out >> 1u) : 64u) * TB, sGu = (Wu.input_side ? (Wu.out >> 1u) : 64u) * TB;
   bytes gbp = trellis::tile_ptr<K>(Wg.base, Wg.inp, Wg.out, m, 0u, c, Wg.input_side);
   bytes ubp = trellis::tile_ptr<K>(Wu.base, Wu.inp, Wu.out, m, 0u, c, Wu.input_side);
-  u32 nw[8];
-  trellis::blk_load<K, true>(gbp, tid, (reinterpret_cast<u64>(gbp) & 15ull) == 0ull, nw);
   trellis::word_map wm = trellis::map_word<K>(lane);
   float ag[NT][4], au[NT][4];
 #pragma unroll
   for (u32 ti = 0u; ti < NT; ti++) { ag[ti][0] = ag[ti][1] = ag[ti][2] = ag[ti][3] = 0.f; au[ti][0] = au[ti][1] = au[ti][2] = au[ti][3] = 0.f; }
 #if GLM53_USE_MX8 && !GLM53_INLINE_TURN
-  (void)x; (void)plan; (void)signs; (void)gsu; (void)usu; (void)is_sh; (void)r0_sh; (void)rs;
+  (void)x; (void)plan; (void)signs; (void)gsu; (void)usu; (void)is_sh; (void)idx;
   u32 nv4 = ((n + 7u) >> 3u) * MX8_V4;
-  pf_cp_one<NT>(x_slot, sm.k.btab[0], tid, nv4);
-  for (u32 c0 = 0u; c0 < nblk; c0++) {
-    pf_cp_one<NT>(x_slot + (u64)c0 * (16u * MX8_TILE) + 8u * MX8_TILE, sm.k.btab[1], tid, nv4);
-    trellis::blk_store<K>(nw, tid, sm.k.wtiles[0]);
-    asm volatile("cp.async.wait_group 1;");
-    prim::block_sync();
-    trellis::blk_load<K, true>(ubp, tid, (reinterpret_cast<u64>(ubp) & 15ull) == 0ull, nw);
-    pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[0], sm.k.btab[0], j, lane, wm, ag);
-    trellis::blk_store<K>(nw, tid, sm.k.wtiles[1]);
-    asm volatile("cp.async.wait_group 0;");
-    prim::block_sync();
-    if (c0 + 1u < nblk) {
-      pf_cp_one<NT>(x_slot + (u64)(c0 + 1u) * (16u * MX8_TILE), sm.k.btab[0], tid, nv4);
-      gbp += sGg; ubp += sGu; trellis::blk_load<K, true>(gbp, tid, (reinterpret_cast<u64>(gbp) & 15ull) == 0ull, nw);
-    }
-    pf_blk_mma<K, BOOK, NT>(sm.k.wtiles[1], sm.k.btab[1], j, lane, wm, au);
-    if (c0 + 1u < nblk) prim::block_sync();
-  }
+  pf_fc1_loop<K, BOOK, NT>(x_slot, gbp, ubp, sGg, sGu, nblk, nv4, has_reuse, tid, j, lane, wm, sm, ag, au);
 #else
-  (void)x_slot;
+  (void)x_slot; (void)has_reuse;
+  u32 nw[8];
+  trellis::blk_load<K, true>(gbp, tid, (reinterpret_cast<u64>(gbp) & 15ull) == 0ull, nw);
   for (u32 c0 = 0u; c0 < nblk; c0++) {
     u32 at = (c0 << 7u) + (lane << 2u);
     float4 gsv4 = *(const float4*)(gsu + at), usv4 = *(const float4*)(usu + at);
@@ -596,7 +615,7 @@ static __device__ __forceinline__ void fc1_pf_body(
       float v[4] = {};
       float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
       if (r < n) {
-        u32 tok = slot_tok_at(plan, is_sh, r0_sh, rs, r);
+        u32 tok = slot_tok_at(plan, is_sh, idx, r);
         xv = *(const float4*)(x + (u64)tok * hidden + at);
         v[0] = xv.x * gsv4.x; v[1] = xv.y * gsv4.y; v[2] = xv.z * gsv4.z; v[3] = xv.w * gsv4.w;
         trellis::wht128(v, trellis::INV_SQRT128);
@@ -652,14 +671,16 @@ static __device__ __forceinline__ void fc1_pf_body(
   prim::block_sync();
   uint4* dst4 = reinterpret_cast<uint4*>(act_dst);
   const uint4* src4 = reinterpret_cast<const uint4*>(sm.k.btab[0]);
-  for (u32 i = tid; i < NT * (MX8_TILE >> 2u); i += 256u) dst4[i] = src4[i];
+  u32 out_v4 = ((n + 7u) >> 3u) * (MX8_TILE >> 2u);
+  for (u32 i = tid; i < out_v4; i += 256u) dst4[i] = src4[i];
 }
 
-#define FC1_PF_PARAMS (const float* x, const Plan* plan, const u32* xs, const float* signs, const float* gsu, bytes gate, const float* gsv, const float* usu, bytes up, const float* usv, const float* dsu, u32* act_dst, Pf1Smem& sm, bool is_sh, u32 r0_sh, u32 rs, u32 m, u32 c, u32 hidden, u32 n)
-#define FC1_PF_ARGS x, plan, xs, signs, gsu, gate, gsv, usu, up, usv, dsu, act_dst, sm, is_sh, r0_sh, rs, m, c, hidden, n
-template <u32 K, u32 BOOK>
+#define FC1_PF_PARAMS (const float* x, const Plan* plan, const u32* xs, const float* signs, const float* gsu, bytes gate, const float* gsv, const float* usu, bytes up, const float* usv, const float* dsu, u32* act_dst, Pf1Smem& sm, u32 flags, u32 idx, u32 m, u32 c, u32 hidden, u32 n)
+#define FC1_PF_ARGS x, plan, xs, signs, gsu, gate, gsv, usu, up, usv, dsu, act_dst, sm, flags, idx, m, c, hidden, n
+template <u32 K, u32 BOOK, int SH>
 static __device__ __noinline__ void fc1_pf_hot FC1_PF_PARAMS { DISPATCH_PF_NT(fc1_pf_body, n, FC1_PF_ARGS); }
-DEFINE_COLD(fc1_pf_cold, FC1_PF_PARAMS, (FC1_PF_ARGS), fc1_pf_body<K, BOOK, GLM53_PF1_SLOTS>)
+template <u32 K, u32 BOOK, int SH>
+static __device__ __noinline__ void fc1_pf_cold FC1_PF_PARAMS { fc1_pf_body<K, BOOK, GLM53_PF1_SLOTS, SH>(FC1_PF_ARGS); }
 // Prefill fused gate, up and SwiGLU for routed/shared slots.
 extern "C" __global__ __launch_bounds__(256, FC1_PF_MIN_BLOCKS) void glm53_fc1_pf(
     const float* x, const float* plan_in, const float* x_turned, const float* signs_in, const float* gate_su, bytes gate, const float* gate_sv, const float* up_su, bytes up, const float* up_sv, const float* down_su, bytes sh_gate, const float* sh_gate_su, const float* sh_gate_sv, bytes sh_up, const float* sh_up_su, const float* sh_up_sv, const float* sh_down_su, float* act_out, u32 rows, u32 hidden, u32 ffn, u32 picks, u32 k, u32 shared_k, u32 book, u32 shared_book, u32 first, u32 shared_ffn) {
@@ -669,23 +690,27 @@ extern "C" __global__ __launch_bounds__(256, FC1_PF_MIN_BLOCKS) void glm53_fc1_p
   bool is_sh = slot < n_sh;
   if (is_sh ? (c >= (shared_ffn >> 7u)) : (slot - n_sh >= plan->n_slots)) return;
   __shared__ Pf1Smem sm;
-  u32 r0_sh = slot * cap, rs = is_sh ? 0u : (slot - n_sh), n, m;
+  u32 r0_sh = slot * cap, rs = is_sh ? 0u : (slot - n_sh), n, m, e = 0u;
   bytes gb, ub;
   const float *gsu, *gsv, *usu, *usv, *dsu, *signs;
   if (is_sh) { n = min(rows - r0_sh, cap); m = 0u; gb = sh_gate; gsu = sh_gate_su; gsv = sh_gate_sv; ub = sh_up; usu = sh_up_su; usv = sh_up_sv; dsu = sh_down_su; signs = 0; k = shared_k; book = shared_book; }
-  else { u32 e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; gb = gate; gsu = gate_su + (u64)e * hidden; gsv = gate_sv + (u64)e * ffn; ub = up; usu = up_su + (u64)e * hidden; usv = up_sv + (u64)e * ffn; dsu = down_su + (u64)e * ffn; signs = signs_in; if (c == 0u && threadIdx.x == 0u) { trellis::note_hit(gb, m); trellis::note_hit(ub, m); } }
+  else { e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; gb = gate; gsu = gate_su + (u64)e * hidden; gsv = gate_sv + (u64)e * ffn; ub = up; usu = up_su + (u64)e * hidden; usv = up_sv + (u64)e * ffn; dsu = down_su + (u64)e * ffn; signs = signs_in; if (c == 0u && threadIdx.x == 0u) { trellis::note_hit(gb, m); trellis::note_hit(ub, m); } }
+  u32 flags = (u32)is_sh | ((u32)slot_has_reuse(plan, is_sh, n_sh, rs, e) << 1u);
+  u32 idx = is_sh ? r0_sh : rs;
   const u32* xs = reinterpret_cast<const u32*>(x_turned) + (u64)slot * (hidden >> 7u) * (16u * MX8_TILE);
   u32* act_dst = reinterpret_cast<u32*>(act_out) + ((u64)slot * chunks + c) * ACT_CHUNK;
-  DISPATCH_FC(fc1_pf_hot, fc1_pf_cold, is_sh, k, book, x, plan, xs, signs, gsu, gb, gsv, usu, ub, usv, dsu, act_dst, sm, is_sh, r0_sh, rs, m, c, hidden, n);
+  DISPATCH_PF(fc1_pf_hot, fc1_pf_cold, is_sh, k, book, x, plan, xs, signs, gsu, gb, gsv, usu, ub, usv, dsu, act_dst, sm, flags, idx, m, c, hidden, n);
 }
 
 // Prefill down projection across all ffn chunks per ob.
-template <u32 K, u32 BOOK, u32 NT>
+template <u32 K, u32 BOOK, u32 NT, int SH>
 static __device__ __forceinline__ void fc2_pf_body(
     const Plan* plan, const u32* act_slot, bytes dbytes, const float* sv_p, const float* sg_p,
-    u16* z, Pf2Smem& sm, bool is_sh, u32 r0_sh, u32 rs, u32 m, u32 ob, u32 upto, u32 hidden,
+    u16* z, Pf2Smem& sm, u32 flags, u32 idx, u32 m, u32 ob, u32 upto, u32 hidden,
     u32 picks, u32 n) {
   constexpr u32 TB = 32u * K;
+  bool is_sh = (SH == 1) ? true : (SH == 0) ? false : ((flags & 1u) != 0u);
+  bool has_reuse = (flags & 2u) != 0u;
   u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
   Mat D = matrix(dbytes);
   u64 sG = (D.input_side ? u64(D.out >> 1u) : 64ull) * u64(TB);
@@ -695,18 +720,19 @@ static __device__ __forceinline__ void fc2_pf_body(
   float acc[NT][4];
 #pragma unroll
   for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.f;
-  pf_fc2_loop<K, BOOK, NT>(act_slot, gb, sG, aligned, upto, tid, j, lane, wm, sm, acc);
+  pf_fc2_loop<K, BOOK, NT>(act_slot, gb, sG, aligned, has_reuse, upto, n, tid, j, lane, wm, sm, acc);
   pf_store_fc2<NT>(acc, sm, sv_p, sg_p, z, ob, hidden, picks, n,
-                   [&](u32 r) { return slot_tok_at(plan, is_sh, r0_sh, rs, r); },
-                   [&](u32 r) { return is_sh ? picks : (u32)plan->slot_pick[rs][r]; },
+                   [&](u32 r) { return slot_tok_at(plan, is_sh, idx, r); },
+                   [&](u32 r) { return is_sh ? picks : (u32)plan->slot_pick[idx][r]; },
                    [&](u32 tok, u32 pk) { return is_sh ? 1.0f : plan->tok_w[tok][pk]; });
 }
 
-#define FC2_PF_PARAMS (const Plan* plan, const u32* act_slot, bytes dbytes, const float* sv_p, const float* sg_p, u16* z, Pf2Smem& sm, bool is_sh, u32 r0_sh, u32 rs, u32 m, u32 ob, u32 upto, u32 hidden, u32 picks, u32 n)
-#define FC2_PF_ARGS plan, act_slot, dbytes, sv_p, sg_p, z, sm, is_sh, r0_sh, rs, m, ob, upto, hidden, picks, n
-template <u32 K, u32 BOOK>
+#define FC2_PF_PARAMS (const Plan* plan, const u32* act_slot, bytes dbytes, const float* sv_p, const float* sg_p, u16* z, Pf2Smem& sm, u32 flags, u32 idx, u32 m, u32 ob, u32 upto, u32 hidden, u32 picks, u32 n)
+#define FC2_PF_ARGS plan, act_slot, dbytes, sv_p, sg_p, z, sm, flags, idx, m, ob, upto, hidden, picks, n
+template <u32 K, u32 BOOK, int SH>
 static __device__ __noinline__ void fc2_pf_hot FC2_PF_PARAMS { DISPATCH_PF_NT(fc2_pf_body, n, FC2_PF_ARGS); }
-DEFINE_COLD(fc2_pf_cold, FC2_PF_PARAMS, (FC2_PF_ARGS), fc2_pf_body<K, BOOK, GLM53_PF1_SLOTS>)
+template <u32 K, u32 BOOK, int SH>
+static __device__ __noinline__ void fc2_pf_cold FC2_PF_PARAMS { fc2_pf_body<K, BOOK, GLM53_PF1_SLOTS, SH>(FC2_PF_ARGS); }
 
 // Prefill down projection writing coalesced weighted fp16 partials.
 extern "C" __global__ __launch_bounds__(256, FC2_PF_MIN_BLOCKS) void glm53_fc2_pf(
@@ -719,14 +745,16 @@ extern "C" __global__ __launch_bounds__(256, FC2_PF_MIN_BLOCKS) void glm53_fc2_p
   bool is_sh = slot < n_sh;
   if (!is_sh && slot - n_sh >= plan->n_slots) return;
   __shared__ Pf2Smem sm;
-  u32 r0_sh = slot * cap, rs = is_sh ? 0u : (slot - n_sh), n, m, upto;
+  u32 r0_sh = slot * cap, rs = is_sh ? 0u : (slot - n_sh), n, m, upto, e = 0u;
   bytes dbytes;
   const float *sv_p, *sg_p;
   if (is_sh) { n = min(rows - r0_sh, cap); m = 0u; upto = shared_ffn >> 7u; dbytes = shared_down; sv_p = shared_down_sv; sg_p = 0; k = shared_k; book = shared_book; }
-  else { u32 e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; upto = chunks; dbytes = down; sv_p = down_sv + (u64)e * hidden; sg_p = signs_out; if (ob == 0u && threadIdx.x == 0u) trellis::note_hit(dbytes, m); }
+  else { e = plan->slot_expert[rs]; n = plan->slot_count[rs]; m = e - first; upto = chunks; dbytes = down; sv_p = down_sv + (u64)e * hidden; sg_p = signs_out; if (ob == 0u && threadIdx.x == 0u) trellis::note_hit(dbytes, m); }
+  u32 flags = (u32)is_sh | ((u32)slot_has_reuse(plan, is_sh, n_sh, rs, e) << 1u);
+  u32 idx = is_sh ? r0_sh : rs;
   const u32* act_slot = reinterpret_cast<const u32*>(act_in) + (u64)slot * chunks * ACT_CHUNK;
   u16* z = reinterpret_cast<u16*>(z_out);
-  DISPATCH_FC(fc2_pf_hot, fc2_pf_cold, is_sh, k, book, FC2_PF_ARGS);
+  DISPATCH_PF(fc2_pf_hot, fc2_pf_cold, is_sh, k, book, FC2_PF_ARGS);
 }
 
 // Each row's fixed-order sum over picks, after output turn.

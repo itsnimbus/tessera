@@ -720,6 +720,9 @@ impl<'a> DualSpeculate<'a> {
             return Err(Error::Rows);
         }
         let width = target.draft_taps()?;
+        if depth.max(dflash.block().saturating_sub(1)) > target.exact_tail_slack() {
+            return Err(Error::Stateful);
+        }
         if width != dflash.tap_width() + mtp.hidden() {
             return Err(Error::Rows);
         }

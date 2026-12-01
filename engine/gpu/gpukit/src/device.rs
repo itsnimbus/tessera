@@ -284,6 +284,11 @@ pub trait Device: Clone + Send + Sync + 'static {
     fn replay(&self, _: &Self::Graph) -> Result<(), Error> {
         Err(Self::error("this device cannot record graphs".into()))
     }
+
+    /// Runs a captured graph with chunked flush limits.
+    fn replay_chunks(&self, graph: &Self::Graph, _chunks: (usize, usize)) -> Result<(), Error> {
+        self.replay(graph)
+    }
 }
 
 type KernelKey = ((usize, usize), (usize, usize), &'static str);

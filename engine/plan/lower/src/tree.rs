@@ -570,7 +570,7 @@ impl<'a> Tree<'a> {
                 return Err(Unsupported::Turned { node: i }.into());
             }
             if let (Op::Weight(w), Some(codes)) = (&n.op, form.codes()) {
-                let parts = tree.turned(*w, (&shape, &extents), share, codes, from);
+                let parts = tree.turned(*w, (&shape, &extents), share, form, codes, from)?;
                 at[i] = Some(parts[0]);
                 turned[i] = Some(parts);
                 continue;

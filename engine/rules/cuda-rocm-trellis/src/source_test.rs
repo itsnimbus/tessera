@@ -13,8 +13,6 @@ fn trellis_entries() {
         "DTR_PRE_DEF(dtr_pre_k4_t16,",
         "DTR_PRE_DEF(dtr_pre_k4_t16s,",
         "DTR_PRE_DEF(dtr_pre_k4_t16r,",
-        "DTR_PGEN_DEF(dtr_pre_gen8,",
-        "DTR_PGEN_DEF(dtr_pre_gen16,",
         "dtr_reduce_epi(",
     ] {
         assert!(prefill_source().contains(entry), "missing {entry}");

@@ -520,9 +520,15 @@ fn knobs_and_prefixes() {
         name: "tile",
         least: 8,
         most: 64,
+        default: Some(16),
     });
     assert!(find_knob("guest_test_k", "tile").is_some());
     let mut k = Knobs::default();
+    let target = tessera_lower::module::Target::NONE;
+    assert_eq!(k.value("guest_test_k", "tile"), 16);
+    assert_eq!(k.value_at("guest_test_k", "tile", &target), 16);
+    assert_eq!(k.get_or("guest_test_k", "tile", || 32), 32);
+    assert_eq!(k.at_or("guest_test_k", "tile", &target, || 32), 32);
     k.parse("guest_test_k:tile=16").unwrap();
     assert_eq!(k.get("guest_test_k", "tile"), Some(16));
     assert!(k.parse("guest_test_k:tile=128").is_err());
@@ -533,6 +539,118 @@ fn knobs_and_prefixes() {
     let base: &'static str = "void f() {}";
     assert!(std::ptr::eq(prefixed("", base), base));
     assert_ne!(prefixed(&def, base), base);
+}
+
+#[test]
+fn scoped_plain_knobs() {
+    use tessera_lower::{Knob, Knobs, register_knob};
+
+    for name in ["k", "only"] {
+        register_knob(Knob {
+            kernel: "scope_test",
+            name,
+            least: 1,
+            most: 64,
+            default: None,
+        });
+    }
+    let mut knobs = Knobs::default();
+    for spec in [
+        "scope_test:k=4",
+        "scope_test:k=8,rows=1..4",
+        "scope_test:k=16,chip=sm_121",
+        "scope_test:k=32,rows=1..4,chip=sm_121",
+        "scope_test:k=2,chip=applegpu_g15s",
+        "scope_test:only=12,rows=0..8",
+        "scope_test:only=24,chip=sm_121",
+    ] {
+        knobs.parse(spec).unwrap();
+    }
+    assert_eq!(
+        (
+            knobs.get("scope_test", "k"),
+            knobs.get("scope_test", "only")
+        ),
+        (Some(4), None)
+    );
+    assert_eq!(knobs.resolved(), vec![("scope_test:k".into(), 4)]);
+    for (rows, chip, want_k, want_only) in [
+        (Some(2), "sm_120", Some(8), Some(12)),
+        (Some(16), "sm_120", Some(4), None),
+        (Some(2), "sm_121", Some(32), Some(24)),
+        (Some(16), "sm_121", Some(16), Some(24)),
+        (Some(2), "applegpu_g15s", Some(2), Some(12)),
+        (None, "sm_120", Some(4), None),
+        (None, "sm_121", Some(16), Some(24)),
+    ] {
+        let s = knobs.for_plan(rows, chip);
+        assert_eq!(
+            (s.get("scope_test", "k"), s.get("scope_test", "only")),
+            (want_k, want_only),
+            "{rows:?} {chip}"
+        );
+    }
+    let scoped = knobs.for_plan(Some(2), "sm_121");
+    assert_eq!(
+        scoped.resolved(),
+        vec![("scope_test:k".into(), 32), ("scope_test:only".into(), 24)]
+    );
+    assert_eq!(
+        knobs.for_plan(Some(16), "sm_120").resolved(),
+        vec![("scope_test:k".into(), 4)]
+    );
+    assert_eq!(knobs, scoped);
+    let raw = serde_json::to_value(&scoped).unwrap();
+    assert_eq!(raw, serde_json::to_value(&knobs).unwrap());
+    assert_eq!(serde_json::from_value::<Knobs>(raw).unwrap(), knobs);
+    let mut later = Knobs::default();
+    later.parse("scope_test:k=6").unwrap();
+    assert_eq!(
+        knobs
+            .then(&later)
+            .for_plan(Some(2), "sm_121")
+            .get("scope_test", "k"),
+        Some(6)
+    );
+    assert_eq!(
+        Knobs::split_flag("k:n=42,rows=1..4,chip=sm_121").unwrap(),
+        ("k", "n", 42)
+    );
+    assert!(Knobs::split_flag("k:n=42,cols=3").is_err());
+}
+
+#[test]
+fn unbound_rank_uniform() {
+    use tessera_lower::{Knob, Knobs, register_knob};
+
+    register_knob(Knob {
+        kernel: "mesh_proto",
+        name: "two_shot",
+        least: 0,
+        most: 1 << 20,
+        default: None,
+    });
+    let mut chip_only = Knobs::default();
+    chip_only
+        .parse("mesh_proto:two_shot=0,chip=sm_121")
+        .unwrap();
+    let pick = |knobs: &Knobs, bytes: usize| {
+        bytes > knobs.get("mesh_proto", "two_shot").unwrap_or(512 << 10)
+    };
+    // Unbound collective reads stay uniform across mixed-chip ranks.
+    let ranks = ["sm_121", "sm_120"];
+    let choices: Vec<bool> = ranks.iter().map(|_| pick(&chip_only, 64 << 10)).collect();
+    assert_eq!(choices, [false, false]);
+    let mut uniform = chip_only.clone();
+    uniform.parse("mesh_proto:two_shot=0").unwrap();
+    let choices: Vec<bool> = ranks.iter().map(|_| pick(&uniform, 64 << 10)).collect();
+    assert_eq!(choices, [true, true]);
+    // Per-plan chip-bound reads still diverge by chip as asked.
+    let per_plan: Vec<bool> = ranks
+        .iter()
+        .map(|chip| pick(&chip_only.for_plan(Some(1), chip), 64 << 10))
+        .collect();
+    assert_eq!(per_plan, [true, false]);
 }
 
 #[test]

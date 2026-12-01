@@ -49,6 +49,7 @@ enum Backing {
 
 /// The header pad in exlr8 files: one request reads it.
 const HEADER_PAD: u64 = 65_536;
+const MAX_REMOTE_HEADER: u64 = 128 << 20;
 
 pub struct File {
     backing: Backing,
@@ -101,23 +102,110 @@ fn half(dtype: &str) -> bool {
     matches!(dtype, "BF16" | "F16")
 }
 
-/// Bytes `start..start + len` of `url`.
-fn fetch(url: &str, start: u64, len: u64, exact: bool) -> Result<Vec<u8>, Error> {
-    let range = format!("bytes={start}-{}", start + len - 1);
+fn ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Parses an HTTP 206 `Content-Range` header.
+fn content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, rest) = raw.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (span, total_str) = rest.trim().split_once('/')?;
+    let (lo, hi) = span.split_once('-')?;
+    let (start, end) = (ascii_u64(lo)?, ascii_u64(hi)?);
+    if start > end {
+        return None;
+    }
+    let total = if total_str == "*" {
+        None
+    } else {
+        let size = ascii_u64(total_str)?;
+        if end >= size {
+            return None;
+        }
+        Some(size)
+    };
+    Some((start, end, total))
+}
+
+struct RemoteChunk {
+    bytes: Vec<u8>,
+    total: Option<u64>,
+}
+
+/// Bytes in `start..start + len`, or `None` on 404.
+fn fetch_opt(url: &str, start: u64, len: u64, exact: bool) -> Result<Option<RemoteChunk>, Error> {
+    if len == 0 {
+        return Ok(Some(RemoteChunk {
+            bytes: Vec::new(),
+            total: None,
+        }));
+    }
     let net = |e: &dyn fmt::Display| Error::Net(format!("{url}: {e}"));
-    let resp = ureq::get(url)
-        .set("Range", &range)
-        .call()
-        .map_err(|e| net(&e))?;
+    let last = start
+        .checked_add(len)
+        .and_then(|end| end.checked_sub(1))
+        .ok_or_else(|| net(&"byte range overflow"))?;
+    let range = format!("bytes={start}-{last}");
+    let resp = match ureq::get(url).set("Range", &range).call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(e) => return Err(net(&e)),
+    };
     if resp.status() != 206 {
         return Err(net(&format_args!("status {} for {range}", resp.status())));
     }
-    let mut bytes = Vec::with_capacity(len as usize);
-    resp.into_reader().take(len).read_to_end(&mut bytes)?;
-    if exact && bytes.len() as u64 != len {
-        return Err(net(&format_args!("{} of {len} bytes", bytes.len())));
+    let raw_cr = resp
+        .header("Content-Range")
+        .ok_or_else(|| net(&format_args!("missing Content-Range for {range}")))?;
+    let (r_start, r_end, total) = content_range(raw_cr)
+        .ok_or_else(|| net(&format_args!("invalid Content-Range {raw_cr}")))?;
+    let want_end = match (exact, total) {
+        (false, Some(size)) if size > start => last.min(size - 1),
+        _ => last,
+    };
+    if r_start != start || r_end != want_end {
+        return Err(net(&format_args!(
+            "wrong Content-Range {raw_cr} for {range}"
+        )));
     }
-    Ok(bytes)
+    let expected = want_end - start + 1;
+    let cap = expected
+        .checked_add(1)
+        .ok_or_else(|| net(&"byte range overflow"))?;
+    if let Some(cl) = resp.header("Content-Length") {
+        let declared = ascii_u64(cl.trim())
+            .ok_or_else(|| net(&format_args!("invalid Content-Length {cl}")))?;
+        if declared != expected {
+            return Err(net(&format_args!(
+                "Content-Length {declared} != {expected} for {range}"
+            )));
+        }
+    }
+    let mut bytes = Vec::with_capacity(expected.min(HEADER_PAD) as usize);
+    resp.into_reader().take(cap).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) < expected {
+        return Err(net(&format_args!(
+            "short byte range: {} of {expected} bytes",
+            bytes.len()
+        )));
+    }
+    if bytes.len() as u64 > expected {
+        return Err(net(&format_args!(
+            "oversized byte range: more than {expected} bytes"
+        )));
+    }
+    Ok(Some(RemoteChunk { bytes, total }))
+}
+
+/// Bytes in `start..start + len` of `url`.
+fn fetch(url: &str, start: u64, len: u64, exact: bool) -> Result<RemoteChunk, Error> {
+    fetch_opt(url, start, len, exact)?.ok_or_else(|| Error::Net(format!("{url}: status 404")))
 }
 
 impl File {
@@ -138,16 +226,55 @@ impl File {
 
     /// A file served over http, one tensor per request.
     pub fn remote(url: &str) -> Result<Self, Error> {
-        let first = fetch(url, 0, HEADER_PAD, false)?;
-        if first.len() < 8 {
-            return Err(format(format_args!("a {}-byte remote header", first.len())));
+        let chunk = fetch(url, 0, HEADER_PAD, false)?;
+        Self::from_remote(url, chunk)
+    }
+
+    /// A remote file, or `None` when the server returns 404.
+    pub(crate) fn remote_opt(url: &str) -> Result<Option<Self>, Error> {
+        let Some(chunk) = fetch_opt(url, 0, HEADER_PAD, false)? else {
+            return Ok(None);
+        };
+        Self::from_remote(url, chunk).map(Some)
+    }
+
+    fn from_remote(url: &str, chunk: RemoteChunk) -> Result<Self, Error> {
+        let RemoteChunk {
+            mut bytes,
+            mut total,
+        } = chunk;
+        if bytes.len() < 8 {
+            return Err(format(format_args!("a {}-byte remote header", bytes.len())));
         }
-        let len = u64::from_le_bytes(first[..8].try_into().expect("8 bytes"));
-        if len + 8 > first.len() as u64 {
-            return Err(format(format_args!("a {len}-byte header past the pad")));
+        let len = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let need = len
+            .checked_add(8)
+            .ok_or_else(|| format("header length overflow"))?;
+        if let Some(size) = total
+            && need > size
+        {
+            return Err(format(format_args!("a {len}-byte header in {size} bytes")));
         }
-        let header = &first[8..8 + len as usize];
-        Self::parse(Backing::Web(url.into()), header, u64::MAX)
+        if len > MAX_REMOTE_HEADER || usize::try_from(need).is_err() {
+            return Err(format(format_args!("remote header too large: {len} bytes")));
+        }
+        if need > bytes.len() as u64 {
+            let have = bytes.len() as u64;
+            let rest = fetch(url, have, need - have, true)?;
+            if let Some(size) = rest.total {
+                if let Some(prev) = total
+                    && prev != size
+                {
+                    return Err(Error::Net(format!(
+                        "{url}: file size changed {prev} != {size}"
+                    )));
+                }
+                total = Some(size);
+            }
+            bytes.extend(rest.bytes);
+        }
+        let size = total.unwrap_or(u64::MAX);
+        Self::parse(Backing::Web(url.into()), &bytes[8..need as usize], size)
     }
 
     fn parse(backing: Backing, header: &[u8], size: u64) -> Result<Self, Error> {
@@ -184,13 +311,18 @@ impl File {
                 disk.read(self.data + start, &mut bytes, Reads::Cached)?;
                 Ok(bytes)
             }
-            Backing::Web(url) => fetch(url, self.data + start, end - start, true),
+            Backing::Web(url) => Ok(fetch(url, self.data + start, end - start, true)?.bytes),
         }
     }
 
     /// A `__metadata__` value.
     pub fn meta(&self, key: &str) -> Option<&str> {
         self.meta.get(key).map(String::as_str)
+    }
+
+    /// Every tensor name in this file, in sorted order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
     }
 
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
@@ -209,6 +341,13 @@ impl File {
         };
         let [start, end] = e.data_offsets;
         Some((disk.path(), self.data + start, end - start))
+    }
+
+    /// File byte range `[start, end)` of `name`.
+    pub(crate) fn data_range(&self, name: &str) -> Option<(u64, u64)> {
+        let e = self.entries.get(name)?;
+        let [start, end] = e.data_offsets;
+        Some((self.data + start, self.data + end))
     }
 
     /// Whether `name` holds two-byte floats, read as their form.
@@ -269,8 +408,8 @@ impl File {
         match &self.backing {
             Backing::Disk(disk) => disk.read(self.data + at, dst, Reads::Cached)?,
             Backing::Web(url) => {
-                let bytes = fetch(url, self.data + at, dst.len() as u64, true)?;
-                dst.copy_from_slice(&bytes);
+                let chunk = fetch(url, self.data + at, dst.len() as u64, true)?;
+                dst.copy_from_slice(&chunk.bytes);
             }
         }
         Ok(())

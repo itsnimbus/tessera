@@ -4,6 +4,7 @@ use tessera_graph::Order;
 use tessera_linear::Dense;
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, Unscaled, group_launch, group_load};
 use tessera_lower::{
     Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, knob,
@@ -30,24 +31,36 @@ const GUESS: f64 = 2.0e-11;
 
 knob!("trellis_metal", "splits", 1, 16);
 knob!("trellis_metal", "split_max_rows", 1, 8);
-knob!("trellis_metal", "split_goal", 1, 128);
-knob!("trellis_metal", "mid_rows", 8, 16);
+knob!("trellis_metal", "split_goal", 1, 1024);
+knob!("trellis_metal", "split_cap", 1, 16);
+knob!("trellis_metal", "mid_rows", 8, 64);
+knob!("trellis_metal", "pf32_max_rows", 16, 2048);
 
-fn split_k(knobs: &Knobs, m: usize, n: usize, k: usize) -> usize {
+knob!("picked_trellis_metal", "group_min_rows", 1, 512);
+knob!("picked_trellis_metal", "pf_min_rows", 1, 2048);
+knob!("picked_trellis_metal", "pf_density", 1, 32);
+knob!("picked_trellis_metal", "pf_bm32_per_expert", 1, 1024);
+
+fn split_k(knobs: &Knobs, target: &Target<'_>, m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
-    let max_rows = knobs.get("trellis_metal", "split_max_rows").unwrap_or(8);
+    let max_rows = knobs
+        .at("trellis_metal", "split_max_rows", target)
+        .unwrap_or(8);
     if m > max_rows || ibs <= 1 {
         return 1;
     }
-    if let Some(s) = knobs.get("trellis_metal", "splits") {
+    if let Some(s) = knobs.at("trellis_metal", "splits", target) {
         let s = s.min(ibs);
         if ibs.is_multiple_of(s) {
             return s;
         }
     }
-    let goal = knobs.get("trellis_metal", "split_goal").unwrap_or(80);
-    let want = goal.div_ceil(n / BLOCK).clamp(1, 8).min(ibs);
-    (1..=ibs.min(8))
+    let goal = knobs
+        .at("trellis_metal", "split_goal", target)
+        .unwrap_or(80);
+    let cap = knobs.at("trellis_metal", "split_cap", target).unwrap_or(8);
+    let want = goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs);
+    (1..=ibs.min(cap))
         .filter(|d| ibs.is_multiple_of(*d))
         .min_by_key(|d| (d.abs_diff(want), *d < want))
         .unwrap_or(1)
@@ -57,12 +70,12 @@ fn fixed(entry: &'static str) -> Source {
     tessera_lower::Source::metal(SOURCE, entry)
 }
 
-fn tile_rows(m: usize, mid_rows: usize) -> usize {
+fn tile_rows(m: usize, mid_rows: usize, pf32_max_rows: usize) -> usize {
     if m <= 8 {
         m
     } else if m <= mid_rows {
         16
-    } else if m <= 32 {
+    } else if m <= pf32_max_rows {
         32
     } else {
         64
@@ -121,7 +134,7 @@ fn entry(t: &TrellisMetal) -> &'static str {
             _ => "tm_gen_pf16",
         };
     }
-    if m <= 32 {
+    if m <= t.pf32_max_rows {
         return match (t.book, t.bits) {
             (0, 2) => "tm_k2_pf32",
             (0, 3) => "tm_k3_pf32",
@@ -143,12 +156,12 @@ fn entry(t: &TrellisMetal) -> &'static str {
     }
 }
 
-fn smem_bytes(m: usize, mid_rows: usize) -> usize {
+fn smem_bytes(m: usize, mid_rows: usize, pf32_max_rows: usize) -> usize {
     if m <= 8 {
         m.min(4) * 128 * 4
     } else if m <= mid_rows {
         PF16_SMEM
-    } else if m <= 32 {
+    } else if m <= pf32_max_rows {
         PF32_SMEM
     } else {
         PF64_SMEM
@@ -159,7 +172,7 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
     let m = t.shape[0];
     Needs {
         lanes: 32,
-        group_bytes: smem_bytes(m, t.mid_rows),
+        group_bytes: smem_bytes(m, t.mid_rows, t.pf32_max_rows),
         group_threads: THREADS,
         tile: m > 8,
         compiler: true,
@@ -186,6 +199,7 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
         self.shape,
         self.splits,
         self.mid_rows,
+        self.pf32_max_rows,
         self.bits,
         self.book,
         self.turned_in,
@@ -199,6 +213,7 @@ struct TrellisMetal {
     shape: [usize; 3],
     splits: usize,
     mid_rows: usize,
+    pf32_max_rows: usize,
     bits: u32,
     book: u32,
     turned_in: bool,
@@ -217,7 +232,7 @@ fn accepts(k: &TrellisMetal, input: usize, form: &dyn Stored) -> bool {
 
 fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     let [m, n, k] = t.shape;
-    let down = m.div_ceil(tile_rows(m, t.mid_rows));
+    let down = m.div_ceil(tile_rows(m, t.mid_rows, t.pf32_max_rows));
     let groups = (n / BLOCK) * t.splits * down;
     let x_bytes = if m <= 8 || t.half_in {
         2 * m * k
@@ -238,7 +253,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
         reads,
         written: (4 * t.splits * m * n) as f64,
         flight: 1024.0,
-        group_bytes: smem_bytes(m, t.mid_rows) as f64,
+        group_bytes: smem_bytes(m, t.mid_rows, t.pf32_max_rows) as f64,
         ..Load::default()
     })
 }
@@ -247,7 +262,7 @@ fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
     let [m, n, k] = t.shape;
     let shape = Shape::Grid {
         across: (n / BLOCK) * t.splits,
-        down: m.div_ceil(tile_rows(m, t.mid_rows)),
+        down: m.div_ceil(tile_rows(m, t.mid_rows, t.pf32_max_rows)),
         threads: THREADS,
     };
     let suh = if t.turned_in {
@@ -548,10 +563,17 @@ fn build_drafts(t: TrellisMetal, x: T, w: T, suh: Option<T>, svh: Option<T>) -> 
     vec![Draft::new(t, reads, m * n)]
 }
 
-fn drafts(d: &Dense, knobs: &Knobs) -> Vec<Draft> {
+fn drafts(d: &Dense, knobs: &Knobs, chip: &str) -> Vec<Draft> {
     let [m, n, k] = [d.m, d.n, d.k];
-    let splits = split_k(knobs, m, n, k);
-    let mid_rows = knobs.get("trellis_metal", "mid_rows").unwrap_or(16);
+    let target = Target {
+        rows: m as u64,
+        chip,
+    };
+    let splits = split_k(knobs, &target, m, n, k);
+    let mid_rows = knobs.at("trellis_metal", "mid_rows", &target).unwrap_or(16);
+    let pf32_max_rows = knobs
+        .at("trellis_metal", "pf32_max_rows", &target)
+        .unwrap_or(32);
     let (suh, svh) = match d.turn {
         Some([u, v]) => (Some(u), Some(v)),
         None => (None, None),
@@ -560,6 +582,7 @@ fn drafts(d: &Dense, knobs: &Knobs) -> Vec<Draft> {
         shape: [m, n, k],
         splits,
         mid_rows,
+        pf32_max_rows,
         bits: d.bits,
         book: d.book,
         turned_in: suh.is_some(),
@@ -607,12 +630,24 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
     if tree.elements(suh) != k || tree.node(suh).form.name() != "f32" {
         return Some(Err("rotation scale mismatch".into()));
     }
-    let splits = split_k(&tree.knobs, m, n, k);
-    let mid_rows = tree.knobs.get("trellis_metal", "mid_rows").unwrap_or(16);
+    let target = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let splits = split_k(&tree.knobs, &target, m, n, k);
+    let mid_rows = tree
+        .knobs
+        .at("trellis_metal", "mid_rows", &target)
+        .unwrap_or(16);
+    let pf32_max_rows = tree
+        .knobs
+        .at("trellis_metal", "pf32_max_rows", &target)
+        .unwrap_or(32);
     let kernel = TrellisMetal {
         shape: [m, n, k],
         splits,
         mid_rows,
+        pf32_max_rows,
         bits,
         book,
         turned_in: true,
@@ -626,7 +661,7 @@ fn eval_unscaled_rotated(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String
 
 fn eval_metal(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(res) = Dense::find(tree, at, BLOCK) {
-        return Some(res.map(|d| drafts(&d, &tree.knobs)));
+        return Some(res.map(|d| drafts(&d, &tree.knobs, &tree.chip)));
     }
     eval_unscaled_rotated(tree, at)
 }
@@ -672,7 +707,7 @@ struct PickedTrellisMetal {
 }
 
 fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
-    if p.bits == 0 && p.book == 2 && p.site.turned {
+    if p.book == 2 && p.site.turned {
         "tm_pickmix_pmcgx_t"
     } else {
         "tm_picked_gen"
@@ -789,7 +824,7 @@ fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) 
 }
 
 fn picked_pf_fast(p: &PickedTrellisPfMetal) -> bool {
-    p.bits == 0 && p.book == 2 && p.site.turned
+    p.book == 2 && p.site.turned
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
@@ -897,11 +932,31 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let name = site.form.name();
     let mixed = parse_mix_form(name).map(|book| (0, book));
     let (bits, book) = parse_form(name).or(mixed)?;
-    if site.count <= MAX_GROUP_EXPERTS && site.rows >= 16 {
-        let prefill = site.rows >= 64 && site.rows >= site.count * 2;
+    let target = Target {
+        rows: site.rows as u64,
+        chip: &tree.chip,
+    };
+    let group_min = tree
+        .knobs
+        .at("picked_trellis_metal", "group_min_rows", &target)
+        .unwrap_or(16);
+    if site.count <= MAX_GROUP_EXPERTS && site.rows >= group_min {
+        let pf_min = tree
+            .knobs
+            .at("picked_trellis_metal", "pf_min_rows", &target)
+            .unwrap_or(64);
+        let pf_density = tree
+            .knobs
+            .at("picked_trellis_metal", "pf_density", &target)
+            .unwrap_or(2);
+        let bm32_per = tree
+            .knobs
+            .at("picked_trellis_metal", "pf_bm32_per_expert", &target)
+            .unwrap_or(16);
+        let prefill = site.rows >= pf_min && site.rows >= site.count.saturating_mul(pf_density);
         let bm = if !prefill {
             GRP_BM
-        } else if site.rows > site.count * 16 {
+        } else if site.rows > site.count.saturating_mul(bm32_per) {
             32
         } else {
             16

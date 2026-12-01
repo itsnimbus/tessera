@@ -312,6 +312,7 @@ impl Module {
                 name: leak(k.name),
                 least: k.least,
                 most: k.most,
+                default: k.default,
             });
         }
         let mut kernels = Vec::with_capacity(manifest.kernels.len());

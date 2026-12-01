@@ -4,15 +4,23 @@ use tessera_attention::indexer::{Sizes, find_site};
 use tessera_codegen::kept::Layout;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
 
 const THREADS: usize = 128;
+const TINY_KEYS: usize = 2048;
+const SMALL_ROWS: usize = 4;
 const SOURCE: &str = concat!(
     include_str!("kv.metal"),
     include_str!("indexer_metal.metal")
 );
 /// Low default guess so Metal prefers native MMA indexer scoring.
 const GUESS: f64 = 1.0e-12;
+
+// Capped at IDX_MAX_TILE = 256 to match acc_s in indexer_metal.metal.
+tessera_lower::knob!("indexer_metal", "tile_keys", 32, 256);
+tessera_lower::knob!("indexer_metal", "tiny_keys", 128, 8192);
+tessera_lower::knob!("indexer_metal", "small_rows", 1, 32);
 
 pub(crate) fn plain_fmt(form: &dyn Stored) -> Option<usize> {
     match form.name() {
@@ -66,10 +74,25 @@ fn pick_entry(dim: usize, k_form: &dyn Stored) -> Option<(&'static str, usize)> 
     None
 }
 
-fn tile_keys(s: &Sizes) -> usize {
-    if s.rows == 1 && s.out_keys() <= 2048 {
+fn tile_keys(s: &Sizes, tree: &Tree) -> usize {
+    let target = Target {
+        rows: s.rows as u64,
+        chip: &tree.chip,
+    };
+    if let Some(forced) = tree.knobs.at("indexer_metal", "tile_keys", &target) {
+        return forced;
+    }
+    let tiny_keys = tree
+        .knobs
+        .at("indexer_metal", "tiny_keys", &target)
+        .unwrap_or(TINY_KEYS);
+    let small_rows = tree
+        .knobs
+        .at("indexer_metal", "small_rows", &target)
+        .unwrap_or(SMALL_ROWS);
+    if s.rows == 1 && s.out_keys() <= tiny_keys {
         64
-    } else if s.rows <= 4 {
+    } else if s.rows <= small_rows {
         128
     } else {
         256
@@ -79,7 +102,15 @@ fn tile_keys(s: &Sizes) -> usize {
 /// Proposes the Metal MMA indexer draft when the site fits.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = find_site(tree, at)?;
-    fits(&sizes).then(|| vec![Draft::new(IndexerMetal(sizes), reads, sizes.out_len())])
+    if !fits(&sizes) {
+        return None;
+    }
+    let tile = tile_keys(&sizes, tree);
+    Some(vec![Draft::new(
+        IndexerMetal { sizes, tile },
+        reads,
+        sizes.out_len(),
+    )])
 }
 
 tessera_lower::rule!(
@@ -107,17 +138,20 @@ fn fits(s: &Sizes) -> bool {
 #[launch(
     name = "indexer_metal",
     order = Order::PerConfig,
-    sizes = [self.0.rows, self.0.out_keys(), self.0.heads, self.0.dim],
-    work = self.0.out_len() * self.0.heads * self.0.dim,
+    sizes = [self.sizes.rows, self.sizes.out_keys(), self.sizes.heads, self.sizes.dim],
+    work = self.sizes.out_len() * self.sizes.heads * self.sizes.dim,
     guess = GUESS,
-    needs = metal_needs(&self.0),
+    needs = metal_needs(&self.sizes),
     accepts = metal_accepts,
     emits = metal_emits,
-    source = metal_source(&self.0),
+    source = metal_source(&self.sizes),
     launches = metal_launches,
     load = metal_load,
 )]
-struct IndexerMetal(Sizes);
+struct IndexerMetal {
+    sizes: Sizes,
+    tile: usize,
+}
 
 fn metal_needs(s: &Sizes) -> Needs {
     let (_, smem) = pick_entry(s.dim, s.k_form).expect("verified entry");
@@ -125,11 +159,11 @@ fn metal_needs(s: &Sizes) -> Needs {
 }
 
 fn metal_accepts(k: &IndexerMetal, input: usize, form: &dyn Stored) -> bool {
-    k.0.accepts(input, form)
+    k.sizes.accepts(input, form)
 }
 
 fn metal_emits(k: &IndexerMetal, form: &dyn Stored) -> bool {
-    k.0.emits(form)
+    k.sizes.emits(form)
 }
 
 fn metal_source(s: &Sizes) -> Source {
@@ -138,8 +172,8 @@ fn metal_source(s: &Sizes) -> Source {
 }
 
 fn metal_load(k: &IndexerMetal, _: usize) -> Option<Load> {
-    let s = &k.0;
-    let tk = tile_keys(s);
+    let s = &k.sizes;
+    let tk = k.tile;
     let blocks_x = s.out_keys().div_ceil(tk);
     let q_bytes = s.q_form.bytes(s.rows * s.heads * s.dim) as f64;
     let k_bytes = s.k_form.bytes(s.rows * s.out_keys() * s.dim) as f64;
@@ -156,8 +190,8 @@ fn metal_load(k: &IndexerMetal, _: usize) -> Option<Load> {
 }
 
 fn metal_launches(k: &IndexerMetal, step: &Step) -> Vec<Launch> {
-    let s = &k.0;
-    let tk = tile_keys(s);
+    let s = &k.sizes;
+    let tk = k.tile;
     let (kept_mode, kept_param, page_shift, page_mask) = if s.ragged {
         kept_params(s.kept, s.context).expect("verified layout")
     } else {

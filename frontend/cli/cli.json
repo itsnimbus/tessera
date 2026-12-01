@@ -391,6 +391,7 @@
   "env": [
     "CUDA_HOME",
     "CUDA_PATH",
+    "DISPRAM_SOCKET",
     "HF_HOME",
     "HF_HUB_CACHE",
     "HF_TOKEN",

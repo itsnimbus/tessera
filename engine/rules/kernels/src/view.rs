@@ -7,7 +7,10 @@ use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::kernels::Join;
 use tessera_lower::{Arg, Draft, Extent, Home, Kernel, Launch, Shape, Source, Step, T, Term, Tree};
 
-/// One thread per output, quad, or 4-element coalesced tile.
+tessera_lower::knob!("view", "contiguous_tile", 64, 256);
+tessera_lower::knob!("view", "dispatch_min_inner", 32, 512);
+
+/// Copies scalar, vectorized, or tiled views.
 #[kernel]
 fn strided(
     #[form(in_form)] x: Buf<Dyn>,
@@ -24,7 +27,7 @@ fn strided(
     #[build] in_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
     #[build] wide: bool,
-    #[build] tiled: bool,
+    #[build] tile: u32,
 ) {
     if wide {
         if gid() >= len / 4 {
@@ -39,8 +42,8 @@ fn strided(
         let v = x.load4(at as u64);
         out.store4((gid() * 4) as u64, F32x4::new(v.x, v.y, v.z, v.w));
     } else {
-        if tiled {
-            let tiles = (inner + 127) / 128;
+        if tile != 0 {
+            let tiles = (inner + tile - 1) / tile;
             let rows = len / inner;
             let warp = gid() / 32;
             if warp >= rows * tiles {
@@ -54,7 +57,16 @@ fn strided(
             let o = row / (mid * upper);
             let src = start + o * outer_step + u * upper_step + m * mid_step;
             let dst = row * inner;
-            let i0 = tx * 128 + lane;
+            let i0 = tx * tile + lane;
+            if tile != 128 {
+                for part in (0..tile / 32).unroll(tile / 32) {
+                    let i = i0 + part * 32;
+                    if i < inner {
+                        out[(dst + i) as u64] = x[(src + i) as u64];
+                    }
+                }
+                return;
+            }
             if i0 + 96 < inner {
                 let v0 = x[(src + i0) as u64];
                 let v1 = x[(src + i0 + 32) as u64];
@@ -95,7 +107,7 @@ fn strided(
 /// A view as four nested axes over its input.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    strided(self.in_form, self.out_form, self.wide, self.tiled),
+    strided(self.in_form, self.out_form, self.wide, self.tile),
     threads = strided_threads(self),
     accepts = strided_accepts,
     emits = strided_emits,
@@ -114,14 +126,14 @@ pub(crate) struct Strided {
     pub in_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
     pub wide: bool,
-    pub tiled: bool,
+    pub tile: u32,
 }
 
 fn strided_threads(k: &Strided) -> usize {
     if k.wide {
         k.len / 4
-    } else if k.tiled {
-        (k.len / k.inner) * k.inner.div_ceil(128) * 32
+    } else if k.tile != 0 {
+        (k.len / k.inner) * k.inner.div_ceil(k.tile as usize) * 32
     } else {
         k.len
     }
@@ -138,8 +150,12 @@ fn strided_emits(k: &Strided, form: &dyn Stored) -> bool {
 fn strided_source(k: &Strided) -> Source {
     let suffix = if k.wide {
         "_x4"
-    } else if k.tiled {
-        "_t4"
+    } else if k.tile != 0 {
+        match k.tile {
+            64 => "_t2",
+            256 => "_t8",
+            _ => "_t4",
+        }
     } else {
         ""
     };
@@ -147,7 +163,7 @@ fn strided_source(k: &Strided) -> Source {
         ("f32", "f32") => format!("plan_strided{suffix}"),
         (a, b) => format!("plan_strided{suffix}_{a}_{b}"),
     };
-    Source::named(strided_ir(k.in_form, k.out_form, k.wide, k.tiled), entry)
+    Source::named(strided_ir(k.in_form, k.out_form, k.wide, k.tile), entry)
 }
 
 /// Output axes as `(size, input step)`, neighbours merged.
@@ -188,6 +204,7 @@ fn float_form(f: &dyn Stored) -> bool {
 
 /// Up to four runs as a kernel, outer runs first.
 fn nested(
+    tree: &Tree,
     runs: &[(usize, usize)],
     len: usize,
     start: usize,
@@ -216,7 +233,22 @@ fn nested(
         && mid_step.is_multiple_of(4)
         && upper_step.is_multiple_of(4)
         && outer_step.is_multiple_of(4);
-    let tiled = !wide && inner_step == 1 && (128..=u32::MAX as usize - 256).contains(&inner);
+    let target = tessera_lower::module::Target {
+        rows: (len / inner.max(1)) as u64,
+        chip: &tree.chip,
+    };
+    let knob = |name| tree.knobs.at("view", name, &target).unwrap_or(128);
+    let tile = if !wide
+        && inner_step == 1
+        && (knob("dispatch_min_inner")..=u32::MAX as usize - 256).contains(&inner)
+    {
+        match knob("contiguous_tile") {
+            t @ (64 | 256) => t,
+            _ => 128,
+        }
+    } else {
+        0
+    };
     Some(Strided {
         len,
         upper,
@@ -230,7 +262,7 @@ fn nested(
         in_form,
         out_form,
         wide,
-        tiled,
+        tile: tile as u32,
     })
 }
 
@@ -250,17 +282,17 @@ fn strides(
             let start = tree.eval(start)? as usize;
             let mid = len / product(&shape[..a]) / inner;
             let runs = [(product(&shape[..a]), shape[a] * inner), (mid * inner, 1)];
-            nested(&runs, len, start * inner, forms.0, forms.1)
+            nested(tree, &runs, len, start * inner, forms.0, forms.1)
         }
         View::Expand { axis, .. } => {
             let inner = product(&shape[at(*axis) + 1..]);
             let mid = len / product(&shape[..at(*axis)]) / inner;
             let runs = [(product(&shape[..at(*axis)]), inner), (mid, 0), (inner, 1)];
-            nested(&runs, len, 0, forms.0, forms.1)
+            nested(tree, &runs, len, 0, forms.0, forms.1)
         }
         View::Permute(order) => {
             let steps = dense_steps(shape);
-            nested(&runs(order, shape, &steps), len, 0, forms.0, forms.1)
+            nested(tree, &runs(order, shape, &steps), len, 0, forms.0, forms.1)
         }
         View::Reshape(_) | View::Concat => None,
     }
@@ -580,6 +612,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let start = off as usize * steps[*axis as usize];
             let p_form = plain(tree.node(parent).form);
             if let Some(kernel) = nested(
+                tree,
                 &runs(order, &tree.node(x).shape, &steps),
                 len,
                 start,

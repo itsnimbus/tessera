@@ -177,7 +177,7 @@ fn codes_match_decode() {
             let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
             let mut device = Device::guess(&settings).pinned(Pins::all(form));
             // With no memory to widen into, host plans read codes.
-            device.platform.memory = 0;
+            device.platform.host_memory = 0;
             if fused {
                 device = device.favoring("turned");
             }
@@ -404,4 +404,47 @@ fn linear_selection_knobs() {
         l_base.steps[0].kernel.identity(),
         l_ahead.steps[0].kernel.identity()
     );
+}
+
+#[test]
+fn qualified_linear_knobs() {
+    let g = linear(64, 64);
+    let mut base_dev = Device::guess(&host()).favoring("tiled");
+    base_dev.platform.arch = "sm_121".into();
+    let mut unqual = base_dev.clone();
+    unqual.knobs.parse("tiled:band=16").unwrap();
+    let mut qual = base_dev.clone();
+    qual.knobs
+        .parse("tiled:band=16,rows=1..4,chip=sm_121")
+        .unwrap();
+
+    let id = |dev: &Device, rows: u64, chip: &str| {
+        let mut d = dev.clone();
+        d.platform.arch = chip.into();
+        lower(&g, 0, &[(Rows, rows)], &d).unwrap().steps[0]
+            .kernel
+            .identity()
+    };
+    let want_on = id(&unqual, 4, "sm_121");
+    let want_off_4 = id(&base_dev, 4, "sm_121");
+    let want_off_8 = id(&base_dev, 8, "sm_121");
+    assert_ne!(want_on, want_off_4);
+    assert_eq!(id(&qual, 4, "sm_121"), want_on);
+    assert_eq!(id(&qual, 4, "sm_120"), want_off_4);
+    assert_eq!(id(&qual, 8, "sm_121"), want_off_8);
+
+    let g_thin = linear(8, 32);
+    let mut lanes_dev = Device::guess(&host()).favoring("lanes");
+    lanes_dev
+        .knobs
+        .parse("lanes:max_rows=2,chip=sm_121")
+        .unwrap();
+    let mut on_121 = lanes_dev.clone();
+    on_121.platform.arch = "sm_121".into();
+    let mut on_120 = lanes_dev;
+    on_120.platform.arch = "sm_120".into();
+    let p_121 = lower(&g_thin, 0, &[(Rows, 4)], &on_121).unwrap();
+    let p_120 = lower(&g_thin, 0, &[(Rows, 4)], &on_120).unwrap();
+    assert!(p_121.steps.iter().all(|s| s.kernel.name() != "lanes"));
+    assert!(p_120.steps.iter().any(|s| s.kernel.name() == "lanes"));
 }

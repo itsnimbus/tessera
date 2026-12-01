@@ -4,8 +4,8 @@ use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, ZoneKind,
-    sites, small,
+    Arg, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Source, Step,
+    T, Tree, ZoneKind, sites, small,
 };
 
 /// Compressed group pooling for whole-sequence and ragged modes.
@@ -17,11 +17,13 @@ fn pool_groups<const RAGGED: bool>(
     kn: Buf<F32>,
     slots: Buf<U32>,
     positions: Buf<U32>,
-    mut raw: BufMut<F32>,
+    raw_in: Buf<F32>,
+    mut raw_out: BufMut<F32>,
     #[form(g_form)] mut grp: BufMut<Dyn>,
     seqs: u32,
     rows: u32,
     max_groups: u32,
+    copy_raw: u32,
     #[build] ratio: u32,
     #[build] dim: u32,
     #[build] rope: u32,
@@ -37,7 +39,13 @@ fn pool_groups<const RAGGED: bool>(
     let start = dim - rope;
     let iters = if RAGGED { rows } else { 1u32 };
     let row_w = dim / ratio;
-    let raw_slot = idx as u64 * (ratio * 2 * dim) as u64;
+    let raw_elems = ratio * 2 * dim;
+    let raw_slot = idx as u64 * raw_elems as u64;
+    if RAGGED && copy_raw != 0 {
+        for i in 0..raw_elems {
+            raw_out[raw_slot + i as u64] = raw_in[raw_slot + i as u64];
+        }
+    }
     for r in 0..iters {
         let mut fire = !RAGGED;
         let mut g = if RAGGED { 0u32 } else { idx % max_groups };
@@ -48,8 +56,8 @@ fn pool_groups<const RAGGED: bool>(
             let rbase = raw_slot + (sub * 2 * dim) as u64;
             let src = r as u64 * dim as u64;
             for d in 0..dim {
-                raw[rbase + d as u64] = kv[src + d as u64];
-                raw[rbase + (dim + d) as u64] = kg[src + d as u64];
+                raw_out[rbase + d as u64] = kv[src + d as u64];
+                raw_out[rbase + (dim + d) as u64] = kg[src + d as u64];
             }
             g = p / ratio;
             if sub + 1 == ratio && g < max_groups {
@@ -64,7 +72,7 @@ fn pool_groups<const RAGGED: bool>(
                 let mut mg = -1.0e38f32;
                 for k in 0..ratio {
                     let v = if RAGGED {
-                        raw[raw_slot + (k * 2 * dim + dim + d) as u64]
+                        raw_out[raw_slot + (k * 2 * dim + dim + d) as u64]
                     } else {
                         kg[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
                     } + ape[(k * dim + d) as u64];
@@ -76,12 +84,12 @@ fn pool_groups<const RAGGED: bool>(
                 let mut acc = 0.0f32;
                 for k in 0..ratio {
                     let gk = if RAGGED {
-                        raw[raw_slot + (k * 2 * dim + dim + d) as u64]
+                        raw_out[raw_slot + (k * 2 * dim + dim + d) as u64]
                     } else {
                         kg[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
                     };
                     let vk = if RAGGED {
-                        raw[raw_slot + (k * 2 * dim + d) as u64]
+                        raw_out[raw_slot + (k * 2 * dim + d) as u64]
                     } else {
                         kv[(s * rows + g * ratio + k) as u64 * dim as u64 + d as u64]
                     };
@@ -231,14 +239,16 @@ fn pick_rows<const RAGGED: bool>(
     emits = pool_emits,
     source = pool_source(self),
     launches = pool_launches,
+    commit = pool_commit,
     shape = Shape::Line(1),
     load = pool_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.ratio, self.dim, self.rope), (self.kept.name(), self.g_form.name()))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.g_form.name()))),
     unproven,
 )]
 struct PoolStep {
     zone: ZoneKind,
     ragged: bool,
+    keeping: Keeping,
     seqs: usize,
     rows: Extent,
     context: usize,
@@ -271,10 +281,14 @@ fn pool_emits(_: &PoolStep, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
+fn pool_commit(k: &PoolStep) -> Option<KernelRef> {
+    k.keeping.twin(|keeping| PoolStep { keeping, ..*k })
+}
+
 fn pool_accepts(k: &PoolStep, input: usize, form: &dyn Stored) -> bool {
     match input {
         4 | 5 => form.name() == "u32",
-        7 => form.name() == k.g_form.name(),
+        6 => form.name() == k.g_form.name(),
         _ => form.name() == "f32",
     }
 }
@@ -319,18 +333,24 @@ fn pool_launches(k: &PoolStep, step: &Step) -> Vec<Launch> {
         step.read(3),
         step.read(4),
         step.read(5),
-        if k.ragged { step.read(6) } else { step.out() },
         if k.ragged { step.read(7) } else { step.out() },
+        if k.ragged {
+            k.keeping.keep(step)
+        } else {
+            step.out()
+        },
+        if k.ragged { step.read(6) } else { step.out() },
     ];
     args.extend(step.kept_for(k.kept, true));
     args.extend([
         Arg::count(k.seqs),
         if k.ragged {
-            Arg::size(k.rows)
+            Arg::size(k.keeping.rows(k.rows))
         } else {
             Arg::count(k.context)
         },
         Arg::count(max_groups),
+        Arg::count(usize::from(k.ragged && k.keeping == Keeping::Peeks)),
         Arg::value(&k.eps),
         Arg::value(&k.theta),
     ]);
@@ -557,9 +577,15 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let max_groups = (context / ratio).max(1);
     let scores_len = total_rows.most() * max_groups;
+    let keeping = if ragged {
+        tree.keeping()
+    } else {
+        Keeping::Stores
+    };
     let pool = PoolStep {
         zone,
         ragged,
+        keeping,
         seqs: site.seqs,
         rows: site.rows,
         context,
@@ -597,8 +623,8 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
             pool_reads.extend([
                 Read::Node(slots),
                 Read::Node(site.positions),
-                Read::Kept(rk),
                 Read::Kept(gk),
+                Read::Kept(rk),
             ]);
             let d0 = Draft::new(pool, pool_reads, scores_len);
             let d1 = Draft::new(

@@ -7,20 +7,17 @@ use tessera_lower::{Backend, GUESS};
 /// The split is tuned for Metal's many small cores.
 const LACKS: &[Backend] = Backend::Metal.others();
 
-/// More rows go to the tiled kernel.
-const MAX_ROWS: usize = 16;
-
-/// Fewer keys leave each group too little work.
-const MIN_KEYS: usize = 256;
-
-/// Groups sharing one query row and head.
-const SPLITS: u32 = 16;
-
-/// SIMD groups in each of those groups.
-const PART_WARPS: u32 = 4;
-
-knob!("listed_split", "splits", 2, 64);
-knob!("listed_split", "warps", 4, 8);
+tessera_lower::knob_table! {
+    kernel "listed_split";
+    // More rows go to the tiled kernel.
+    row_cap = 16, knob 2..=128;
+    // Fewer keys leave each group too little work.
+    min_keys = 256, knob 32..=4096;
+    // Groups sharing one query row and head.
+    splits = 16, knob 2..=64;
+    // SIMD groups in each of those groups.
+    warps = 4, knob 4..=8;
+}
 
 /// The fused kernel's cost curve, whole or split.
 pub(super) fn name(splits: u32) -> &'static str {
@@ -195,16 +192,16 @@ fn merge_launches(k: &ListedMerge, step: &Step) -> Vec<Launch> {
 }
 
 /// Checks the rows, keys, forms and head width.
-fn check(s: &Sizes, lanes: usize) -> Result<(), String> {
+fn check(s: &Sizes, lanes: usize, max_rows: usize, min_keys: usize) -> Result<(), String> {
     if s.from_list {
         return Err("needs every key, not a list".into());
     }
     let rows = s.lists() / s.heads;
-    if rows >= MAX_ROWS {
-        return Err(format!("{rows} rows are not fewer than {MAX_ROWS}"));
+    if rows >= max_rows {
+        return Err(format!("{rows} rows are not fewer than {max_rows}"));
     }
-    if s.keys.most() < MIN_KEYS {
-        return Err(format!("{} keys are under {MIN_KEYS}", s.keys.most()));
+    if s.keys.most() < min_keys {
+        return Err(format!("{} keys are under {min_keys}", s.keys.most()));
     }
     let forms = [s.q_form, s.k_form, s.v_form, s.out_form];
     if forms.iter().any(|f| f.name() != F32_FORM.name()) {
@@ -216,13 +213,14 @@ fn check(s: &Sizes, lanes: usize) -> Result<(), String> {
 /// Parts of each list in their own groups, then merged.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = site(tree, at)?;
-    check(&sizes, tree.lanes).ok()?;
-    let knob = |name, or: u32| {
-        tree.knobs
-            .get("listed_split", name)
-            .map_or(or, |v| v as u32)
+    let target = tessera_lower::module::Target {
+        rows: (sizes.lists() / sizes.heads) as u64,
+        chip: &tree.chip,
     };
-    let (splits, warps) = (knob("splits", SPLITS), knob("warps", PART_WARPS));
+    let tune = Tune::at(&tree.knobs, target);
+    check(&sizes, tree.lanes, tune.row_cap(), tune.min_keys()).ok()?;
+    let splits = tune.splits() as u32;
+    let warps = tune.warps() as u32;
     let parts = sizes.lists() * splits as usize * (sizes.width + 2);
     let merge = [Read::Draft(0), Read::Node(reads[6])];
     Some(vec![

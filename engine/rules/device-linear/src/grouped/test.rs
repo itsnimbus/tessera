@@ -7,7 +7,7 @@ use tessera_graph::{
     Select, Stage, TensorType, Weight,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Pins, Source, Tree, Wants};
+use tessera_lower::{Backend, Device, Knobs, Pins, Source, Tree, Wants};
 use tessera_testkit::Noise;
 
 fn triu_tiles(dim: usize) -> usize {
@@ -27,8 +27,12 @@ fn calib_cuda_entries() {
         "calib_syrk_f32(",
         "pbf16_gemm_bf16_bf16",
         "pbf16_gemm_bf16_f32",
+        "pbf16_gemm_bm64_bf16_bf16",
+        "pbf16_gemm_bm64_bf16_f32",
         "pbf16_gu_bf16_bf16",
         "pbf16_gu_bf16_f32",
+        "pbf16_gu_bm64_bf16_bf16",
+        "pbf16_gu_bm64_bf16_f32",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -230,5 +234,110 @@ fn picked_bf16_selection() {
             panic!("fixed cuda source");
         };
         assert_eq!(entry, want_entry);
+    }
+}
+
+fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
+    let pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let dev = Device::default().pinned(pins);
+    let parts = dev.division();
+    let mut tree = Tree::upto(
+        g,
+        0,
+        Wants::ALL,
+        &[(Rows, rows)],
+        &[],
+        &dev.pins,
+        dev.kept,
+        &parts,
+        0,
+    )
+    .expect("tree builds");
+    tree.chip = chip.into();
+    let mut knobs = Knobs::default();
+    for spec in specs {
+        knobs.parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
+    }
+    tree.knobs = knobs;
+    tree
+}
+
+fn fixed_source(draft: &tessera_lower::Draft) -> (&'static str, &'static str) {
+    let Source::Fixed { text, entry, .. } = draft.kernel.source() else {
+        panic!("fixed cuda source");
+    };
+    (text[Backend::Cuda], entry)
+}
+
+#[test]
+fn picked_bf16_knobs() {
+    let plain = moe_graph(false);
+    let fused = moe_graph(true);
+    // Scope `rows=` resolves against plan rows (16).
+    let miss = build_tree(
+        &plain,
+        16,
+        "sm_120",
+        &["picked_bf16:min_rows_per_expert=1,rows=65..256"],
+    );
+    assert!(propose_picked_bf16(&miss, miss.outputs[0].0).is_some());
+    let gated = build_tree(
+        &plain,
+        16,
+        "sm_120",
+        &["picked_bf16:min_rows_per_expert=1,rows=1..64,chip=sm_120"],
+    );
+    assert!(propose_picked_bf16(&gated, gated.outputs[0].0).is_none());
+
+    // Density BM threshold and explicit BM with scoped qualifiers.
+    for (g, specs, want_entry, want_smem) in [
+        (&plain, &[][..], "pbf16_gemm_bf16_bf16", 41_472),
+        (
+            &plain,
+            &["picked_bf16:bm128_rows_per_expert=1,rows=16..16,chip=sm_120"][..],
+            "pbf16_gemm_bm64_bf16_bf16",
+            30_976,
+        ),
+        (
+            &fused,
+            &["picked_bf16:bm=64,chip=sm_120"][..],
+            "pbf16_gu_bm64_bf16_bf16",
+            30_976,
+        ),
+        (
+            &fused,
+            &["picked_bf16:bm=64,chip=sm_90"][..],
+            "pbf16_gu_bf16_bf16",
+            41_472,
+        ),
+    ] {
+        let tree = build_tree(g, 16, "sm_120", specs);
+        let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches");
+        assert_eq!(fixed_source(&drafts[3]).1, want_entry);
+        assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
+    }
+
+    // Sort and GEMM occupancy defines respect scope qualifiers.
+    let defs = [
+        "picked_bf16:hist_min_blocks=3,rows=16..16,chip=sm_120",
+        "picked_bf16:prefix_min_blocks=2,rows=16..16,chip=sm_120",
+        "picked_bf16:scatter_min_blocks=6,rows=16..16,chip=sm_120",
+        "picked_bf16:min_blocks=3,rows=16..16,chip=sm_120",
+        "picked_bf16:group_m=4,rows=16..16,chip=sm_120",
+    ];
+    let hit = build_tree(&plain, 16, "sm_120", &defs);
+    let h = propose_picked_bf16(&hit, hit.outputs[0].0).expect("hit");
+    assert!(fixed_source(&h[0]).0.contains("PBF16_HIST_MIN_BLOCKS 3"));
+    assert!(fixed_source(&h[1]).0.contains("PBF16_PREFIX_MIN_BLOCKS 2"));
+    assert!(fixed_source(&h[2]).0.contains("PBF16_SCATTER_MIN_BLOCKS 6"));
+    assert!(fixed_source(&h[3]).0.contains("PBF16_MIN_BLOCKS 3"));
+    assert!(fixed_source(&h[3]).0.contains("PBF16_GM 4"));
+
+    let other = build_tree(&plain, 16, "sm_90", &defs);
+    let o = propose_picked_bf16(&other, other.outputs[0].0).expect("other");
+    for d in &o {
+        assert!(std::ptr::eq(fixed_source(d).0, cuda_source()));
     }
 }

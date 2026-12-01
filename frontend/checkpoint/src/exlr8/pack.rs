@@ -1,6 +1,7 @@
 //! Parallel packing helpers for exlr8 block and fp8-row matrices.
 
 use super::format::coded;
+use super::qheal::View;
 use crate::file::{Error, File};
 use crate::offer::narrow;
 use std::path::Path;
@@ -67,7 +68,7 @@ pub(crate) fn pack_blocks(
 
 /// Rows `first..first + count` of an fp8-row matrix, as bf16.
 pub(crate) fn fp8_row_bf16(
-    f: &File,
+    f: View<'_>,
     name: &str,
     out_total: usize,
     inp: usize,
@@ -126,7 +127,7 @@ pub(crate) fn fp8_row_bf16(
 
 /// Packs a rotated trellis matrix in one allocation.
 pub(crate) fn pack_turned(
-    f: &File,
+    f: View<'_>,
     name: &str,
     out_total: usize,
     inp: usize,

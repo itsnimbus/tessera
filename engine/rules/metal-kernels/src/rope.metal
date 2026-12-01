@@ -1,4 +1,4 @@
-// Single-launch in-place Metal RoPE with register-held trig.
+// Single-launch in-place RoPE with register-held trig.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -80,15 +80,15 @@ static inline void rope_body(
     uint pairs = width >> 1u;
     float pos_f = float(pos_buf[p]);
 
-    if (turned <= 128u) {
-        uint shift = (turned <= 32u) ? 5u : ((turned <= 64u) ? 6u : 7u);
+    if (turned <= ROPE_GROUP) {
+        uint shift = max(5u, 32u - clz(turned - 1u));
         uint span = 1u << shift;
         uint pair = tid & (span - 1u);
         if (pair >= turned) {
             return;
         }
         uint h_off = tid >> shift;
-        uint h_step = 128u >> shift;
+        uint h_step = ROPE_GROUP >> shift;
         float angle = pos_f * precise::pow(theta, -float(2u * pair) / float(width));
         float c = 0.0f;
         float sn = precise::sincos(angle, c);
@@ -103,7 +103,7 @@ static inline void rope_body(
 
     uint nh = h_end - h0;
     uint total = nh * turned;
-    for (uint idx = tid; idx < total; idx += 128u) {
+    for (uint idx = tid; idx < total; idx += ROPE_GROUP) {
         uint lh = idx / turned;
         uint pair = idx - lh * turned;
         float angle = pos_f * precise::pow(theta, -float(2u * pair) / float(width));

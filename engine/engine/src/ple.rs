@@ -743,6 +743,11 @@ impl PleStore {
         }));
     }
 
+    /// Whether any table depends on prior token history (n-gram multipliers).
+    pub fn is_stateful(&self) -> bool {
+        self.hasher.tables.iter().any(|t| !t.multipliers.is_empty())
+    }
+
     /// Sequentially fills the direct cache prefix from disk.
     pub fn prewarm_direct(&mut self) -> io::Result<()> {
         self.reclaim().prewarm_direct()
@@ -789,8 +794,8 @@ impl PleStore {
 impl crate::Engine {
     /// Attaches a host PLE store for `Role::Ple` graphs.
     pub fn set_ple(&mut self, store: PleStore) {
+        self.stateful |= store.is_stateful();
         self.ple = Some(store);
-        self.stateful = true;
     }
 
     /// Whether a host PLE store is attached.

@@ -177,20 +177,54 @@ impl BatchMtp<'_> {
         if self.prefilling.iter().any(is_sampled_final) {
             return self.dual_prefill_sampled_finals();
         }
-        let (rows, packed) = pack_prefill(
-            &mut self.prefilling,
-            self.core.prefill_chunk,
-            |s| {
-                (
-                    s.slot,
-                    s.pos,
-                    s.request.tokens.len(),
-                    s.request.sampling.greedy(),
-                )
-            },
-            |s| &s.request.tokens,
-        );
-        self.ensure_pages(&rows)?;
+        let (rows, packed) = loop {
+            let (rows, mut packed) = pack_prefill(
+                &mut self.prefilling,
+                self.core.prefill_chunk,
+                |s| {
+                    (
+                        s.slot,
+                        s.pos,
+                        s.request.tokens.len(),
+                        s.request.sampling.greedy(),
+                    )
+                },
+                |s| &s.request.tokens,
+            );
+            match self.ensure_pages(&rows) {
+                Ok(()) => break (rows, packed),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => {
+                    let paused_packed = packed
+                        .iter()
+                        .rposition(|s| !self.core.target.has_slot_visual(s.seq.slot))
+                        .or_else(|| (!packed.is_empty()).then(|| packed.len() - 1));
+                    if let Some(idx) = paused_packed
+                        && (packed.len() > 1 || !self.active.is_empty())
+                    {
+                        let victim = packed.remove(idx).seq;
+                        for s in packed.into_iter().rev() {
+                            self.prefilling.push_front(s.seq);
+                        }
+                        self.pause_prefill_seq(victim);
+                        if self.prefilling.is_empty() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    for s in packed.into_iter().rev() {
+                        self.prefilling.push_front(s.seq);
+                    }
+                    if self.preempt_other(false) {
+                        if self.prefilling.is_empty() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let (ids, raw_taps) =
             run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len())?;
         let (d_w, m_w, block, draft_ctx) = {
@@ -397,9 +431,17 @@ impl BatchMtp<'_> {
 
     /// Multi-slot verify and batched DFlash drafting with adaptive allocation.
     pub(crate) fn dual_verify_and_draft(&mut self) -> Result<(), Error> {
+        let (rows, spans, sampling) = loop {
+            let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
+            match self.ensure_pages(&rows) {
+                Ok(()) => break (rows, spans, sampling),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let s_count = self.active.len();
-        let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
-        self.ensure_pages(&rows)?;
         let t0 = Instant::now();
         let (mut out, raw_taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let (d_w, m_w, block, draft_ctx) = {

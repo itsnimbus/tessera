@@ -1,12 +1,16 @@
-use super::tuner::{Reload, Tuner, values};
+use super::tuner::{Measure, Reload, Tuner, plain_entries, plain_values, prompts, run, values};
 use crate::Slot;
-use crate::mocks::{MockGenerator, json, tuned};
+use crate::mocks::{MockGenerator, MockTokens, json, tuned};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 use tessera_engine::turns::{Rules, Turns};
-use tessera_engine::{Engine, Knobs, Norm, Pick, Recipe, Settings, Target};
+use tessera_engine::{
+    Engine, KnobEntry, KnobRead, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
+};
 use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_tasks::api::{Finish, Generator, Params, Sink, Step};
 
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {
@@ -31,7 +35,8 @@ fn tuned_slot() -> (Slot, Arc<Tuner>) {
         quantum: 4.0,
     };
     let asker = Turns::new(rules).seat("m", 0, 0).asker();
-    let tuner = Arc::new(Tuner::new("m", &engine, &g, 4, &recipe, (asker, None)));
+    let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (asker, None));
+    let tuner = Arc::new(tuner.slots(4));
     let generator = Arc::new(MockGenerator::default());
     (tuned(&generator, tuner.clone()), tuner)
 }
@@ -118,7 +123,91 @@ fn schema_kinds() {
         n3["entries"],
         json!([{"value": 3, "rows": null, "chip": "sm_100"}])
     );
-    assert_eq!(find("fast_gemv_bf16", "warps")["kind"], "plain");
+    let plain = find("fast_gemv_bf16", "warps");
+    assert_eq!(
+        (&plain["kind"], &plain["default"]),
+        (&json!("plain"), &Value::Null)
+    );
+    let with_def = find("listed_split", "row_cap");
+    assert_eq!(
+        (&with_def["kind"], &with_def["default"]),
+        (&json!("plain"), &json!(16))
+    );
+    assert_eq!(find("kv", "grow_percent")["default"], json!(200));
+    const ENTRY: KnobEntry = KnobEntry {
+        name: "tile",
+        value: 8,
+        rows: Some((1, 4)),
+        chip: Some("sm_100"),
+        fault: "",
+    };
+    let table = KnobTable {
+        kernel: "demo",
+        file: "demo.rs",
+        entries: &[ENTRY],
+    };
+    let want = vec![json!({"value": 8, "rows": [1, 4], "chip": "sm_100"})];
+    assert_eq!(plain_entries(&[table], "demo", "tile"), want);
+}
+
+#[test]
+fn explain_plain_reads() {
+    let ask = json!({
+        "recipe": {"shape": [["lanes:max_rows,rows=2..8", 4]]},
+        "rows": [1, 4],
+    });
+    let (status, body) = json(&slot(), "/tune/explain", Some(ask));
+    assert_eq!(status, 200, "{body}");
+    let find_lanes = |idx: usize| {
+        body["decode"][idx]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["kind"] == "plain" && v["kernel"] == "lanes" && v["name"] == "max_rows")
+            .cloned()
+            .unwrap_or_else(|| panic!("missing lanes:max_rows at decode[{idx}]"))
+    };
+    let r1 = find_lanes(0);
+    assert_eq!(
+        (&r1["from"], &r1["value"], &r1["default"]),
+        (&json!("unset"), &Value::Null, &Value::Null)
+    );
+    let r4 = find_lanes(1);
+    assert_eq!((&r4["from"], &r4["value"]), (&json!("recipe"), &json!(4)));
+
+    let formatted = plain_values(&[
+        KnobRead {
+            rule: "demo_rule",
+            kernel: "demo".into(),
+            name: "tile".into(),
+            value: Some(16),
+            default: Some(16),
+            from: "default",
+            chosen: true,
+        },
+        KnobRead {
+            rule: "demo_rule",
+            kernel: "demo".into(),
+            name: "ahead".into(),
+            value: Some(4),
+            default: None,
+            from: "dynamic",
+            chosen: true,
+        },
+    ]);
+    assert_eq!(
+        formatted,
+        vec![
+            json!({
+                "kind": "plain", "rule": "demo_rule", "kernel": "demo", "name": "tile",
+                "value": 16, "default": 16, "from": "default", "chosen": true,
+            }),
+            json!({
+                "kind": "plain", "rule": "demo_rule", "kernel": "demo", "name": "ahead",
+                "value": 4, "default": null, "from": "dynamic", "chosen": true,
+            }),
+        ]
+    );
 }
 
 #[test]
@@ -166,4 +255,93 @@ fn reload_stages() {
     reload.done(0.5, Some("failed".into()));
     assert!(!reload.applying());
     reload.ask(Recipe::default()).unwrap();
+}
+
+#[test]
+fn measure_streams() {
+    let built = |ask: Value| {
+        let ask: Measure = serde_json::from_value(ask).unwrap();
+        let each = prompts(&MockTokens, &ask).unwrap();
+        let text = |p: &Vec<u32>| p.iter().filter_map(|&c| char::from_u32(c)).collect();
+        each.iter().map(text).collect::<Vec<String>>()
+    };
+    assert_eq!(built(json!({"prompt_tokens": 5, "tokens": 1})), ["The q"]);
+    let ask = json!({"prompt_tokens": 6, "tokens": 2, "streams": 2, "text": "abcd"});
+    assert_eq!(built(ask.clone()), ["abcdab", "cdabcd"]);
+    let each = prompts(&MockTokens, &serde_json::from_value(ask).unwrap()).unwrap();
+    let ran = run(each, 2, &MockGenerator::default()).unwrap();
+    let sizes: Vec<_> = ran
+        .iter()
+        .map(|r| (r.prompt_tokens, r.tokens, r.cached))
+        .collect();
+    assert_eq!(sizes, [(6, 2, 3), (6, 2, 3)]);
+    assert!(
+        ran.iter()
+            .all(|r| r.first <= r.last && r.last <= Some(r.seconds))
+    );
+    let slot = slot();
+    let cases = [
+        (json!({"streams": 0}), "`streams` takes 1 to 4"),
+        (json!({"streams": 5}), "`streams` takes 1 to 4"),
+        (json!({"text": ""}), "`text` has no tokens"),
+    ];
+    for (extra, want) in cases {
+        let mut ask = json!({"prompt_tokens": 2, "tokens": 1});
+        ask.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, body) = json(&slot, "/tune/measure", Some(ask));
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["message"], want);
+    }
+}
+
+#[test]
+fn measure_prompts_differ() {
+    for streams in [8, 65] {
+        let ask = json!({"prompt_tokens": 12, "tokens": 1, "streams": streams});
+        let each = prompts(&MockTokens, &serde_json::from_value(ask).unwrap()).unwrap();
+        let firsts: BTreeSet<u32> = each.iter().map(|p| p[0]).collect();
+        assert_eq!(firsts.len(), streams);
+        assert!(each.iter().all(|p| p.len() == 12));
+    }
+}
+
+/// Shows `shown` tokens, waits, then ends at `tokens`.
+struct Delayed {
+    shown: usize,
+    tokens: usize,
+}
+
+impl Generator for Delayed {
+    fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), tessera_tasks::Error> {
+        for id in 0..self.shown as u32 {
+            sink(Step::Token {
+                id,
+                text: String::new(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        sink(Step::Done {
+            text: String::new(),
+            finish: Finish::Stop,
+            tokens: self.tokens,
+            cached: 0,
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn measure_times_tokens() {
+    let ran = |shown, tokens| run(vec![vec![1]], 4, &Delayed { shown, tokens }).unwrap()[0];
+    // A stop id step adds time after the last token.
+    let late = ran(2, 2);
+    let (first, last) = (late.first.unwrap(), late.last.unwrap());
+    assert!(first <= last && last + 0.015 < late.seconds, "{late:?}");
+    let none = ran(0, 0);
+    assert_eq!((none.first, none.last), (None, None));
+    // A cut stop ends on a token only `Done` counts.
+    let cut = ran(1, 2);
+    assert_eq!(cut.last, Some(cut.seconds));
 }

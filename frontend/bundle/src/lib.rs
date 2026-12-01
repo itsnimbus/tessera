@@ -456,7 +456,10 @@ pub(crate) fn pull_raw(
             forms.push(item.form);
             loaded.push(item);
         }
-        return Ok((loaded, gguf::pins(graph, &forms, layers)));
+        return Ok((
+            loaded,
+            attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims),
+        ));
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<Slot> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
@@ -482,7 +485,10 @@ pub(crate) fn pull_raw(
         forms.push(item.form);
         loaded.push(item);
     }
-    Ok((loaded, gguf::pins(graph, &forms, layers)))
+    Ok((
+        loaded,
+        attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims),
+    ))
 }
 
 /// As `pull`, reading only each rank's slice when `shares` says.
@@ -514,7 +520,24 @@ pub fn pins(
         let slice = by_name[c.name.as_str()];
         forms.push(form(slice.stored, !c.parts.is_empty())?);
     }
-    Ok(gguf::pins(graph, &forms, layers))
+    Ok(attach_mixed(
+        gguf::pins(graph, &forms, layers),
+        graph,
+        offer,
+        &claims,
+    ))
+}
+
+fn attach_mixed(mut pins: Pins, graph: &Graph, offer: &dyn Offer, claims: &[names::Claim]) -> Pins {
+    for (at, c) in claims.iter().enumerate() {
+        if let Some(widths) = offer.mixed_widths(&c.name) {
+            pins.mixed.insert(
+                tessera_engine::PathSeg::dotted(&graph.weights[at].path),
+                widths,
+            );
+        }
+    }
+    pins
 }
 
 /// A slice's form. A `set` joins many slices.

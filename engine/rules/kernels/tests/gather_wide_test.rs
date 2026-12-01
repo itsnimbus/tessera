@@ -168,3 +168,44 @@ fn kept_gather_wide_matches() {
         }
     }
 }
+
+#[test]
+fn gather_vector_width() {
+    for (width, vector, suffix, span) in [
+        (12, 1, "", 1),
+        (12, 2, "_x2", 2),
+        (12, 4, "_x4", 4),
+        (7, 2, "", 1),
+        (10, 2, "_x2", 2),
+        (10, 4, "", 1),
+    ] {
+        let m = Model::new(vec![
+            Dim::fixed(Vocab, 13),
+            Dim::fixed(Hidden, width),
+            Dim::fixed(Rows, 3),
+        ]);
+        let [ids] = m.entry(
+            EntryKind::Forward,
+            [Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows], DType::U32),
+            }],
+        );
+        let table = m.weight(
+            &[tessera_graph::PathSeg::Field("embed".into())],
+            TensorType::new([Vocab, Hidden], DType::F32),
+        );
+        let g = m.finish([(Role::Logits, &table.gather(&ids))]);
+        let mut dev = Device::guess(&tessera_run_device::testing::host()).favoring("gather");
+        dev.knobs.parse(&format!("gather:vector={vector}")).unwrap();
+        let plan = lower(&g, 0, &[], &dev).unwrap();
+        let step = plan.steps.iter().find(|s| s.rule == "gather").unwrap();
+        let tessera_lower::Source::Made(body) = step.kernel.source() else {
+            panic!("expected generated gather")
+        };
+        assert_eq!(body.entry, format!("plan_gather{suffix}"));
+        assert!(
+            matches!(step.kernel.launches(step)[0].shape, tessera_lower::Shape::Line(n) if n == 3 * width as usize / span)
+        );
+    }
+}

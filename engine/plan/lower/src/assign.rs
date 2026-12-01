@@ -284,7 +284,8 @@ impl Buffers<'_> {
                 }
             };
             let offset = *cursor;
-            *cursor += span(value.form.bytes(value.len));
+            let alloc = value.bytes.unwrap_or_else(|| value.form.bytes(value.len));
+            *cursor += span(alloc);
             let slot = Slot {
                 buffer: *buffer,
                 offset,
@@ -300,6 +301,7 @@ impl Buffers<'_> {
                 slot,
                 share: value.share,
                 part,
+                bytes: value.bytes,
             });
         }
         for (buffer, size) in arenas.into_values() {

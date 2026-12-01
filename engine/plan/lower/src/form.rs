@@ -76,6 +76,8 @@ pub struct Pins {
     pub named: Vec<(String, &'static dyn Load)>,
     /// Forms for some regions. The last match wins.
     pub spots: Vec<Spot>,
+    /// Per-expert widths for mixed trellis weights.
+    pub mixed: BTreeMap<String, Vec<u32>>,
 }
 
 /// Forms for the nodes whose region label fits `at`.
@@ -104,6 +106,7 @@ impl Pins {
             sites: BTreeMap::new(),
             named: Vec::new(),
             spots: Vec::new(),
+            mixed: BTreeMap::new(),
         }
     }
 
@@ -111,6 +114,22 @@ impl Pins {
     pub fn pin(mut self, pattern: &str, form: &'static dyn Load) -> Self {
         self.named.push((pattern.into(), form));
         self
+    }
+
+    /// Exact byte size for a mixed trellis weight.
+    pub fn mixed_bytes(
+        &self,
+        path: &str,
+        share: Option<crate::Share>,
+        shape: &[usize],
+    ) -> Option<usize> {
+        let widths = self.mixed.get(path)?;
+        let &[count, out, inp] = shape else {
+            return None;
+        };
+        let first = share.and_then(|s| s.outer_axis).map_or(0, |[f, _, _]| f);
+        let picked = widths.get(first..first + count)?;
+        Some(tessera_mem::trellis::mixed_bytes(inp, out, picked))
     }
 
     /// Whether a weight of `g` shares a part as bytes.
@@ -174,6 +193,7 @@ impl Pins {
             sites: self.sites.clone(),
             named: self.named.clone(),
             spots: Vec::new(),
+            mixed: self.mixed.clone(),
             ..*self
         };
         for s in self.spots.iter().filter(|s| in_scope(&s.at, label)) {

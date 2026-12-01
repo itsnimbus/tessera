@@ -4,9 +4,15 @@ use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, kv_read, plain, writable};
+use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Extent, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
+    Tree, knob,
 };
+
+knob!("mla_metal", "splits", 1, 32);
+knob!("mla_metal", "split_goal", 1, 256);
+knob!("mla_metal", "split_min_keys", 64, 4096);
 
 const MMA_THREADS: usize = 512;
 const GEN_THREADS: usize = 256;
@@ -71,13 +77,22 @@ fn select_entry(
     None
 }
 
-fn split_kv(rows: usize, hgroups: usize, seen: usize) -> usize {
-    if seen < 256 {
+fn split_kv(knobs: &Knobs, target: &Target<'_>, rows: usize, hgroups: usize, seen: usize) -> usize {
+    let max_splits = (seen / 128).clamp(1, 32);
+    if let Some(s) = knobs.at("mla_metal", "splits", target) {
+        return s.clamp(1, max_splits);
+    }
+    let min_keys = knobs
+        .at("mla_metal", "split_min_keys", target)
+        .unwrap_or(256);
+    if seen < min_keys {
         return 1;
     }
     let groups = (rows * hgroups).max(1);
-    let goal: usize = if seen >= 4096 { 64 } else { 32 };
-    let max_splits = (seen / 128).clamp(1, 32);
+    let default_goal: usize = if seen >= 4096 { 64 } else { 32 };
+    let goal = knobs
+        .at("mla_metal", "split_goal", target)
+        .unwrap_or(default_goal);
     goal.div_ceil(groups).clamp(1, max_splits)
 }
 
@@ -360,7 +375,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let keys = tree.node(k).extents[1];
     let hgroups = heads.div_ceil(group_heads);
     let seen = picks.min(keys.most());
-    let splits = split_kv(rows, hgroups, seen);
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let splits = split_kv(&tree.knobs, &target, rows, hgroups, seen);
     let spec = Spec {
         rows,
         keys,

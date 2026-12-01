@@ -40,6 +40,15 @@ impl Repack {
         })
     }
 
+    /// Repack into Q4_0 with its native 32-element block alignment.
+    pub(crate) fn q4_0() -> Option<Self> {
+        let form = named("q4_0")?;
+        Some(Self {
+            form,
+            align: [1, form.align().max(1)],
+        })
+    }
+
     /// First candidate policy whose alignment fits `dims`.
     pub(crate) fn first_fit(candidates: &[Option<Self>], dims: [usize; 2]) -> Option<Self> {
         candidates.iter().flatten().copied().find(|t| t.fits(dims))

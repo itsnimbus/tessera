@@ -10,6 +10,8 @@ pub struct Knob {
     pub name: &'static str,
     pub least: u64,
     pub most: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<u64>,
 }
 
 /// The output of `manifest()`.

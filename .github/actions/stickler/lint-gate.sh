@@ -14,7 +14,12 @@ sizes='["file-lines", "crate-files", "crate-lines"]'
 tmp=$(mktemp -d)
 
 code=0
-tools/scripts/stickler.sh lint --json "$report" >&2 || code=$?
+if [ -n "$BASE" ]; then
+    git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch -q --depth=1 origin "$BASE"
+    tools/scripts/stickler.sh lint --json "$report" --base "$BASE" >&2 || code=$?
+else
+    tools/scripts/stickler.sh lint --json "$report" >&2 || code=$?
+fi
 jq -e '.findings' "$report" >/dev/null || {
     echo "lint-gate: stickler wrote no report." >&2
     exit 1
@@ -44,7 +49,6 @@ if [ -z "$BASE" ]; then
 fi
 
 # Lint the base with the same rules.
-git fetch -q --depth=1 origin "$BASE"
 git worktree add -q --detach "$tmp/tree" "$BASE"
 cp lint.toml "$tmp/tree/lint.toml"
 (cd "$tmp/tree" && tools/scripts/stickler.sh lint --json "$tmp/base.json" >/dev/null) || true

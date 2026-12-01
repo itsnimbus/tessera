@@ -2,11 +2,11 @@ use crate::attic::{
     SLICE, SpanPlan, json_bool, json_str, json_u64, key_ok, lcm, plan_span, read_key,
 };
 #[cfg(target_os = "linux")]
-use crate::attic::{Session, Vmm};
+use crate::attic::{Session, Vmm, available};
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
 #[cfg(target_os = "linux")]
-use tessera_engine_settings::Attic;
+use tessera_engine_settings::{Attic, AtticKey, AtticLender, Settings};
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -90,7 +90,7 @@ impl Vmm for MockVmm {
 }
 
 #[cfg(target_os = "linux")]
-mod fake_atticd {
+mod fake_lender {
     use crate::attic::{json_str, json_u64};
     use std::ffi::{c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
@@ -98,6 +98,14 @@ mod fake_atticd {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread::{self, JoinHandle};
+
+    const BASE: u64 = 0x2_8020_0000;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Mode {
+        Attic,
+        Dispram,
+    }
 
     pub(super) struct Server {
         pub(super) path: PathBuf,
@@ -134,7 +142,34 @@ mod fake_atticd {
         let _ = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
     }
 
-    fn serve_client(cfd: i32, key: &str, total: u64, free: &AtomicU64, refuse_once: &AtomicBool) {
+    fn info_body(mode: Mode, total: u64, free: u64, largest: u64) -> String {
+        match mode {
+            Mode::Attic => {
+                format!(r#"{{"ok":true,"size":{total},"free":{free},"largest":{largest}}}"#)
+            }
+            Mode::Dispram => format!(
+                r#"{{"base": {BASE}, "size": {total}, "free": {free}, "largest": {largest}}}"#
+            ),
+        }
+    }
+
+    fn refuse_body(mode: Mode, err: &str, total: u64, free: u64, largest: u64) -> String {
+        match mode {
+            Mode::Attic => format!(r#"{{"ok":false,"error":"{err}"}}"#),
+            Mode::Dispram => format!(
+                r#"{{"ok": false, "error": "{err}", "base": {BASE}, "size": {total}, "free": {free}, "largest": {largest}}}"#
+            ),
+        }
+    }
+
+    fn serve_client(
+        cfd: i32,
+        mode: Mode,
+        key: &str,
+        (total, max_run): (u64, u64),
+        free: &AtomicU64,
+        refuse_once: &AtomicBool,
+    ) {
         let mut buf = [0u8; 2048];
         let mut lent = 0u64;
         loop {
@@ -144,32 +179,50 @@ mod fake_atticd {
             }
             let text = std::str::from_utf8(&buf[..n as usize]).unwrap_or("");
             if json_str(text, "key").as_deref() != Some(key) {
-                send_reply(cfd, r#"{"ok":false,"error":"bad key"}"#, -1);
-                continue;
-            }
-            match json_str(text, "op").as_deref() {
-                Some("info") => {
-                    let f = free.load(Ordering::Relaxed);
-                    let body = format!(r#"{{"ok":true,"size":{total},"free":{f},"largest":{f}}}"#);
-                    send_reply(cfd, &body, -1);
-                }
-                Some("alloc") => {
-                    let want = json_u64(text, "size").unwrap_or(0);
-                    let cur = free.load(Ordering::Relaxed);
-                    if refuse_once.swap(false, Ordering::Relaxed) {
-                        free.store(cur / 2, Ordering::Relaxed);
-                        send_reply(cfd, r#"{"ok":false,"error":"shrunk"}"#, -1);
+                match mode {
+                    Mode::Attic => {
+                        send_reply(cfd, r#"{"ok":false,"error":"wrong key"}"#, -1);
                         continue;
                     }
-                    if want == 0 || want > cur {
-                        send_reply(cfd, r#"{"ok":false,"error":"no room"}"#, -1);
+                    Mode::Dispram => {
+                        send_reply(
+                            cfd,
+                            r#"{"ok": false, "error": "missing or unknown key"}"#,
+                            -1,
+                        );
+                        break;
+                    }
+                }
+            }
+            let cur = free.load(Ordering::Relaxed);
+            let largest = cur.min(max_run);
+            match json_str(text, "op").as_deref() {
+                Some("info") => send_reply(cfd, &info_body(mode, total, cur, largest), -1),
+                Some("alloc") => {
+                    let want = json_u64(text, "size").unwrap_or(0);
+                    if refuse_once.swap(false, Ordering::Relaxed) {
+                        let next = cur / 2;
+                        free.store(next, Ordering::Relaxed);
+                        let body = refuse_body(mode, "shrunk", total, next, next.min(max_run));
+                        send_reply(cfd, &body, -1);
+                        continue;
+                    }
+                    if want == 0 || want > largest {
+                        let body =
+                            refuse_body(mode, "not enough free carveout", total, cur, largest);
+                        send_reply(cfd, &body, -1);
                         continue;
                     }
                     let mut pipes = [-1i32; 2];
                     assert_eq!(unsafe { libc::pipe(pipes.as_mut_ptr()) }, 0);
                     free.fetch_sub(want, Ordering::Relaxed);
                     lent += want;
-                    let body = format!(r#"{{"ok":true,"size":{want}}}"#);
+                    let body = match mode {
+                        Mode::Attic => format!(r#"{{"ok":true,"size":{want}}}"#),
+                        Mode::Dispram => {
+                            format!(r#"{{"ok": true, "base": {BASE}, "size": {want}}}"#)
+                        }
+                    };
                     send_reply(cfd, &body, pipes[0]);
                     unsafe {
                         libc::close(pipes[0]);
@@ -184,7 +237,14 @@ mod fake_atticd {
     }
 
     impl Server {
-        pub(super) fn start(path: &Path, key: &str, total: u64, refuse_once: bool) -> Self {
+        pub(super) fn start(
+            path: &Path,
+            mode: Mode,
+            key: &str,
+            total: u64,
+            max_run: u64,
+            refuse_once: bool,
+        ) -> Self {
             let _ = std::fs::remove_file(path);
             let lfd = unsafe {
                 libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0)
@@ -219,7 +279,7 @@ mod fake_atticd {
                     let cfd =
                         unsafe { libc::accept(lfd, std::ptr::null_mut(), std::ptr::null_mut()) };
                     if cfd >= 0 {
-                        serve_client(cfd, &key, total, &f, &r1);
+                        serve_client(cfd, mode, &key, (total, max_run), &f, &r1);
                         d.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -232,6 +292,16 @@ mod fake_atticd {
                 stop,
                 join: Some(join),
             }
+        }
+
+        pub(super) fn wait_free(&self, want: u64) {
+            for _ in 0..50 {
+                if self.free.load(Ordering::Relaxed) == want {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(self.free.load(Ordering::Relaxed), want);
         }
     }
 
@@ -263,6 +333,9 @@ fn plans_and_keys() {
     assert_eq!(json_bool(json, "ok"), Some(true));
     assert_eq!(json_u64(json, "free"), Some(2097152));
     assert_eq!(json_str(json, "error").as_deref(), Some("no \"ok\":false"));
+    let dispram = r#"{"base": 10739515392, "size": 4194304, "free": 4194304, "largest": 2097152}"#;
+    assert_eq!(json_bool(dispram, "ok"), None);
+    assert_eq!(json_u64(dispram, "largest"), Some(2097152));
 
     let dir = tessera_testkit::scratch(&format!("attic-key-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -277,66 +350,164 @@ fn plans_and_keys() {
 #[cfg(target_os = "linux")]
 #[test]
 fn borrow_failopen_and_release() {
+    use fake_lender::{Mode, Server};
     use std::sync::atomic::Ordering;
     let dir = tessera_testkit::scratch(&format!("at-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let sock = dir.join("a.sock");
     let key_path = dir.join("key");
     std::fs::write(&key_path, "testkey_42\n").unwrap();
-    let cfg = Attic {
-        socket: sock.clone(),
-        key_file: key_path.clone(),
-    };
-    let srv = fake_atticd::Server::start(&sock, "testkey_42", (4 * SLICE) as u64, false);
+    let cfg = Attic::spark_attic(sock.clone(), key_path.clone());
+    let cap = (4 * SLICE) as u64;
+    let srv = Server::start(&sock, Mode::Attic, "testkey_42", cap, cap, false);
     let mut vmm = MockVmm::new(SLICE);
     vmm.fail_whole_access = true;
     let mut sess = Session::default();
 
-    // Disabled config returns None without touching the daemon.
     assert_eq!(sess.alloc(None, &vmm, 4 * SLICE), None);
     assert!(!sess.has_conn());
+    assert_eq!(
+        available(&Settings {
+            attic: Some(cfg.clone()),
+            ..Settings::default()
+        }),
+        cap
+    );
 
-    // Borrow 4 MiB carveout with 4 MiB tail.
     let va = sess.alloc(Some(&cfg), &vmm, 8 * SLICE).expect("borrowed");
-    assert_eq!(sess.borrowed(), (4 * SLICE) as u64);
+    assert_eq!((sess.lender(), sess.borrowed()), ("atticd", cap));
     assert_eq!(srv.free.load(Ordering::Relaxed), 0);
     assert_eq!(vmm.mapped.borrow().len(), 2);
     assert_eq!(sess.alloc(Some(&cfg), &vmm, SLICE), None);
     assert!(sess.free(&vmm, va));
     assert_eq!((sess.borrowed(), sess.has_conn()), (0, false));
     assert_eq!((*vmm.syncs.borrow(), vmm.unmapped.borrow().len()), (1, 2));
-    for _ in 0..50 {
-        if srv.free.load(Ordering::Relaxed) == (4 * SLICE) as u64 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(srv.free.load(Ordering::Relaxed), (4 * SLICE) as u64);
+    srv.wait_free(cap);
     assert!(srv.disconnects.load(Ordering::Relaxed) >= 1);
 
-    // Wrong key and missing socket fail open cleanly.
     std::fs::write(&key_path, "wrong_key\n").unwrap();
-    let mut bad = Session::default();
-    assert_eq!(bad.alloc(Some(&cfg), &vmm, 2 * SLICE), None);
-    let missing = Attic {
-        socket: dir.join("nope.sock"),
-        key_file: key_path.clone(),
-    };
-    let mut miss = Session::default();
-    assert_eq!(miss.alloc(Some(&missing), &vmm, 2 * SLICE), None);
+    assert_eq!(Session::default().alloc(Some(&cfg), &vmm, 2 * SLICE), None);
+    let missing = Attic::spark_attic(dir.join("nope.sock"), key_path.clone());
+    assert_eq!(
+        Session::default().alloc(Some(&missing), &vmm, 2 * SLICE),
+        None
+    );
 
-    // Refusal triggers one info retry and maps the smaller carveout.
     std::fs::write(&key_path, "testkey_42\n").unwrap();
     let sock2 = dir.join("b.sock");
-    let srv2 = fake_atticd::Server::start(&sock2, "testkey_42", (4 * SLICE) as u64, true);
-    let cfg2 = Attic {
-        socket: sock2,
-        key_file: key_path,
-    };
+    let srv2 = Server::start(&sock2, Mode::Attic, "testkey_42", cap, cap, true);
+    let cfg2 = Attic::spark_attic(sock2, key_path);
     let mut retry = Session::default();
     let va2 = retry.alloc(Some(&cfg2), &vmm, 4 * SLICE).expect("retried");
     assert_eq!(retry.borrowed(), (2 * SLICE) as u64);
     retry.release_all(&vmm);
+    srv2.wait_free(cap / 2);
     drop((va2, srv, srv2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dispram_and_fallback() {
+    use fake_lender::{Mode, Server};
+    use std::sync::atomic::Ordering;
+    let dir = tessera_testkit::scratch(&format!("dp-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let dsock = dir.join("dispram.sock");
+    let asock = dir.join("attic.sock");
+    let key_path = dir.join("key");
+    std::fs::write(&key_path, "attic_key\n").unwrap();
+    let cap = (4 * SLICE) as u64;
+    let dsrv = Server::start(&dsock, Mode::Dispram, Attic::DISPRAM_KEY, cap, cap, false);
+    let vmm = MockVmm::new(SLICE);
+
+    // Fallback skips missing atticd and borrows from dispramd.
+    let auto = Attic {
+        lenders: vec![
+            AtticLender {
+                socket: dir.join("missing.sock"),
+                key: AtticKey::File(dir.join("missing.key")),
+            },
+            AtticLender {
+                socket: dsock.clone(),
+                key: AtticKey::Inline(Attic::DISPRAM_KEY.into()),
+            },
+        ],
+    };
+    assert_eq!(
+        available(&Settings {
+            attic: Some(auto.clone()),
+            ..Settings::default()
+        }),
+        cap
+    );
+    let mut sess = Session::default();
+    let va = sess.alloc(Some(&auto), &vmm, 8 * SLICE).expect("dispram");
+    assert_eq!((sess.lender(), sess.borrowed()), ("dispramd", cap));
+    assert_eq!(dsrv.free.load(Ordering::Relaxed), 0);
+    assert!(sess.free(&vmm, va));
+    dsrv.wait_free(cap);
+
+    // Lender order picks dispramd first when both run.
+    let asrv = Server::start(&asock, Mode::Attic, "attic_key", cap, cap, false);
+    let a_end = AtticLender {
+        socket: asock,
+        key: AtticKey::File(key_path),
+    };
+    let d_end = AtticLender {
+        socket: dsock.clone(),
+        key: AtticKey::Inline(Attic::DISPRAM_KEY.into()),
+    };
+    let mut k_sess = Session::default();
+    let k_cfg = Attic {
+        lenders: vec![d_end, a_end],
+    };
+    assert!(k_sess.alloc(Some(&k_cfg), &vmm, 2 * SLICE).is_some());
+    assert_eq!(k_sess.lender(), "dispramd");
+    assert_eq!(asrv.free.load(Ordering::Relaxed), cap);
+    k_sess.release_all(&vmm);
+    dsrv.wait_free(cap);
+
+    // Fragmented dispramd uses largest contiguous run.
+    let fsock = dir.join("frag.sock");
+    let fsrv = Server::start(
+        &fsock,
+        Mode::Dispram,
+        Attic::DISPRAM_KEY,
+        cap,
+        (2 * SLICE) as u64,
+        false,
+    );
+    let fcfg = Attic::dispram(fsock);
+    assert_eq!(
+        available(&Settings {
+            attic: Some(fcfg.clone()),
+            ..Settings::default()
+        }),
+        (2 * SLICE) as u64
+    );
+    let mut fsess = Session::default();
+    assert!(fsess.alloc(Some(&fcfg), &vmm, 4 * SLICE).is_some());
+    assert_eq!(fsess.borrowed(), (2 * SLICE) as u64);
+    fsess.release_all(&vmm);
+    fsrv.wait_free(cap);
+
+    let rsock = dir.join("retry.sock");
+    let rsrv = Server::start(&rsock, Mode::Dispram, Attic::DISPRAM_KEY, cap, cap, true);
+    let rcfg = Attic::dispram(rsock);
+    let mut rsess = Session::default();
+    assert!(rsess.alloc(Some(&rcfg), &vmm, 4 * SLICE).is_some());
+    assert_eq!(rsess.borrowed(), (2 * SLICE) as u64);
+    rsess.release_all(&vmm);
+    rsrv.wait_free(cap / 2);
+
+    let bad = Attic {
+        lenders: vec![AtticLender {
+            socket: dsock,
+            key: AtticKey::Inline("wrong_key".into()),
+        }],
+    };
+    assert_eq!(Session::default().alloc(Some(&bad), &vmm, 2 * SLICE), None);
+    drop((dsrv, asrv, fsrv, rsrv));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,6 +1,8 @@
 //! Trellis MMA kernels: small-batch and prefill from pre-rotated blocks.
 
-use super::{DTR_SMEM, dtr_needs, prefill_dtr_defs, prefill_source_with, trellis_source_with};
+use super::{
+    DTR_SMEM, dtr_needs, is_k2_form, prefill_dtr_defs, prefill_source_with, trellis_source_with,
+};
 use crate::io_defs;
 use tessera_graph::Order;
 use tessera_linear::io::{
@@ -16,15 +18,22 @@ const ROCM_SMEM_T2: usize = 32 * 1024;
 const ROCM_SMEM_PRE: usize = 21_504;
 
 fn dtr_entry(t: &TrellisMma) -> &'static str {
+    if is_k2_form(t.bits, t.book) {
+        return match t.tile {
+            8 => "dtr_k2_gen1",
+            16 => "dtr_k2_gen2",
+            _ => "dtr_k2_gen4",
+        };
+    }
     match (t.tile, t.bits, t.book, t.turned, t.ks > 1) {
-        (8, 4, 0, true, true) => "dtr_k4_t1s",
-        (8, 4, 0, true, false) => "dtr_k4_t1",
-        (8, 4, 0, false, true) => "dtr_k4_p1s",
-        (8, 4, 0, false, false) => "dtr_k4_p1",
-        (16, 4, 0, true, true) => "dtr_k4_t2s",
-        (16, 4, 0, true, false) => "dtr_k4_t2",
-        (32, 4, 0, true, true) => "dtr_k4_t4s",
-        (32, 4, 0, true, false) => "dtr_k4_t4",
+        (8, 8, 0, true, true) => "dtr_k4_t1s",
+        (8, 8, 0, true, false) => "dtr_k4_t1",
+        (8, 8, 0, false, true) => "dtr_k4_p1s",
+        (8, 8, 0, false, false) => "dtr_k4_p1",
+        (16, 8, 0, true, true) => "dtr_k4_t2s",
+        (16, 8, 0, true, false) => "dtr_k4_t2",
+        (32, 8, 0, true, true) => "dtr_k4_t4s",
+        (32, 8, 0, true, false) => "dtr_k4_t4",
         (8, _, _, _, _) => "dtr_gen1",
         (16, _, _, _, _) => "dtr_gen2",
         (_, _, _, _, _) => "dtr_gen4",
@@ -56,6 +65,26 @@ fn rocm_small_needs(tile: usize) -> Needs {
     )
 }
 
+/// 32-bit registers in one SM, sm_50 through sm_12x.
+const SM_REGISTERS: usize = 64 * 1024;
+
+/// The fewest resident threads of any SM from sm_80 on.
+const SM_THREADS: usize = 1536;
+
+/// The fewest shared bytes of any SM from sm_80 on.
+const SM_SHARED: usize = 100 * 1024;
+
+/// Registers per thread `dtr_gen1` holds without spills.
+const GEN1_REGISTERS: usize = 80;
+
+/// Groups of `dtr_gen1` one SM keeps resident.
+fn gen1_groups() -> usize {
+    let by_registers = SM_REGISTERS / (THREADS * GEN1_REGISTERS);
+    by_registers
+        .min(SM_THREADS / THREADS)
+        .min(SM_SHARED / DTR_SMEM)
+}
+
 fn dtr_source(t: &TrellisMma) -> Source {
     let entry = dtr_entry(t);
     let def = match entry {
@@ -64,15 +93,16 @@ fn dtr_source(t: &TrellisMma) -> Source {
         "dtr_k4_t4s" | "dtr_k4_t4" => "DTR_T4_BLK",
         _ => "DTR_GEN_BLK",
     };
-    trellis_source_with(
-        entry,
-        io_defs(
-            t.min_blocks.map(|v| (def, v as usize)),
-            t.x_bf16,
-            t.y_bf16,
-            false,
-        ),
-    )
+    let fit = (entry == "dtr_gen1").then(gen1_groups);
+    let mut defs = Vec::new();
+    if let Some(v) = t.min_blocks.map(|v| v as usize).or(fit) {
+        defs.push((def, v));
+    }
+    defs.push(("MMA_ONLY_KIND", 1));
+    if is_k2_form(t.bits, t.book) {
+        defs.push(("MMA_ONLY_K2_GEN", 1));
+    }
+    trellis_source_with(entry, io_defs(defs, t.x_bf16, t.y_bf16, false))
 }
 
 fn trellis_name(form: &dyn Stored, rocm: bool, turned: bool, pre: Option<bool>) -> &'static str {
@@ -225,7 +255,12 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
         threads: THREADS,
     };
     let sizes = [t.m, t.n, t.k, t.ks];
-    let mut args = launch_args(step, sizes, t.bits, t.book, t.turned);
+    let arg_bits = if t.rocm.is_some() || is_k2_form(t.bits, t.book) {
+        t.bits
+    } else {
+        t.bits / 2
+    };
+    let mut args = launch_args(step, sizes, arg_bits, t.book, t.turned);
     if !t.rocm.is_some() {
         if t.turned && t.ks > 1 {
             args[3] = step.read(3);
@@ -242,21 +277,74 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
 }
 
 fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
+    if is_k2_form(t.bits, t.book) {
+        return match (t.book, t.bits, t.tile) {
+            (3, 3, 128) => "dtr_pre_pmul_k3_16",
+            (3, 3, 64) => "dtr_pre_pmul_k3_8",
+            (3, 3, _) => "dtr_pre_pmul_k3_4",
+            (3, 4, 128) => "dtr_pre_pmul_k4_16",
+            (3, 4, 64) => "dtr_pre_pmul_k4_8",
+            (3, 4, _) => "dtr_pre_pmul_k4_4",
+            (3, 5, 128) => "dtr_pre_pmul_k5_16",
+            (3, 5, 64) => "dtr_pre_pmul_k5_8",
+            (3, 5, _) => "dtr_pre_pmul_k5_4",
+            (3, 6, 128) => "dtr_pre_pmul_k6_16",
+            (3, 6, 64) => "dtr_pre_pmul_k6_8",
+            (3, 6, _) => "dtr_pre_pmul_k6_4",
+            (3, _, 128) => "dtr_pre_pmul_k8_16",
+            (3, _, 64) => "dtr_pre_pmul_k8_8",
+            (3, _, _) => "dtr_pre_pmul_k8_4",
+            (_, 3, 128) => "dtr_pre_pmcgx_k3_16",
+            (_, 3, 64) => "dtr_pre_pmcgx_k3_8",
+            (_, 3, _) => "dtr_pre_pmcgx_k3_4",
+            (_, _, 128) => "dtr_pre_pmcgx_k5_16",
+            (_, _, 64) => "dtr_pre_pmcgx_k5_8",
+            (_, _, _) => "dtr_pre_pmcgx_k5_4",
+        };
+    }
     match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
-        (128, 4, 0, true, false, true) => "dtr_pre_k4_t16r",
-        (128, 4, 0, true, true, _) => "dtr_pre_k4_t16s",
-        (128, 4, 0, true, false, false) => "dtr_pre_k4_t16",
-        (64, 4, 0, true, false, true) => "dtr_pre_k4_t8r",
-        (64, 4, 0, true, true, _) => "dtr_pre_k4_t8s",
-        (64, 4, 0, true, false, false) => "dtr_pre_k4_t8",
-        (32, 4, 0, true, false, true) => "dtr_pre_k4_t4r",
-        (32, 4, 0, true, true, _) => "dtr_pre_k4_t4s",
-        (32, 4, 0, true, false, false) => "dtr_pre_k4_t4",
-        (128, _, _, _, _, _) => "dtr_pre_gen16",
-        (64, _, _, _, _, _) => "dtr_pre_gen8",
-        (_, _, _, _, _, _) => "dtr_pre_gen4",
+        (128, 8, 0, true, false, true) => "dtr_pre_k4_t16r",
+        (128, 8, 0, true, true, _) => "dtr_pre_k4_t16s",
+        (128, 8, 0, true, false, false) => "dtr_pre_k4_t16",
+        (64, 8, 0, true, false, true) => "dtr_pre_k4_t8r",
+        (64, 8, 0, true, true, _) => "dtr_pre_k4_t8s",
+        (64, 8, 0, true, false, false) => "dtr_pre_k4_t8",
+        (32, 8, 0, true, false, true) => "dtr_pre_k4_t4r",
+        (32, 8, 0, true, true, _) => "dtr_pre_k4_t4s",
+        (32, 8, 0, true, false, false) => "dtr_pre_k4_t4",
+        (tile, ..) => {
+            let (k2, book) = pgen_branch(t);
+            PGEN[pre_nt(tile).ilog2() as usize - 2][k2 as usize / 2 - 2][book as usize]
+        }
     }
 }
+
+/// Rows of one prefill tile thread group.
+fn pre_nt(tile: usize) -> usize {
+    match tile {
+        128 => 16,
+        64 => 8,
+        _ => 4,
+    }
+}
+
+/// The `k2` and `book` gen branch for `t`.
+fn pgen_branch(t: &TrellisPreMma) -> (u32, u32) {
+    let k2 = if matches!(t.bits, 4 | 6) { t.bits } else { 8 };
+    let book = if matches!(t.book, 1 | 2) { t.book } else { 0 };
+    (k2, book)
+}
+
+/// Gen entry names in `prefill.cu`, by `nt`, `k2` and `book`.
+macro_rules! pgen_names {
+    ($($nt:literal),*) => { [$(pgen_names!(@k2 $nt, 4, 6, 8)),*] };
+    (@k2 $nt:literal, $($k:literal),*) => { [$(pgen_names!(@book $nt, $k, 0, 1, 2)),*] };
+    (@book $nt:literal, $k:literal, $($b:literal),*) => {
+        [$(concat!("dtr_pre_gen", $nt, "_k", $k, "_b", $b)),*]
+    };
+}
+
+const PGEN: [[[&str; 3]; 3]; 3] = pgen_names!(4, 8, 16);
 
 fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
     match (t.tile, t.bits, t.book, t.turned, t.ks > 1, t.rot_out) {
@@ -276,26 +364,38 @@ fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
 
 fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let entry = dtr_pre_entry(t);
+    let k2 = is_k2_form(t.bits, t.book);
     let def = match entry {
         "dtr_pre_k4_t16" | "dtr_pre_k4_t16s" | "dtr_pre_k4_t16r" => "DTR_T16_BLK",
         "dtr_pre_k4_t8" | "dtr_pre_k4_t8s" | "dtr_pre_k4_t8r" => "DTR_T8_BLK",
         "dtr_pre_k4_t4" | "dtr_pre_k4_t4s" | "dtr_pre_k4_t4r" => "DTR_T4_BLK",
-        "dtr_pre_gen16" => "DTR_GEN16_BLK",
-        "dtr_pre_gen8" => "DTR_GEN8_BLK",
-        _ => "DTR_GEN4_BLK",
+        _ => match t.tile {
+            128 => "PTR_GEN16_BLK",
+            64 => "DTR_GEN8_BLK",
+            _ => "DTR_GEN4_BLK",
+        },
     };
-    let only_k4 = !entry.starts_with("dtr_pre_gen");
-    prefill_source_with(
-        entry,
-        prefill_dtr_defs(
-            t.mx8,
-            only_k4,
-            t.min_blocks.map(|v| (def, v)),
-            false,
-            t.y_bf16,
-            t.o_bf16,
-        ),
-    )
+    let only_k4 = !k2 && !entry.contains("_gen");
+    let mut defs = prefill_dtr_defs(
+        t.mx8,
+        only_k4,
+        t.min_blocks.map(|v| (def, v)),
+        false,
+        t.y_bf16,
+        t.o_bf16,
+    );
+    if !only_k4 {
+        defs.push(("PRE_ONLY_DTR_GEN", 1));
+        defs.push(("PRE_ONLY_NT", pre_nt(t.tile)));
+        if k2 {
+            defs.push(("PRE_ONLY_K2_GEN", 1));
+        }
+        // One branch: the K2 form's own, else the gen dispatch's.
+        let (bits, book) = if k2 { (t.bits, t.book) } else { pgen_branch(t) };
+        defs.push(("PRE_ONLY_BOOK", book as usize));
+        defs.push(("PRE_ONLY_K2", bits as usize));
+    }
+    prefill_source_with(entry, defs)
 }
 
 dtr_mma_kernel! {
@@ -371,6 +471,11 @@ fn pre_mma_launches(t: &TrellisPreMma, step: &Step) -> Vec<Launch> {
     let has_svh = t.turned && t.ks == 1;
     let svh = if has_svh { step.read(2) } else { step.read(0) };
     let (other, bias) = epi_args(step, 2 + usize::from(has_svh), t.mode, t.ks == 1, t.rot_out);
+    let arg_bits = if t.rocm.is_some() || is_k2_form(t.bits, t.book) {
+        t.bits
+    } else {
+        t.bits / 2
+    };
     let args = vec![
         step.read(0),
         step.read(1),
@@ -381,7 +486,7 @@ fn pre_mma_launches(t: &TrellisPreMma, step: &Step) -> Vec<Launch> {
         Arg::count(t.m),
         Arg::count(t.n),
         Arg::count(t.k),
-        Arg::value(&t.bits),
+        Arg::value(&arg_bits),
         Arg::value(&t.book),
         Arg::count(usize::from(t.turned)),
         Arg::value(&t.mode),

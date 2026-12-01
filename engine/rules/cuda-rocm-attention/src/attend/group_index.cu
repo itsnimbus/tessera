@@ -30,7 +30,7 @@ static __device__ __forceinline__ u32 gi_f32_order(float v) {
 
 extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
     const void* kv, const void* kg, const void* ape, const void* kn,
-    const u32* slots, const u32* positions, float* raw, void* grp,
+    const u32* slots, const u32* positions, const float* raw_in, float* raw_out, void* grp,
     const u32* page_table, u32 seqs, u32 rows, u32 max_groups,
     u32 ratio, u32 dim, u32 rope, u32 ctx_param, u32 page_shift,
     u32 kv_bf16, u32 kg_bf16, u32 ape_bf16, u32 kn_bf16, u32 g_bf16,
@@ -39,7 +39,14 @@ extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
     if (s >= seqs) return;
     u32 tid = threadIdx.x;
     u32 row_w = dim / ratio;
-    u64 raw_slot = u64(s) * u64(ratio) * 2ull * u64(dim);
+    u64 raw_elems = u64(ratio) * 2ull * u64(dim);
+    u64 raw_slot = u64(s) * raw_elems;
+    if (raw_out != raw_in) {
+        for (u64 i = tid; i < raw_elems; i += 128u) {
+            raw_out[raw_slot + i] = raw_in[raw_slot + i];
+        }
+        prim::block_sync();
+    }
     u32 start = dim - rope;
     __shared__ float s_sum[4];
     __shared__ float s_pool[128];
@@ -50,8 +57,8 @@ extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
         u64 rbase = raw_slot + u64(sub) * 2ull * u64(dim);
         u64 src = u64(r) * u64(dim);
         for (u32 d = tid; d < dim; d += 128u) {
-            raw[rbase + d] = gi_load_f(kv, src + d, kv_bf16);
-            raw[rbase + dim + d] = gi_load_f(kg, src + d, kg_bf16);
+            raw_out[rbase + d] = gi_load_f(kv, src + d, kv_bf16);
+            raw_out[rbase + dim + d] = gi_load_f(kg, src + d, kg_bf16);
         }
         prim::block_sync();
         u32 g = p / ratio;
@@ -62,15 +69,15 @@ extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
                 float mg = attn_neg_inf();
                 for (u32 k = 0u; k < ratio; k++) {
                     u64 kb = raw_slot + u64(k) * 2ull * u64(dim);
-                    float v = raw[kb + dim + d] + gi_load_f(ape, u64(k) * dim + d, ape_bf16);
+                    float v = raw_out[kb + dim + d] + gi_load_f(ape, u64(k) * dim + d, ape_bf16);
                     if (v > mg) mg = v;
                 }
                 float sum_e = 0.0f, acc = 0.0f;
                 for (u32 k = 0u; k < ratio; k++) {
                     u64 kb = raw_slot + u64(k) * 2ull * u64(dim);
-                    float e = __expf(raw[kb + dim + d] + gi_load_f(ape, u64(k) * dim + d, ape_bf16) - mg);
+                    float e = __expf(raw_out[kb + dim + d] + gi_load_f(ape, u64(k) * dim + d, ape_bf16) - mg);
                     sum_e += e;
-                    acc += e * raw[kb + d];
+                    acc += e * raw_out[kb + d];
                 }
                 float pooled = acc / sum_e;
                 if (dim <= 128u) s_pool[d] = pooled;
@@ -230,11 +237,10 @@ static __device__ __forceinline__ void gi_topk_body(
     __shared__ u32 hist[256];
     __shared__ u32 s_prefix;
     __shared__ u32 s_rem;
-    __shared__ u32 s_out_cnt;
+    __shared__ u32 s_scan[8];
     if (tid == 0u) {
         s_prefix = 0u;
         s_rem = take;
-        s_out_cnt = 0u;
     }
     prim::block_sync();
     for (u32 pass = 0u; pass < 4u; pass++) {
@@ -263,9 +269,22 @@ static __device__ __forceinline__ void gi_topk_body(
         prim::block_sync();
     }
     u32 thr = s_prefix;
-    for (u32 g = tid; g < complete; g += 256u) {
-        if (gi_f32_order(sc[g]) > thr) {
-            u32 slot_i = atomicAdd(&s_out_cnt, 1u);
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 cnt = 0u;
+    for (u32 g0 = 0u; g0 < complete; g0 += 256u) {
+        u32 g = g0 + tid;
+        u32 hit = (g < complete && gi_f32_order(sc[g]) > thr) ? 1u : 0u;
+        u32 bmask = __ballot_sync(0xFFFFFFFFu, hit != 0u);
+        u32 w_off = __popc(bmask & ((1u << lane) - 1u));
+        if (lane == 31u) s_scan[warp] = __popc(bmask);
+        prim::block_sync();
+        u32 w_base = 0u;
+        for (u32 w = 0u; w < warp; w++) w_base += s_scan[w];
+        u32 tile_tot = 0u;
+        for (u32 w = 0u; w < 8u; w++) tile_tot += s_scan[w];
+        if (hit != 0u) {
+            u32 slot_i = cnt + w_base + w_off;
             if (slot_i < take) {
                 u32 base = slot_i * ratio;
                 for (u32 sub = 0u; sub < ratio; sub++) {
@@ -273,10 +292,10 @@ static __device__ __forceinline__ void gi_topk_body(
                 }
             }
         }
+        cnt += tile_tot;
+        prim::block_sync();
     }
-    prim::block_sync();
     if (tid == 0u) {
-        u32 cnt = s_out_cnt;
         for (u32 g = 0u; g < complete && cnt < take; g++) {
             if (gi_f32_order(sc[g]) == thr) {
                 u32 base = cnt * ratio;

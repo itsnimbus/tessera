@@ -151,7 +151,7 @@ fn takes_routed(book: &str, id: u32) {
         .adding(rule())
         .pinned(pins(book))
         .favoring(NAME);
-    device.platform = Platform::assumed(Limits::assumed());
+    device.platform = Platform::assumed(Limits::assumed()).into();
     let sizes = [(Seqs, 2), (Rows, ROWS as u64), (Context, 16)];
     let plan = lower(&step, 0, &sizes, &device).unwrap();
     let taken: Vec<_> = plan.steps.iter().filter(|s| s.rule == NAME).collect();
@@ -196,7 +196,7 @@ fn module_takes_shards() {
             .favoring(NAME)
             .zoned(Cluster::mesh(ranks, tessera_lower::ZoneKind::Gpu))
             .ranked((0..ranks as u32).collect());
-        device.platform = Platform::assumed(Limits::assumed());
+        device.platform = Platform::assumed(Limits::assumed()).into();
         let routed = (c.stack.layers - c.dense_layers) as usize;
         let sizes = [(Seqs, 2), (Rows, ROWS as u64), (Context, 16)];
         for rank in 0..ranks as u32 {

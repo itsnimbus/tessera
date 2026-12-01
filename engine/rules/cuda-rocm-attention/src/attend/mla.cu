@@ -7,8 +7,21 @@
 #ifndef MLA_MIN_BLOCKS
 #define MLA_MIN_BLOCKS 2
 #endif
+#define THREAD_NAME(N, NAME) t ## N ## _ ## NAME
+#define THREAD_ENTRY(N, NAME) THREAD_NAME(N, NAME)
+#ifdef Y_BF16
+#define REDUCE_FORM_(NAME) bf16_ ## NAME
+#define REDUCE_FORM(NAME) REDUCE_FORM_(NAME)
+#else
+#define REDUCE_FORM(NAME) NAME
+#endif
 #ifndef MLA_REDUCE_THREADS
 #define MLA_REDUCE_THREADS 160
+#endif
+#if MLA_REDUCE_THREADS == 160
+#define MLA_REDUCE_NAME tessera_mla_reduce
+#else
+#define MLA_REDUCE_NAME THREAD_ENTRY(MLA_REDUCE_THREADS, tessera_mla_reduce)
 #endif
 #ifndef MLA_REDUCE_MIN_BLOCKS
 #define MLA_REDUCE_MIN_BLOCKS 4
@@ -719,7 +732,12 @@ MLA_I4_MX8_DEF(tessera_mla_attend_int4_v512, 256, MLA_MIN_BLOCKS, 1u)
 MLA_I4_MX8_DEF(tessera_mla_attend_int4_32_v512, 512, 1, 2u)
 
 // Combines split-K MLA partials for one row and head.
-extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCKS) void tessera_mla_reduce(
+#if MLA_REDUCE_THREADS >= 256
+#define MLA_SPLIT_LOOP _Pragma("unroll 1")
+#else
+#define MLA_SPLIT_LOOP
+#endif
+extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCKS) void REDUCE_FORM(MLA_REDUCE_NAME)(
     const float* part, mma::y_t* out, u32 lists, u32 splits, u32 out_w) {
     u32 list = blockIdx.x, tid = threadIdx.x, stride = out_w + 4u;
     if (list >= lists) return;
@@ -729,7 +747,9 @@ extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCK
     prim::block_sync();
     if (tid == 0u) {
         float best = attn_neg_inf(), denom = 0.0f;
+        MLA_SPLIT_LOOP
         for (u32 s = 0u; s < splits; s++) if (s_l[s] > 0.0f && s_m[s] > best) best = s_m[s];
+        MLA_SPLIT_LOOP
         for (u32 s = 0u; s < splits; s++) {
             float w = (s_l[s] > 0.0f) ? __expf(s_m[s] - best) : 0.0f;
             s_w[s] = w; denom += s_l[s] * w;
@@ -741,6 +761,7 @@ extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCK
         float inv = s_inv;
         float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
         u32 d4 = t4 << 2;
+        MLA_SPLIT_LOOP
         for (u32 s = 0u; s < splits; s++) if (s_w[s] > 0.0f) attn_fma4(sum, base + u64(s) * stride + d4, s_w[s]);
         mma::store_y4(out + u64(list) * out_w + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
     }
@@ -858,9 +879,17 @@ GQA_DEF(tessera_gqa_attend_bf16, u16, 1u)
 GQA_DEF(tessera_gqa_attend_f32, float, 2u)
 
 // Warp-level reduction of split-K GQA partials for head_dim 128.
-extern "C" __global__ __launch_bounds__(128, GQA_REDUCE_MIN_BLOCKS) void tessera_gqa_reduce(
+#ifndef GQA_REDUCE_THREADS
+#define GQA_REDUCE_THREADS 128
+#endif
+#if GQA_REDUCE_THREADS == 128
+#define GQA_REDUCE_NAME tessera_gqa_reduce
+#else
+#define GQA_REDUCE_NAME THREAD_ENTRY(GQA_REDUCE_THREADS, tessera_gqa_reduce)
+#endif
+extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCKS) void REDUCE_FORM(GQA_REDUCE_NAME)(
     const float* part, mma::y_t* out, u32 lists, u32 splits) {
-    u32 list = blockIdx.x * 4u + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
+    u32 list = blockIdx.x * (GQA_REDUCE_THREADS / 32u) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
     const float* base = part + u64(list) * splits * 132ull;
     float my_m = (lane < splits) ? base[u64(lane) * 132ull + 128ull] : attn_neg_inf();

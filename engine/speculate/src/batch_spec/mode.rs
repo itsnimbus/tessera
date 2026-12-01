@@ -20,6 +20,7 @@ pub(crate) trait Mode: Send {
 }
 
 /// Solo mode for one answer with tokens left to write.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Lone {
     /// Fewest tokens left that earn a promotion.
     pub least: usize,

@@ -121,7 +121,7 @@ impl Case {
             let fed = fed?;
             let feeds: Vec<View> = fed.iter().map(Tensor::view).collect();
             let timed = match pre {
-                Some(plans) if device.platform == runner.platform() => time_plans(
+                Some(plans) if device.platform == runner.platform().lower() => time_plans(
                     &mut **runner,
                     &plans,
                     &feeds,

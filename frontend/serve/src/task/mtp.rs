@@ -1,10 +1,10 @@
 //! MTP drafting, given `--mtp`. DFlash joins when `--draft` is given.
 
 use super::draft::{
-    ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, begin, drive_batch, fine_conf, front,
-    mode_tokens, open_drafter, open_target, serve, spec_len, split_links,
+    ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, auto_batch_adaptive, begin, drive_batch,
+    fine_conf, front, mode_tokens, open_drafter, open_target, serve, spec_len, split_links,
 };
-use super::generate::{VISION_PATH, check_lowering, config_with_vision};
+use super::generate::{VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -176,7 +176,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
-    let sl = spec_len(load, pair.draft_k, CostModel::mtp(), false);
+    let sl = spec_len(load, pair.draft_k, CostModel::mtp(), false, false);
     let mut spec = spec.with_spec_len(sl);
     serve(load, &settings, generate, "dfly", &mut spec)?;
     let _ = engine.dismiss();
@@ -249,10 +249,12 @@ fn serve_batch(
     } else {
         CostModel::mtp()
     };
-    let sl = fine_conf(spec_len(load, cap, cost, true));
+    let sl = fine_conf(spec_len(load, cap, cost, true, false));
+    let knob = engine.knob_reader();
     let batch = BatchMtp::new(engine, drafter, cap)
         .map_err(|e| e.to_string())?
-        .with_spec_len(sl);
+        .with_spec_len(sl)
+        .with_knobs(knob);
     run_batch_loop(load, batch, generate)?;
     let _ = engine.dismiss();
     Ok(())
@@ -266,6 +268,36 @@ fn warm_mtp(o: &Options, mtp: &mut MtpDrafter, max_rows: usize) -> Result<(), St
         })?;
     }
     Ok(())
+}
+
+/// Attaches a companion KV store to the MTP drafter.
+fn attach_mtp_kv(
+    o: &Options,
+    settings: &Settings,
+    engine: &Engine,
+    drafter: &mut MtpDrafter,
+) -> Result<(), String> {
+    if engine.host_tier_info().is_some() {
+        return Ok(());
+    }
+    let Some(mut cfg) = resolve_kv(o, settings, engine)? else {
+        return Ok(());
+    };
+    for tier in &mut cfg.tiers {
+        match &mut tier.store {
+            tessera_engine::kv::StoreKind::Ssd { path, bytes, .. } => {
+                path.push("mtp");
+                *bytes = (*bytes / 16).max(256 << 20);
+            }
+            tessera_engine::kv::StoreKind::Ram { bytes } => {
+                *bytes = (*bytes / 16).max(64 << 20);
+            }
+            tessera_engine::kv::StoreKind::Remote { .. } => {}
+        }
+    }
+    drafter
+        .set_kv_store(&cfg)
+        .map_err(|e| format!("mtp kv store: {e}"))
 }
 
 /// Loads an MLA target and its MTP layer, then serves.
@@ -287,6 +319,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let mut drafter = open_mtp(o, draft_links, &pair, &settings)?;
     let (mut engine, target) = open_target(load, target_links, pair.target, &settings)?;
+    if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
+        attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
+    }
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded target + mtp (layer {}, depth {depth}, slots {}) in {seconds:.1} s",
@@ -316,7 +351,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     } else {
         CostModel::mtp()
     };
-    let sl = fine_conf(spec_len(load, depth, cost, true));
+    let sl = fine_conf(spec_len(load, depth, cost, true, false));
     let mut spec = spec.with_spec_len(sl);
     serve(load, &settings, generate, "mtp", &mut spec)?;
     let _ = engine.dismiss();
@@ -398,6 +433,9 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         .map_err(|e| e.to_string())
     })?;
     let (mut engine, target) = open_target(load, target_links, combined, &settings)?;
+    if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
+        attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
+    }
     let seconds = start.elapsed().as_secs_f64();
     eprintln!(
         "{}: loaded target + dflash (block {dflash_block}) + mtp (layer {mtp_layer}, depth {depth}, slots {}) in {seconds:.1} s",
@@ -409,17 +447,25 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_decode)?;
     let generate = front(load, b.mode, &engine, target, &settings)?;
+    let auto = auto_batch_adaptive(
+        o.slots,
+        load.given("--spec-len").is_some(),
+        engine.moe_shape(),
+    );
     let d_sl = fine_conf(spec_len(
         load,
         dflash_block - 1,
         CostModel::dual_dflash(),
         false,
+        auto,
     ));
-    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true));
+    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, auto));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&generate));
     if o.slots > 1 {
+        let knob = engine.knob_reader();
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .with_knobs(knob);
         run_batch_loop(load, batch, generate)?;
         let _ = engine.dismiss();
         return Ok(());

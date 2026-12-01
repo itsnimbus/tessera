@@ -214,6 +214,26 @@ fn mix_join_expand() {
 }
 
 #[test]
+fn clip_lane_threshold() {
+    let settings = tessera_run_device::testing::host();
+    let mut dev = Device::guess(&settings).favoring("lane_l2_clip");
+    dev.knobs.parse("l2_clip:lane_min=8,rows=3..4").unwrap();
+    for (rows, width, lane) in [(3, 8, true), (2, 8, false), (3, 10, false), (3, 4, false)] {
+        let m = Model::new(vec![Dim::bounded(Rows, 4), Dim::fixed(Hidden, width)]);
+        let [x] = m.entry(
+            EntryKind::Forward,
+            [Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, Hidden], DType::F32),
+            }],
+        );
+        let g = m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))]);
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        assert_eq!(plan.steps[0].rule == "lane_l2_clip", lane);
+    }
+}
+
+#[test]
 fn l2_clip_fused() {
     let mut noise = Noise(307);
     for &(rows, heads, width, with_scale, with_log) in &[

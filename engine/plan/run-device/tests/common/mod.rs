@@ -39,6 +39,7 @@ pub struct MockState {
     pub launched: Vec<(u32, u32, u32, u32)>,
     recording: Option<(Vec<u64>, Vec<HandOp>, Vec<StampOp>)>,
     pub last_replayed: Vec<u64>,
+    pub last_chunks: Option<(usize, usize)>,
     pub mem: HashMap<u64, Vec<u8>>,
     pub pinned: HashMap<u64, Box<[u8]>>,
     pub globals: HashMap<u64, u64>,
@@ -401,6 +402,10 @@ impl Device for TinyDevice {
     fn replay(&self, graph: &TinyGraph) -> Result<(), GpuError> {
         self.state().replay_graph(graph);
         Ok(())
+    }
+    fn replay_chunks(&self, graph: &TinyGraph, chunks: (usize, usize)) -> Result<(), GpuError> {
+        self.state().last_chunks = Some(chunks);
+        self.replay(graph)
     }
     fn capturing(&self) -> bool {
         self.state().recording.is_some()

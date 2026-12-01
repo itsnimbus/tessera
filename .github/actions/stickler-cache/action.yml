@@ -1,0 +1,21 @@
+name: Stickler cache
+description: >
+  Caches the stickler binary release that lint.toml names, keyed by OS,
+  architecture and version.
+outputs:
+  version:
+    description: The stickler version pinned in lint.toml.
+    value: ${{ steps.pin.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: sh
+      run: |
+        version=$(sed -n 's/^stickler\.version = "\(.*\)"$/\1/p' lint.toml)
+        dir="${XDG_CACHE_HOME:-$HOME/.cache}/tessera/stickler/$version"
+        printf 'version=%s\ndir=%s\n' "$version" "$dir" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ${{ steps.pin.outputs.dir }}
+        key: stickler-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.version }}

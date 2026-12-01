@@ -8,6 +8,7 @@ use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DimName, Graph, Parts, PathSeg};
 use tessera_interp::{Tensor, run, run_ranks};
 use tessera_lower::{Cache, Cluster, Device, Settings, Wants, Weight};
+use tessera_models::{mla, mtp};
 use tessera_speculate::{Drafter, MtpDrafter, SpecStats};
 
 pub fn kept_count(events: &[Event]) -> usize {
@@ -242,4 +243,27 @@ pub fn check_spec(
     );
     assert_eq!(ctx_got.last(), Some(&Event::Done(Reason::Context)));
     stats
+}
+
+pub fn mla_cfg(indexed: bool, ffn: u64) -> mla::Config {
+    let mut cfg = mla::Config::deepseek_small();
+    cfg.stack.max_seqs = 1;
+    cfg.stack.max_context = 24;
+    cfg.stack.ffn = ffn;
+    cfg.index = indexed.then_some(mla::Index {
+        heads: 2,
+        dim: 16,
+        keep: 8,
+        every: 1,
+        rope_interleave: true,
+    });
+    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
+    cfg
+}
+
+pub fn greedy_answers(base: &mut Engine, prompts: &[(Vec<u32>, usize)]) -> Vec<Vec<u32>> {
+    prompts
+        .iter()
+        .map(|(toks, max_tokens)| gen_ids(base, req(toks, *max_tokens)))
+        .collect()
 }

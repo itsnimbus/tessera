@@ -15,6 +15,8 @@ const WIDE: u32 = 4;
 const WARPS: u32 = 8;
 
 knob!("indexer", "warps", 1, 32);
+knob!("indexer", "max_grid_warps", 4096, 2_097_152);
+knob!("indexer", "reg_slots", 4, MAX_SLOTS as u64);
 
 /// Floats of a key one lane holds in registers.
 const MAX_SLOTS: usize = 8;
@@ -262,8 +264,8 @@ impl Sizes {
         self.rows * self.out_keys()
     }
 
-    fn per_row(&self) -> usize {
-        (MAX_WARPS / self.rows.max(1)).clamp(1, self.out_keys().max(1))
+    fn per_row(&self, cap: usize) -> usize {
+        (cap / self.rows.max(1)).clamp(1, self.out_keys().max(1))
     }
 
     fn form_tag(&self) -> String {
@@ -335,12 +337,12 @@ impl Sizes {
     source = warp_source,
     launches = warp_launches,
     shape = Shape::grid(
-        ((self.0.rows * self.0.per_row()).div_ceil(self.1 as usize), 1),
+        ((self.0.rows * self.3).div_ceil(self.1 as usize), 1),
         self.1 as usize * self.2,
     ),
 )]
 /// Sizes, SIMD groups per block, lanes per SIMD group.
-pub(crate) struct IndexerWarp(pub Sizes, pub u32, pub usize);
+pub(crate) struct IndexerWarp(pub Sizes, pub u32, pub usize, pub usize);
 
 fn warp_needs(warps: u32, lanes: usize) -> Needs {
     Needs {
@@ -387,7 +389,7 @@ fn warp_source(k: &IndexerWarp) -> Source {
 
 fn warp_launches(k: &IndexerWarp, step: &Step) -> Vec<Launch> {
     let s = &k.0;
-    let (per_row, shape) = (s.per_row(), k.shape().expect("a grid"));
+    let (per_row, shape) = (k.3, k.shape().expect("a grid"));
     let mut args = s.buffers(step);
     let head = [
         s.rows,
@@ -659,9 +661,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (sizes, reads) = find_site(tree, at)?;
     let out = sizes.out_len();
     let mut drafts = Vec::new();
+    let target = tessera_lower::module::Target {
+        rows: sizes.rows as u64,
+        chip: &tree.chip,
+    };
+    let get = |key| tree.knobs.at("indexer", key, &target);
+    let cap = get("max_grid_warps").unwrap_or(MAX_WARPS);
+    let slots = get("reg_slots").unwrap_or(MAX_SLOTS);
     let fits_warp = sizes.dim.is_multiple_of(WIDE as usize)
-        && sizes.dim <= MAX_SLOTS * tree.lanes
-        && sizes.rows <= MAX_WARPS;
+        && sizes.dim <= slots * tree.lanes
+        && sizes.rows <= cap;
     let warps = tree
         .knobs
         .get("indexer", "warps")
@@ -669,7 +678,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if fits_warp {
         drafts.push(
             Draft::new(
-                IndexerWarp(sizes, warps, tree.lanes),
+                IndexerWarp(sizes, warps, tree.lanes, sizes.per_row(cap)),
                 reads.iter().copied(),
                 out,
             )

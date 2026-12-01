@@ -17,7 +17,7 @@ use std::sync::{Arc, Once};
 use tessera_codegen::kept::Layout;
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_graph::{DimName, Graph, Parts};
-use tessera_platform::{Limits, Platform};
+use tessera_platform::{Limits, LowerPlatform};
 use tessera_sim::{Chip, Cluster, Cost, FIXED, Fit, Sample, Timings, ZoneKind, generic, known};
 
 /// Bumped whenever a stored device changes meaning.
@@ -46,9 +46,9 @@ pub struct Device {
     /// The rank this device lowers for.
     #[serde(default)]
     pub rank: u32,
-    /// The hardware as asked, with its table row.
+    /// The hardware facts that can affect lowering.
     #[serde(default)]
-    pub platform: Platform,
+    pub platform: LowerPlatform,
     timed: Timings,
     /// Timed launches on a host zone, by kernel name.
     #[serde(default)]
@@ -131,7 +131,7 @@ fn fresh() -> u64 {
 }
 
 /// The table for `name`, `fit`, or a scaled model.
-fn model(name: &str, fit: Option<Fit>, platform: &Platform) -> Option<Arc<dyn Chip>> {
+fn model(name: &str, fit: Option<Fit>, platform: &LowerPlatform) -> Option<Arc<dyn Chip>> {
     if let Some(table) = known(name) {
         return Some(Arc::from(table));
     }
@@ -167,7 +167,7 @@ impl Default for Device {
             ranks: Vec::new(),
             parts: Vec::new(),
             rank: 0,
-            platform: Platform::default(),
+            platform: LowerPlatform::default(),
             timed: Timings::default(),
             host: Timings::default(),
             favor: None,
@@ -191,7 +191,7 @@ impl Default for Device {
 }
 
 /// The platform of the GPU `settings` picks, if it opens.
-pub type Ask = fn(&Settings) -> Option<Platform>;
+pub type Ask = fn(&Settings) -> Option<LowerPlatform>;
 
 gather! {
     /// Each linked runtime may answer for its GPU.
@@ -200,7 +200,7 @@ gather! {
 }
 
 /// The GPU platform a linked runtime reports, if any.
-fn asked(settings: &Settings, backend: Backend) -> Option<Platform> {
+fn asked(settings: &Settings, backend: Backend) -> Option<LowerPlatform> {
     if let Some(asked) = ASKERS.iter().find_map(|ask| ask(settings)) {
         return Some(asked);
     }
@@ -229,27 +229,28 @@ impl Device {
             ..Self::default()
         };
         let Some(b) = settings.gpu() else {
-            return device(Platform::host(Limits::host(settings.host_lanes)));
+            return device(LowerPlatform::host(Limits::host(settings.host_lanes)));
         };
         if let Some(platform) = asked(settings, b) {
-            return device(Platform::default()).on(platform);
+            return device(LowerPlatform::default()).on(platform);
         }
         // The backend name picks which kernel texts fit.
-        device(Platform {
+        device(LowerPlatform {
             backend: b.name().into(),
-            ..Platform::assumed(Limits::assumed())
+            ..LowerPlatform::assumed(Limits::assumed())
         })
     }
 
     /// Where this machine keeps the samples for `platform`.
-    pub fn path(settings: &Settings, platform: &Platform) -> Option<PathBuf> {
+    pub fn path(settings: &Settings, platform: &LowerPlatform) -> Option<PathBuf> {
         let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
         let file: String = platform.id().chars().map(plain).collect();
         Some(settings.costs.as_ref()?.join(format!("{file}.json")))
     }
 
     /// The samples stored for `platform`, or a guess.
-    pub fn stored(platform: Platform, settings: &Settings) -> Result<Self, Error> {
+    pub fn stored(platform: impl Into<LowerPlatform>, settings: &Settings) -> Result<Self, Error> {
+        let platform = platform.into();
         let loaded = Self::path(settings, &platform).map(|p| Self::load(&p));
         let mut device = match loaded {
             Some(Err(e)) if e.kind() == ErrorKind::NotFound => Self::guess(settings),
@@ -292,7 +293,8 @@ impl Device {
     }
 
     /// The same device, on this hardware.
-    pub fn on(mut self, platform: Platform) -> Self {
+    pub fn on(mut self, platform: impl Into<LowerPlatform>) -> Self {
+        let platform = platform.into();
         // Without stored samples, the hardware names the device.
         if self.name.is_empty() && !platform.name.is_empty() {
             self.name = format!("{} {}", platform.backend, platform.name);
@@ -323,7 +325,7 @@ impl Device {
 
     /// Heavy host weights become bf16 in plans when they fit.
     pub fn stored_pins(&self, g: &Graph, sizes: &[(DimName, u64)]) -> Pins {
-        if self.platform.backend != Platform::HOST {
+        if self.platform.backend != LowerPlatform::HOST {
             return self.pins.clone();
         }
         let mut wide = self.pins.clone();
@@ -343,7 +345,7 @@ impl Device {
             }
             bytes += wide.form(&w.path).bytes(elements) as u64;
         }
-        match bytes <= self.platform.memory {
+        match bytes <= self.platform.host_memory {
             true => wide,
             false => self.pins.clone(),
         }

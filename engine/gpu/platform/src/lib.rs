@@ -9,4 +9,4 @@ pub mod pressure;
 mod pressure_test;
 
 pub use limits::Limits;
-pub use platform::Platform;
+pub use platform::{LowerPlatform, Platform};

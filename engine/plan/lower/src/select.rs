@@ -54,6 +54,8 @@ pub struct Value {
     pub share: Option<Share>,
     pub dims: u8,
     pub shape: [u32; 4],
+    /// Exact byte span when tighter than `form.bytes(len)`.
+    pub bytes: Option<usize>,
 }
 
 /// One launch, before it has buffers.
@@ -177,13 +179,23 @@ fn select_with(
     )?
     .with_compute(device.compute);
     tree.config = device.config.clone();
-    tree.knobs = device.knobs.clone();
     tree.chip = device.platform.arch.clone();
+    tree.knobs = match explain {
+        true => device
+            .knobs
+            .for_plan_traced(tree.size(DimName::Rows), &tree.chip),
+        false => device.knobs.for_plan(tree.size(DimName::Rows), &tree.chip),
+    };
     tree.lanes = device.platform.limits.lanes;
+    let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // The host plays tiles at any lane count.
-    tree.tile_lanes = match device.platform.backend == tessera_platform::Platform::HOST {
-        true => tree.lanes,
-        false => tessera_codegen::TILE_LANES,
+    tree.tile_lanes = match (
+        device.platform.backend == tessera_platform::LowerPlatform::HOST,
+        backend,
+    ) {
+        (true, _) => tree.lanes,
+        (false, Some(backend)) => tessera_codegen::tile_lanes(backend, tree.lanes),
+        (false, None) => tessera_codegen::TILE_LANES,
     };
     tree.kept_rows = device.kept_rows;
     tree.kept_alloc_rows = device.kept_alloc_rows;
@@ -236,6 +248,11 @@ fn select_with(
         cover.wanted[t.0 as usize].push(EDGE);
     }
     cover.solve_bottom_up();
+    let knob_reads = if explain {
+        tree.knobs.take_reads()
+    } else {
+        Vec::new()
+    };
     // Roots get buffers. So does whatever a chosen cover reads.
     let mut own: Vec<Option<u32>> = vec![None; tree.len()];
     // A chosen cover computes the roots inside it.
@@ -294,7 +311,13 @@ fn select_with(
             (Term::Leaf(home), _) => {
                 let len = tree.elements(t);
                 let val = e.value(len, *home, EDGE, n.form, pack_shape(&n.shape, len));
-                e.out.values[val.0 as usize].share = tree.share(t);
+                let share = tree.share(t);
+                e.out.values[val.0 as usize].share = share;
+                if let Home::Weight(w) = *home {
+                    let path = tessera_graph::PathSeg::dotted(&tree.g.weights[w as usize].path);
+                    e.out.values[val.0 as usize].bytes =
+                        device.pins.mixed_bytes(&path, share, &n.shape);
+                }
                 val
             }
             (_, None) => continue,
@@ -336,7 +359,7 @@ fn select_with(
     }
     e.out.ranks = tree.parts.ranks() as u32;
     e.out.rank = tree.rank;
-    let report = scan.map(|s| finish_report(s, &cover, &e.out));
+    let report = scan.map(|s| finish_report(s, &cover, &e.out, knob_reads));
     Ok((e.out, report))
 }
 

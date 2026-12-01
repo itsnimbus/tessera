@@ -86,18 +86,21 @@ fn pageable_filter_and_rewrite() {
         slot: slot(0, 0, 2, [256, 512, 0, 0], "trellis_k4"),
         share: None,
         part: None,
+        bytes: None,
     };
     let rotated = Loaded {
         weight: 1,
         slot: slot(0, 1024, 3, [4, 256, 512, 0], "trellis_k3_rot"),
         share: None,
         part: Some(0),
+        bytes: None,
     };
     let experts = Loaded {
         weight: 2,
         slot: slot(0, 4096, 3, [8, 256, 512, 0], "trellis_k3_mul1"),
         share: None,
         part: None,
+        bytes: None,
     };
     assert!(!is_pageable(&dense));
     assert!(!is_pageable(&rotated));

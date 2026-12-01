@@ -19,7 +19,7 @@ while :; do
         exit 0
     fi
     cat "$tmp/err" >&2
-    grep -qiE 'HTTP 5[0-9][0-9]|rate limit|timeout|timed out|connection|EOF' "$tmp/err" || exit 1
+    grep -qiE 'HTTP (5[0-9][0-9]|618)|rate limit|timeout|timed out|connection|EOF' "$tmp/err" || exit 1
     now=$(date +%s)
     if [ -z "$deadline" ]; then
         gh api rate_limit --jq ".resources.$resource | \"\(.remaining) \(.reset)\"" >"$tmp/limit" ||

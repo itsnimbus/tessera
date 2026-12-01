@@ -134,6 +134,7 @@ fn mix_plan(
             },
             share,
             part: None,
+            bytes: None,
         })
         .collect();
     Plan {

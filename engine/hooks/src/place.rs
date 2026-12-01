@@ -138,5 +138,6 @@ pub fn stored_device(
     if let Some(place) = place {
         device = place.device(device);
     }
+    runner.knobs(&device.knobs, &device.platform.arch);
     Ok(device)
 }

@@ -55,6 +55,7 @@ impl<'a> Emit<'a> {
             share: None,
             dims,
             shape,
+            bytes: None,
         });
         Val(self.out.values.len() as u32 - 1)
     }

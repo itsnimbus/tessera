@@ -416,6 +416,39 @@ fn unchanged_overrides_stay() {
 }
 
 #[test]
+fn variant_files_stay() {
+    let (_g, ctx) = lock_ctx();
+    let dir = scratch_dir("variant-overrides");
+    let plan = |threads| {
+        let k = FixedKernel {
+            threads,
+            ..made_kernel("v", "variant_k")
+        };
+        make_plan(vec![64], vec![make_step(k, 0, 16)])
+    };
+    let (a, b) = (plan(128), plan(256));
+    let mut runner = open_runner_with(a.clone(), true, Some(dir.clone()));
+    runner.replan(&b).unwrap();
+    let compiles = ctx.stats_snapshot().2;
+    // The file holds the planned text of `a`.
+    assert!(runner.refresh().unwrap().is_empty());
+    runner.replan(&a).unwrap();
+    assert!(runner.refresh().unwrap().is_empty());
+    ctx.state().attr_calls.clear();
+    for plan in [&b, &a, &b] {
+        runner.replan(plan).unwrap();
+        runner.submit(0..1).unwrap();
+    }
+    // Unchanged files keep each cached plan's kernels and attrs.
+    assert!(ctx.state().attr_calls.is_empty());
+    assert_eq!(ctx.stats_snapshot().2, compiles);
+    // A second runner, like an MTP drafter, knows these texts.
+    let mut drafter = open_runner_with(b.clone(), true, Some(dir.clone()));
+    assert!(drafter.refresh().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn marked_kernel_cached() {
     let (_g, ctx) = lock_ctx();
     let marked = || FixedKernel {
@@ -455,6 +488,29 @@ fn cold_plan_timers() {
         assert_eq!(cold.spent[key].count, 1);
         assert!(!warm.spent.contains_key(key));
     }
+}
+
+#[test]
+fn prebuild_skips_compile() {
+    let (_g, ctx) = lock_ctx();
+    let mut runner = open_runner(made_plan(64, "a", "pre_a"), true);
+    let plans = [
+        made_plan(64, "b", "pre_b"),
+        made_plan(64, "c", "pre_c"),
+        made_plan(64, "b", "pre_b"),
+    ];
+    let mut jobs = Vec::new();
+    for plan in &plans {
+        runner.gather(plan, &mut jobs);
+    }
+    let before = ctx.stats_snapshot().2;
+    runner.build(jobs).unwrap();
+    // A kernel two plans share builds once.
+    assert_eq!(ctx.stats_snapshot().2, before + 2);
+    for plan in &plans {
+        runner.replan(plan).unwrap();
+    }
+    assert_eq!(ctx.stats_snapshot().2, before + 2);
 }
 
 #[test]

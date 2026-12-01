@@ -341,7 +341,7 @@ impl Held {
                 let mut moved = Vec::with_capacity(entries.len());
                 let mut shifted = false;
                 for l in entries {
-                    let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.slot.bytes());
+                    let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
                     let q = self
                         .weights
                         .get(&(l.weight, l.part))?
@@ -411,7 +411,7 @@ impl Held {
         let count = plan.buffers.len();
         let mut weights: Vec<Vec<(WeightKey, usize, usize)>> = vec![Vec::new(); count];
         for l in &plan.weights {
-            let entry = ((l.weight, l.part), l.slot.start(), l.slot.bytes());
+            let entry = ((l.weight, l.part), l.slot.start(), l.bytes());
             weights[l.slot.buffer as usize].push(entry);
         }
         for (b, entries) in weights.iter().enumerate() {
@@ -490,7 +490,7 @@ impl Held {
         let count = plan.buffers.len();
         let mut weights: Vec<Vec<(WeightKey, usize, usize)>> = vec![Vec::new(); count];
         for l in &plan.weights {
-            let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.slot.bytes());
+            let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
             let entry = ((l.weight, l.part), l.slot.start(), bytes);
             weights[l.slot.buffer as usize].push(entry);
         }
@@ -528,6 +528,11 @@ impl Held {
         self.kept_spans.clear();
         for p in self.kept.values() {
             self.kept_spans.insert((p.buffer, p.offset), p.bytes);
+        }
+        for list in self.weights.values() {
+            for p in list {
+                self.kept_spans.insert((p.buffer, p.offset), p.bytes);
+            }
         }
         Ok(replaced)
     }

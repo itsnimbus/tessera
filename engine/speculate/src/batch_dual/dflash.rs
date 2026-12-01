@@ -139,6 +139,12 @@ impl<'a> BatchDFlash<'a> {
         })
     }
 
+    /// Takes runtime knobs. `--max-batch-rows` goes after.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.core.tune(&knob);
+        self
+    }
+
     /// Configures adaptive or truncated draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
         let tokens = self.adaptive.tokens().clone();
@@ -240,6 +246,10 @@ impl<'a> BatchDFlash<'a> {
             kept.publish();
         }
         Ok(())
+    }
+
+    fn has_paused(&self) -> bool {
+        false
     }
 
     fn work(&self) -> Work {
@@ -606,7 +616,18 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
             self.core.grow_target_kv(front_len);
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let gated = self.core.target.lanes().is_some();
-            let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, req| {
+            let extra = match (&mut self.core.kept, self.core.waiting.front()) {
+                (Some(k), Some((req, _))) => {
+                    let limit = if reuse && req.visual.is_none() {
+                        req.tokens.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    k.admit_need(&req.tokens, limit, 0)
+                }
+                _ => front_len,
+            };
+            let Some((slot, skip)) = self.core.admit_front((gated, busy, extra), |kept, req| {
                 let limit = if reuse && req.visual.is_none() {
                     req.tokens.len().saturating_sub(1)
                 } else {

@@ -17,6 +17,8 @@ pub(crate) struct DeclaredKnob {
     pub name: String,
     pub least: u64,
     pub most: u64,
+    #[serde(default)]
+    pub default: Option<u64>,
 }
 
 /// The return value of `manifest()`.

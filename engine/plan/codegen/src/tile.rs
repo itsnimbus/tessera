@@ -92,15 +92,22 @@ __device__ __forceinline__ void tile_mma_bf16(tile_acc &c, const u32 *a, const u
 #define TILE_VAL(acc, e) ((acc).v[e])
 ";
 
-/// HIP: f16 wmma, split three ways to keep 22 bits.
-const HIP: &str = "#define TILE_M 16
+/// HIP: f16 wmma for `$wave` lanes, holding `$count` floats each.
+macro_rules! hip_tile {
+    ($name:ident, $wave:literal, $count:literal, $zero:literal, $rows:literal) => {
+        const $name: &str = concat!(
+            "#define TILE_M 16
 #define TILE_N 16
 #define TILE_K 16
-typedef float tile_acc __attribute__((ext_vector_type(8)));
+typedef float tile_acc __attribute__((ext_vector_type(",
+            $count,
+            ")));
 typedef _Float16 tile_half __attribute__((ext_vector_type(16)));
 typedef struct { tile_half hi; tile_half lo; } tile_a;
 typedef tile_a tile_b;
-#define TILE_ZERO(acc) acc = (tile_acc){0, 0, 0, 0, 0, 0, 0, 0}
+#define TILE_ZERO(acc) acc = (tile_acc){",
+            $zero,
+            "}
 __device__ __forceinline__ void tile_load_row(tile_a &f, const float *p, u32 s, u32 lane) {
     const float *row = p + (lane % 16) * s;
     for (u32 i = 0; i < 16; i++) {
@@ -115,21 +122,45 @@ typedef tile_a tile_held;
 #define TILE_HOLD_A(h, p, s) tile_load_row(h, p, s, lane)
 #define TILE_HELD_A(f, h) f = h
 #define TILE_MMA(c, a, b) do { \\
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a).lo, (b).hi, c); \\
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a).hi, (b).lo, c); \\
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((a).hi, (b).hi, c); } while (0)
-#define TILE_COUNT 8
-#define TILE_ROW(e) (2 * (e) + lane / 16)
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
+            $wave,
+            "((a).lo, (b).hi, c); \\
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
+            $wave,
+            "((a).hi, (b).lo, c); \\
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
+            $wave,
+            "((a).hi, (b).hi, c); } while (0)
+#define TILE_COUNT ",
+            $count,
+            "
+#define TILE_ROW(e) (",
+            $rows,
+            " * (e) + lane / 16)
 #define TILE_COL(e) (lane % 16)
 #define TILE_VAL(acc, e) ((acc)[e])
-";
+"
+        );
+    };
+}
 
-/// HIP's tile text alone, for compilers other than hiprtc.
-pub fn hip() -> &'static str {
-    HIP
+// Three f16 parts keep 22 bits. Lanes past 16 repeat.
+hip_tile!(HIP, "32", "8", "0, 0, 0, 0, 0, 0, 0, 0", "2");
+hip_tile!(HIP64, "64", "4", "0, 0, 0, 0", "4");
+
+/// Lane counts with a HIP tile layout.
+pub(crate) const HIP_LANES: [usize; 2] = [32, 64];
+
+/// HIP's tile text for `lanes`, for compilers other than hiprtc.
+pub fn hip(lanes: usize) -> &'static str {
+    match lanes {
+        64 => HIP64,
+        _ => HIP,
+    }
 }
 
 /// The CUDA text, with HIP's tile when hiprtc compiles it.
-pub fn cuda() -> String {
-    format!("#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)\n{HIP}#else\n{CUDA}#endif\n\n")
+pub fn cuda(lanes: usize) -> String {
+    let hip = hip(lanes);
+    format!("#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)\n{hip}#else\n{CUDA}#endif\n\n")
 }

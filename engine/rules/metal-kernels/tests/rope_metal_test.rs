@@ -1,6 +1,7 @@
 //! CPU parity tests for single-launch Metal RoPE.
 
 use tessera_kernels as _;
+use tessera_metal_kernels as _;
 
 use tessera_graph::DimName::{HeadDim, Heads, Rows};
 use tessera_graph::{DType, Dim, Pairs, TensorType};
