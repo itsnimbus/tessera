@@ -205,14 +205,14 @@ fn rms_warps(cfg: RowCfg, rows: usize, width: usize) -> u32 {
 
 fn rms_tree_changed(tree: &Tree, rows: usize, w_a: usize, w_b: usize) -> bool {
     let def = RowCfg::default();
-    let lane = RowCfg::of(&tree.knobs, "lane_norm");
+    let lane = RowCfg::of(tree, rows, "lane_norm");
     if rms_warps(lane, rows, w_a) != rms_warps(def, rows, w_a)
         || rms_warps(lane, rows, w_b) != rms_warps(def, rows, w_b)
     {
         return true;
     }
     if w_a == w_b {
-        let pair = RowCfg::of(&tree.knobs, "pair_rms_concat");
+        let pair = RowCfg::of(tree, rows, "pair_rms_concat");
         if rms_warps(pair, rows * 2, w_a) != rms_warps(def, rows * 2, w_a)
             || rms_warps(def, rows * 2, w_a) != rms_warps(def, rows, w_a)
         {

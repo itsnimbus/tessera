@@ -286,10 +286,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         MODE_SCALAR
     };
-    let ahead = tree
-        .knobs
-        .get("stacked", "ahead")
-        .map_or(AHEAD, |v| v as u32);
+    let ahead = crate::shape_knob(tree, xs[1], "stacked", "ahead").map_or(AHEAD, |v| v as u32);
     let kernel = Stacked {
         len: tree.elements(at),
         rows: xs[1],

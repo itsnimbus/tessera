@@ -23,6 +23,10 @@ const SPLIT_WIDTH: usize = 2048;
 /// Tie words the load estimate counts.
 const TIE_WORDS: usize = 2048;
 
+tessera_lower::knob!("fast_top_k", "row_min_rows", 1, 4096);
+tessera_lower::knob!("fast_top_k", "row_min_width", 1024, 1048576);
+tessera_lower::knob!("fast_top_k", "split_width", 256, 65536);
+tessera_lower::knob!("fast_top_k", "target_split_cap", 1, MAX_SPLITS as u64);
 tessera_lower::knob!("fast_top_k", "target_ctas", 1, 1024);
 tessera_lower::knob!("fast_top_k", "splits", 1, MAX_SPLITS as u64);
 tessera_lower::knob!("fast_top_k", "min_width", 1024, 1_048_576);
@@ -299,10 +303,8 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if !(MIN_K..=text.read(MAX_K)).contains(&k) || rows == 0 || width <= k {
         return None;
     }
-    let min_width = tree
-        .knobs
-        .get("fast_top_k", "min_width")
-        .unwrap_or(MIN_WIDTH);
+    let get = |key| tree.knobs.at("fast_top_k", key, &target);
+    let min_width = get("min_width").unwrap_or(MIN_WIDTH);
     if width < min_width {
         return None;
     }
@@ -312,15 +314,16 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
             tree.node(x).form.name()
         )));
     }
-    let target = tree
-        .knobs
-        .get("fast_top_k", "target_ctas")
-        .unwrap_or(TARGET_GROUPS);
-    let max_splits = (width / SPLIT_WIDTH).clamp(1, text.read(SPLITS));
-    let splits = tree
-        .knobs
-        .get("fast_top_k", "splits")
-        .unwrap_or_else(|| (target / rows).clamp(1, max_splits.min(TARGET_SPLITS)))
+    let target = get("target_ctas").unwrap_or(TARGET_GROUPS);
+    let max_splits =
+        (width / get("split_width").unwrap_or(SPLIT_WIDTH)).clamp(1, text.read(SPLITS));
+    let splits = get("splits")
+        .unwrap_or_else(|| {
+            (target / rows).clamp(
+                1,
+                max_splits.min(get("target_split_cap").unwrap_or(TARGET_SPLITS)),
+            )
+        })
         .clamp(1, max_splits);
     let stage = |stage, splits| Topk {
         text,
@@ -333,7 +336,9 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         whole,
     };
     if splits < 2 {
-        if rows < MIN_ROW_ROWS || width < MIN_ROW_WIDTH {
+        if rows < get("row_min_rows").unwrap_or(MIN_ROW_ROWS)
+            || width < get("row_min_width").unwrap_or(MIN_ROW_WIDTH)
+        {
             return None;
         }
         let row = stage(ROW, 1);

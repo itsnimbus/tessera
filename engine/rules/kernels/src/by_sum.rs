@@ -213,10 +213,7 @@ mod lanes {
         if !width.is_multiple_of(WIDE as usize) {
             return None;
         }
-        let ahead = tree
-            .knobs
-            .get("lane_sum", "ahead")
-            .map_or(AHEAD, |v| v as u32);
+        let ahead = crate::shape_knob(tree, rows, "lane_sum", "ahead").map_or(AHEAD, |v| v as u32);
         let kernel = LaneSum {
             rows,
             width,

@@ -173,17 +173,17 @@ fn thin_launches(k: &Thin, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let max_rows = tree.knobs.get("thin", "max_rows").unwrap_or(THIN_ROWS);
-    let knob = tree.knobs.get("thin", "split");
+    let max_rows = |rows| crate::shape_knob(tree, rows, "thin", "max_rows").unwrap_or(THIN_ROWS);
+    let knob = |rows| crate::shape_knob(tree, rows, "thin", "split");
     let keep = |m: &Matmul| {
         // `lanes` splits rows faster where it fits.
         let fallback = untiled(tree) && !lanes::fits(tree, m);
-        let splits = knob.map_or(fallback, |v| v != 0);
-        m.picked.is_none() && (splits || m.m <= max_rows)
+        let splits = knob(m.m).map_or(fallback, |v| v != 0);
+        m.picked.is_none() && (splits || m.m <= max_rows(m.m))
     };
     let (product, reads) = Product::find_if(tree, at, keep)?;
     let len = product.outputs();
-    let rows = Rows::of(product.m, max_rows, THIN_ROWS);
+    let rows = Rows::of(product.m, max_rows(product.m), THIN_ROWS);
     if !product.indexed(rows, 1) {
         return None;
     }

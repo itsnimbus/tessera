@@ -91,11 +91,18 @@ fn cache_trips(width: usize, block: bool, wide: bool, lanes: usize) -> u32 {
 }
 
 /// Whether `rows` of `width` should run one block per row.
-fn use_block(rows: usize, width: usize) -> bool {
-    width >= HUGE_WIDTH
-        || (rows <= BLOCK_ROWS && width >= BLOCK_MIN)
-        || (rows <= WIDE_BLOCK_ROWS && width >= WIDE_BLOCK_MIN)
+fn use_block(tree: &Tree, rows: usize, width: usize) -> bool {
+    let get = |key, default| crate::shape_knob(tree, rows, "lane_softmax", key).unwrap_or(default);
+    width >= get("huge_width", HUGE_WIDTH)
+        || (rows <= get("block_rows", BLOCK_ROWS) && width >= get("block_min", BLOCK_MIN))
+        || (rows <= get("wide_block_rows", WIDE_BLOCK_ROWS)
+            && width >= get("wide_block_min", WIDE_BLOCK_MIN))
 }
+tessera_lower::knob!("lane_softmax", "block_rows", 1, 8192);
+tessera_lower::knob!("lane_softmax", "wide_block_rows", 1, 8192);
+tessera_lower::knob!("lane_softmax", "block_min", 32, 8192);
+tessera_lower::knob!("lane_softmax", "wide_block_min", 32, 16384);
+tessera_lower::knob!("lane_softmax", "huge_width", 256, 65536);
 
 /// Parallel row softmax, register-cached or two-pass online.
 #[kernel]
@@ -411,7 +418,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         lanes: tree.lanes,
         rows,
         width,
-        block: use_block(rows, width),
+        block: use_block(tree, rows, width),
         wide: width.is_multiple_of(WIDE as usize),
         x_form,
         out_form,

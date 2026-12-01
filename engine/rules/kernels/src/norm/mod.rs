@@ -10,7 +10,7 @@ pub(crate) mod rms_norm;
 use crate::AHEAD;
 use tessera_graph::{Op, View};
 use tessera_lower::form::{Load as Stored, plain};
-use tessera_lower::{Knobs, T, Term, Tree};
+use tessera_lower::{T, Term, Tree};
 
 /// SIMD groups sharing one wide row in block mode.
 pub(crate) const WARPS: u32 = 8;
@@ -65,33 +65,34 @@ impl Default for RowCfg {
 
 impl RowCfg {
     /// Reads shape knobs for `kernel`, keeping defaults when unset.
-    pub(crate) fn of(knobs: &Knobs, kernel: &str) -> Self {
+    pub(crate) fn of(tree: &Tree, rows: usize, kernel: &str) -> Self {
+        let get = |key| crate::shape_knob(tree, rows, kernel, key);
         let mut cfg = Self::default();
-        if let Some(v) = knobs.get(kernel, "warps") {
+        if let Some(v) = get("warps") {
             cfg.warps = v as u32;
         }
-        if let Some(v) = knobs.get(kernel, "wide_warps") {
+        if let Some(v) = get("wide_warps") {
             cfg.wide_warps = v as u32;
         }
-        if let Some(v) = knobs.get(kernel, "block_min") {
+        if let Some(v) = get("block_min") {
             cfg.block_min = v;
         }
-        if let Some(v) = knobs.get(kernel, "wide_block_min") {
+        if let Some(v) = get("wide_block_min") {
             cfg.wide_block_min = v;
         }
-        if let Some(v) = knobs.get(kernel, "wide_warps_min") {
+        if let Some(v) = get("wide_warps_min") {
             cfg.wide_warps_min = v;
         }
-        if let Some(v) = knobs.get(kernel, "block_rows") {
+        if let Some(v) = get("block_rows") {
             cfg.block_rows = v;
         }
-        if let Some(v) = knobs.get(kernel, "wide_block_rows") {
+        if let Some(v) = get("wide_block_rows") {
             cfg.wide_block_rows = Some(v);
         }
-        if let Some(v) = knobs.get(kernel, "cache_trips") {
+        if let Some(v) = get("cache_trips") {
             cfg.cache_trips = v as u32;
         }
-        if let Some(v) = knobs.get(kernel, "ahead") {
+        if let Some(v) = get("ahead") {
             cfg.ahead = v as u32;
         }
         cfg

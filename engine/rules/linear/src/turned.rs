@@ -184,7 +184,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let m = tree.elements(x) / k;
-    let max_rows = tree.knobs.get("turned", "max_rows").unwrap_or(ROWS);
+    let max_rows = crate::shape_knob(tree, m, "turned", "max_rows").unwrap_or(ROWS);
     let block = BLOCK as usize;
     let fits = n % block == 0 && k % SPAN as usize == 0 && m <= max_rows;
     if !fits || tree.elements(suh) != k || tree.elements(svh) != n {

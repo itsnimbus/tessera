@@ -278,7 +278,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (norm_t, bias) = match_bias(tree, at, len, width)?;
     let (x, weight, eps) = match_norm(tree, norm_t, len, width)?;
     let rows = len / width;
-    let cfg = RowCfg::of(&tree.knobs, "layer_norm");
+    let cfg = RowCfg::of(tree, rows, "layer_norm");
     let block = cfg.use_block(rows, width);
     let warps = cfg.warps(width);
     let out_form = writable(tree.node(at).form);

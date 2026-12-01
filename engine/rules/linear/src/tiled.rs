@@ -11,6 +11,8 @@ use tessera_lower::{
     Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, knob,
 };
 
+knob!("tiled", "simds_m", 1, 4);
+knob!("tiled", "simds_n", 1, 4);
 knob!("tiled", "band", 1, 64);
 knob!("tiled", "block_m", 32, 128);
 knob!("tiled", "block_n", 32, 128);
@@ -741,12 +743,17 @@ fn tiled_needs(schedule: &Schedule, parts: u32, lanes: usize) -> Needs {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none())?;
-    let band = tree.knobs.get("tiled", "band").map_or(BAND, |v| v as u32);
+    let get = |key| crate::shape_knob(tree, product.m, "tiled", key);
+    let band = get("band").map_or(BAND, |v| v as u32);
     let lanes = tree.tile_lanes;
-    let block_m = tree.knobs.get("tiled", "block_m");
-    let block_n = tree.knobs.get("tiled", "block_n");
+    let block_m = get("block_m");
+    let block_n = get("block_n");
+    let (simds_m, simds_n) = (get("simds_m"), get("simds_n"));
     let matches_block = |s: &Schedule| {
-        block_m.is_none_or(|m| s.block.0 == m) && block_n.is_none_or(|n| s.block.1 == n)
+        block_m.is_none_or(|m| s.block.0 == m)
+            && block_n.is_none_or(|n| s.block.1 == n)
+            && simds_m.is_none_or(|m| s.simds.0 == m)
+            && simds_n.is_none_or(|n| s.simds.1 == n)
     };
     // Each schedule is one way, so the cheapest wins.
     let draft = |product: &Product, reads: &[Read], (choice, schedule): (usize, &Schedule)| {

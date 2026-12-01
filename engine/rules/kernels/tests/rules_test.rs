@@ -570,8 +570,10 @@ fn tiled_strided_unaligned() {
 #[test]
 fn kernel_launch_knobs() {
     let mut knobs = tessera_lower::Knobs::default();
-    knobs.parse("lane_norm:warps=4").unwrap();
+    knobs.parse("lane_norm:warps=4,chip=sm_90").unwrap();
     knobs.parse("lane_norm:block_rows=64").unwrap();
+    knobs.parse("lane_norm:warps=8,chip=sm_80").unwrap();
+    knobs.parse("lane_norm:warps=8,rows=1000").unwrap();
     knobs.parse("lane_norm:ahead=2").unwrap();
     knobs.parse("softmax:threads=64").unwrap();
     let gpu = Platform {

@@ -92,3 +92,14 @@ pub(crate) fn per_row(rows: usize, width: usize, trip: Ops, shared: f64) -> Load
         ..Load::default()
     }
 }
+
+fn shape_knob(tree: &tessera_lower::Tree, rows: usize, rule: &str, key: &str) -> Option<usize> {
+    tree.knobs.at(
+        rule,
+        key,
+        &tessera_lower::module::Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        },
+    )
+}

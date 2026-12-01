@@ -241,10 +241,10 @@ pub(crate) fn fits(tree: &Tree, m: &Matmul) -> bool {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let max_rows = tree.knobs.get("lanes", "max_rows").unwrap_or(ROWS);
-    let knob = tree.knobs.get("lanes", "split");
-    let splits = knob.map_or(untiled(tree), |v| v != 0);
-    let keep = |m: &Matmul| fits(tree, m) && (splits || m.m <= max_rows);
+    let max_rows = |rows| crate::shape_knob(tree, rows, "lanes", "max_rows").unwrap_or(ROWS);
+    let knob = |rows| crate::shape_knob(tree, rows, "lanes", "split");
+    let splits = |m| knob(m).map_or(untiled(tree), |v| v != 0);
+    let keep = |m: &Matmul| fits(tree, m) && (splits(m.m) || m.m <= max_rows(m.m));
     let (product, reads) = Product::find_if(tree, at, keep)?;
     let gap = product.form.pairs() as u32;
     let default_ahead = match (gap, product.form.heavy()) {
@@ -252,12 +252,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (0, false) => AHEAD,
         _ => 2,
     };
-    let ahead = tree
-        .knobs
-        .get("lanes", "ahead")
-        .map_or(default_ahead, |v| v as u32);
+    let ahead =
+        crate::shape_knob(tree, product.m, "lanes", "ahead").map_or(default_ahead, |v| v as u32);
     let len = product.outputs();
-    let rows = Rows::of(product.m, max_rows, ROWS);
+    let rows = Rows::of(product.m, max_rows(product.m), ROWS);
     if !product.indexed(rows, tree.lanes) {
         return None;
     }

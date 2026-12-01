@@ -4,7 +4,7 @@ use tessera_codegen::prelude::*;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Step, T, Tree, knob, load_key, sites,
+    Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, knob, load_key, sites,
 };
 
 use crate::radix::{HIST_BINS, RADIX_MAX_K, RADIX_THREADS, RadixTopK};
@@ -50,8 +50,8 @@ struct ArgmaxCfg {
 }
 
 impl ArgmaxCfg {
-    fn of(knobs: &Knobs) -> Option<Self> {
-        let get = |name, default| knobs.get("argmax", name).unwrap_or(default);
+    fn of(tree: &Tree, rows: usize) -> Option<Self> {
+        let get = |name, default| crate::shape_knob(tree, rows, "argmax", name).unwrap_or(default);
         let cfg = Self {
             parts: get("parts", PARTS),
             chunk_min_width: get("chunk_min_width", 512),
@@ -62,7 +62,7 @@ impl ArgmaxCfg {
             merge_threads: get("merge_threads", MERGE_THREADS as usize) as u32,
             merge_max: get("merge_max", MERGE_MAX as usize) as u32,
             radix_threads: get("radix_threads", RADIX_THREADS as usize) as u32,
-            cache_keys: knobs.get("argmax", "cache_keys").map(|v| v != 0),
+            cache_keys: crate::shape_knob(tree, rows, "argmax", "cache_keys").map(|v| v != 0),
         };
         let pow2 = cfg.argmax_threads.is_power_of_two()
             && cfg.chunk_threads.is_power_of_two()
@@ -542,7 +542,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first,
         whole,
     } = tree.site(at)?;
-    let cfg = ArgmaxCfg::of(&tree.knobs)?;
+    let cfg = ArgmaxCfg::of(tree, rows)?;
     let parts = cfg.parts.min(width);
     let first_peaks = |parts| {
         if width >= parts * 16 {

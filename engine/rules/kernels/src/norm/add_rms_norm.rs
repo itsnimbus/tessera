@@ -222,7 +222,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let w_form = w.map_or(F32_FORM, |o| plain(tree.node(o).form));
     let rows = len / width;
-    let cfg = RowCfg::of(&tree.knobs, "add_rms_norm");
+    let cfg = RowCfg::of(tree, rows, "add_rms_norm");
     let block = cfg.use_block(rows, width);
     let warps = cfg.warps(width);
     let make = |reads: Vec<T>, forms: [&'static dyn Stored; 3], add3: bool, choice: usize| {

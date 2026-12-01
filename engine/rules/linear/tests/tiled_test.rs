@@ -383,7 +383,7 @@ fn linear_selection_knobs() {
     let g = linear(64, 64);
     let mut dev = Device::guess(&host()).favoring("tiled");
     let base = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-    dev.knobs.parse("tiled:band=16").unwrap();
+    dev.knobs.parse("tiled:band=16,rows=8").unwrap();
     let tuned = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
     assert_ne!(
         base.steps[0].kernel.identity(),
@@ -393,7 +393,9 @@ fn linear_selection_knobs() {
     let g_thin = linear(8, 32);
     let mut dev_lanes = Device::guess(&host()).favoring("lanes");
     let mut dev_low = dev_lanes.clone();
-    dev_low.knobs.parse("lanes:max_rows=2").unwrap();
+    dev_low.knobs.parse("lanes:max_rows=2,rows=4").unwrap();
+    dev_low.knobs.parse("lanes:max_rows=8,rows=5").unwrap();
+    dev_low.knobs.parse("lanes:max_rows=8,chip=sm_80").unwrap();
     let l_base = lower(&g_thin, 0, &[(Rows, 4)], &dev_lanes).unwrap();
     let l_low = lower(&g_thin, 0, &[(Rows, 4)], &dev_low).unwrap();
     assert!(l_base.steps.iter().any(|s| s.kernel.name() == "lanes"));

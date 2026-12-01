@@ -22,3 +22,14 @@ pub use site::{
 pub use stacked::blocks;
 pub use tiled::{BF16, PARTS, SCHEDULES, Schedule, Tiled};
 pub use turned::Turned;
+
+fn shape_knob(tree: &tessera_lower::Tree, rows: usize, rule: &str, key: &str) -> Option<usize> {
+    tree.knobs.at(
+        rule,
+        key,
+        &tessera_lower::module::Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        },
+    )
+}

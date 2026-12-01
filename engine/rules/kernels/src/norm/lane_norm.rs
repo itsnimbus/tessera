@@ -962,7 +962,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let w_form = w.map_or(x_form, |o| plain(tree.node(o).form));
     let out_form = writable(tree.node(at).form);
     let rows = len / width;
-    let cfg = RowCfg::of(&tree.knobs, "lane_norm");
+    let cfg = RowCfg::of(tree, rows, "lane_norm");
     let block = cfg.use_block(rows, width);
     let kernel = LaneNorm {
         lanes: tree.lanes,

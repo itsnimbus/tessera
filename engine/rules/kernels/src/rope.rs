@@ -14,6 +14,7 @@ mod slice;
 
 use slice::{SliceRope, fused_slice};
 
+knob!("rope", "cache_trips", 0, ROPE_CACHE as u64);
 knob!("rope", "threads", 1, 1024);
 
 fn line_or_grid(len: usize, threads: usize) -> Shape {
@@ -34,9 +35,9 @@ const ROPE_CACHE: u32 = 8;
 const ROPE_SLOTS: usize = (ROPE_CACHE * 2) as usize;
 
 /// Trip count cached in registers, or zero when too wide.
-fn rope_trips(width: usize, lanes: usize) -> u32 {
+fn rope_trips(width: usize, lanes: usize, cap: u32) -> u32 {
     let trips = (width / 2).div_ceil(lanes) as u32;
-    if trips <= ROPE_CACHE { trips } else { 0 }
+    if trips <= cap { trips } else { 0 }
 }
 
 /// One thread per position, head and pair, rotating in place.
@@ -335,10 +336,12 @@ fn norm_rope<const ADJACENT: bool>(
     accepts = norm_rope_accepts,
     emits = norm_rope_emits,
     source = norm_rope_source,
-    load = norm_rope_load, load_key = load_key((self.positions, self.heads, self.width, self.adjacent, self.weighted, self.x_form.name(), self.w_form.name(), self.out_form.name())),
+    load = norm_rope_load, load_key = load_key((self.positions, self.heads, self.width, self.adjacent, self.weighted, self.x_form.name(), self.w_form.name(), self.out_form.name()))
+        ^ u64::from(self.cached != rope_trips(self.width, self.lanes, ROPE_CACHE)),
     unproven,
 )]
 pub(crate) struct NormRope {
+    cached: u32,
     pub lanes: usize,
     pub positions: usize,
     pub heads: usize,
@@ -379,7 +382,7 @@ fn norm_rope_emits(k: &NormRope, form: &dyn Stored) -> bool {
 }
 
 fn norm_rope_body(k: &NormRope) -> tessera_codegen::ir::Body {
-    let cached = rope_trips(k.width, k.lanes);
+    let cached = k.cached;
     let exact = (k.width / 2).is_multiple_of(k.lanes);
     let ir = if k.adjacent {
         norm_rope_ir::<true>
@@ -429,7 +432,7 @@ fn norm_rope_launch(k: &NormRope, step: &Step) -> Vec<Launch> {
 fn norm_rope_source(k: &NormRope) -> Source {
     let body = norm_rope_body(k);
     let base = k.name();
-    let cached = rope_trips(k.width, k.lanes);
+    let cached = k.cached;
     let mut tag = String::new();
     if cached > 0 {
         tag.push_str(&format!("_c{cached}"));
@@ -453,7 +456,7 @@ fn norm_rope_load(k: &NormRope, _: usize) -> Option<Load> {
     let body = norm_rope_body(k);
     let elems = k.positions * k.heads * k.width;
     let x_bytes = k.x_form.bytes(elems) as f64;
-    let cached = rope_trips(k.width, k.lanes) > 0;
+    let cached = k.cached > 0;
     // A cached row is read once, else twice.
     let mut reads = vec![x_bytes; 2 - usize::from(cached)];
     reads.push(4.0 * (k.positions * k.width) as f64);
@@ -683,7 +686,10 @@ fn push_fused(
             };
             drafts.push(Draft::new(kernel, reads, len).choice(1));
         } else {
+            let cap = crate::shape_knob(tree, rope.positions, "rope", "cache_trips")
+                .map_or(ROPE_CACHE, |n| n as u32);
             let kernel = NormRope {
+                cached: rope_trips(rope.width, tree.lanes, cap),
                 lanes: tree.lanes,
                 positions: rope.positions,
                 heads: rope.heads,
@@ -738,7 +744,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let xf = plain(tree.node(x).form);
     let of = writable(tree.node(at).form);
     let form = if xf.name() == of.name() { of } else { F32_FORM };
-    let threads = tree.knobs.get("rope", "threads").unwrap_or(0);
+    let threads = |rows| crate::shape_knob(tree, rows, "rope", "threads").unwrap_or(0);
     let (a_draft, positions, adjacent) = match stage {
         Stage::Rope {
             theta,
@@ -750,7 +756,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 width,
                 theta,
                 turned: turned.map_or(width / 2, |t| t as usize),
-                threads,
+                threads: threads(op_len),
             };
             (
                 Draft::new(angles, [op], op_len * width),
@@ -789,7 +795,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         heads: len / (positions * width),
         width,
         adjacent,
-        threads,
+        threads: threads(positions),
         form,
     };
     let mut drafts = vec![
