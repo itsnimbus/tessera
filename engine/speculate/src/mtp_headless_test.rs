@@ -1,6 +1,8 @@
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp, draft_mtp_batch};
-use crate::mtp_headless::{prune_batch_drafts, read_last_ext};
-use crate::spec_len::{CostModel, SpecLen};
+use crate::mtp_headless::{
+    batch_should_chain, prune_batch_drafts, read_last_ext, verify_tile_rows,
+};
+use crate::spec_len::{Calibration, CostModel, SpecLen};
 use crate::speculate::Drafter;
 use tessera_engine::testing::{
     host_settings, loopback_links, open_ranked_target, open_target, two_place,
@@ -27,6 +29,202 @@ fn prune_favors_confident() {
     assert!(out[0].len() > out[1].len());
     assert_eq!(out[0].len(), lps[0].len());
     assert_eq!(out[1].len(), lps[1].len());
+}
+
+/// Measured costs unlike the static seed: dear chain steps.
+const MEASURED: CostModel = CostModel {
+    base_ms: 28.0,
+    per_row_ms: 4.6,
+    draft_round_ms: 4.0,
+    draft_each_ms: 12.0,
+    commit_ms: 0.5,
+};
+
+/// `n` adaptive MTP policies with zero drafts allowed.
+fn policies(cost: CostModel, n: usize) -> Vec<SpecLen> {
+    let spec = SpecLen::adaptive(7, cost)
+        .with_mtp_seeds()
+        .with_levels(&[1, 2, 3, 4, 5, 6, 7])
+        .with_conf_prior()
+        .with_allow_zero();
+    vec![spec; n]
+}
+
+/// Kept drafts per stream and chained steps the drafter picks.
+fn plan(specs: &[SpecLen], lps: &[Vec<f32>]) -> (Vec<usize>, usize) {
+    let mut steps = 1;
+    while steps < 7 {
+        let seen: Vec<Vec<f32>> = lps.iter().map(|l| l[..steps].to_vec()).collect();
+        if !batch_should_chain(specs, &seen, steps, true) {
+            break;
+        }
+        steps += 1;
+    }
+    let mut out: Vec<Vec<u32>> = vec![vec![0; steps]; specs.len()];
+    let mut kept: Vec<Vec<f32>> = lps.iter().map(|l| l[..steps].to_vec()).collect();
+    prune_batch_drafts(&mut out, &mut kept, specs, true);
+    (out.iter().map(Vec::len).collect(), steps)
+}
+
+/// Expected tokens per ms of `keep` and `steps` at `cost`.
+fn rate(
+    spec: &SpecLen,
+    lps: &[Vec<f32>],
+    (keep, steps): (Vec<usize>, usize),
+    cost: CostModel,
+) -> f64 {
+    let n = keep.len();
+    let mut tokens = n as f64;
+    for (i, &k) in keep.iter().enumerate() {
+        let mut s = 1.0;
+        for j in 1..=k {
+            s *= spec.cond(j, Some(lps[i][j - 1]));
+            tokens += s;
+        }
+    }
+    let drafted: usize = keep.iter().sum();
+    let commit = if drafted > 0 {
+        cost.commit_ms * n as f64
+    } else {
+        0.0
+    };
+    tokens / (cost.verify_ms(verify_tile_rows(n + drafted)) + commit + cost.draft_ms(steps))
+}
+
+/// Feeds `fit` rounds of 4 streams timed at `MEASURED`.
+fn measure(fit: &mut Calibration, rounds: usize) {
+    for round in 0..rounds {
+        let rows = [4, 5, 8, 16, 32][round % 5];
+        let peeked = if rows > 4 { 4 } else { 0 };
+        let ms = MEASURED.verify_ms(rows) + MEASURED.commit_ms * peeked as f64;
+        fit.verify(rows, peeked, ms);
+        let steps = 1 + round % 7;
+        fit.draft(steps, MEASURED.draft_ms(steps));
+    }
+}
+
+#[test]
+fn calibration_fits_measured_costs() {
+    let mut fit = Calibration::new(CostModel::mtp());
+    measure(&mut fit, 200);
+    let got = fit.model();
+    for (got, want) in [
+        (got.base_ms, MEASURED.base_ms),
+        (got.per_row_ms, MEASURED.per_row_ms),
+        (got.draft_round_ms, MEASURED.draft_round_ms),
+        (got.draft_each_ms, MEASURED.draft_each_ms),
+        (got.commit_ms, MEASURED.commit_ms),
+    ] {
+        assert!(
+            (got - want).abs() < 0.15 * want.max(1.0),
+            "{got} vs {want}: {:?}",
+            fit.model()
+        );
+    }
+}
+
+#[test]
+fn drafts_follow_measured_costs() {
+    // Two streams the drafter predicts well, two it does not.
+    let lps = vec![vec![-0.02; 7], vec![-0.02; 7], vec![-2.5; 7], vec![-2.5; 7]];
+    let seeded = plan(&policies(CostModel::mtp(), 4), &lps);
+    let mut fit = Calibration::new(CostModel::mtp());
+    measure(&mut fit, 100);
+    let measured = plan(&policies(fit.model(), 4), &lps);
+    let spec = &policies(MEASURED, 1)[0];
+    let bare = 4.0 / (MEASURED.verify_ms(4) + MEASURED.draft_ms(1));
+    let (seeded_rate, measured_rate) = (
+        rate(spec, &lps, seeded.clone(), MEASURED),
+        rate(spec, &lps, measured.clone(), MEASURED),
+    );
+    assert_eq!(measured.0[2..], [0, 0], "{measured:?}");
+    assert!(
+        measured_rate >= bare,
+        "{measured:?}: {measured_rate} < {bare}"
+    );
+    assert!(
+        measured_rate > seeded_rate,
+        "{measured:?} at {measured_rate} vs {seeded:?} at {seeded_rate}"
+    );
+}
+
+/// Verify ms on a device that tiles past 8 rows.
+fn tiled_verify(rows: usize) -> f64 {
+    let r = verify_tile_rows(rows);
+    match r <= 8 {
+        true => 28.2 + 2.6 * (r - 1) as f64,
+        false => 50.0 + 25.0 * (r / 8).ilog2() as f64,
+    }
+}
+
+/// Verify and draft ms for rows, peeked streams and steps.
+type Device = fn(usize, usize, usize) -> (f64, f64);
+
+/// The static model's shape on a faster device.
+fn faster(rows: usize, peeked: usize, steps: usize) -> (f64, f64) {
+    let seed = CostModel::mtp();
+    let verify = seed.verify_ms(rows) + seed.commit_ms * peeked as f64;
+    (0.4 * verify, 0.4 * seed.draft_ms(steps))
+}
+
+fn tiled(rows: usize, peeked: usize, steps: usize) -> (f64, f64) {
+    let verify = tiled_verify(rows) + 0.3 * peeked as f64;
+    (verify, 3.0 + 2.5 * (steps - 1) as f64)
+}
+
+/// Tokens per ms of four closed-loop streams on `device`.
+fn serve(device: Device, fit: bool) -> f64 {
+    let probs = [0.9f64, 0.9, 0.35, 0.35];
+    let lps: Vec<Vec<f32>> = probs.iter().map(|p| vec![p.ln() as f32; 7]).collect();
+    let mut specs = policies(CostModel::mtp(), 4);
+    let mut calibration = Calibration::new(CostModel::mtp());
+    let mut noise = Noise(7);
+    let mut built = Vec::new();
+    let (mut tokens, mut ms) = (0usize, 0.0);
+    for _ in 0..600 {
+        if fit {
+            let cost = calibration.model();
+            for s in &mut specs {
+                s.cost = cost;
+            }
+        }
+        let (keep, steps) = plan(&specs, &lps);
+        let mut drafted = 0;
+        for (i, &k) in keep.iter().enumerate() {
+            let mut acc = 0;
+            while acc < k && f64::from(noise.draw()) * 0.5 + 0.5 < probs[i] {
+                acc += 1;
+            }
+            specs[i].observe(k, acc, Some(&lps[i][..k]));
+            tokens += 1 + acc;
+            drafted += k;
+        }
+        let rows = verify_tile_rows(4 + drafted);
+        let peeked = if drafted > 0 { 4 } else { 0 };
+        // A new row size first builds its plan.
+        let bucket = tessera_engine_hooks::row_bucket(4 + drafted);
+        let build = if built.contains(&bucket) {
+            0.0
+        } else {
+            built.push(bucket);
+            1500.0
+        };
+        let jitter = 1.0 + 0.08 * f64::from(noise.draw());
+        let (verify, draft) = device(rows, peeked, steps);
+        let (verify, draft) = (verify * jitter + build, draft * jitter);
+        calibration.verify(4 + drafted, peeked, verify);
+        calibration.draft(steps, draft);
+        ms += verify + draft;
+    }
+    tokens as f64 / ms
+}
+
+#[test]
+fn fit_keeps_static_shape() {
+    for device in [faster as Device, tiled] {
+        let (fixed, fitted) = (serve(device, false), serve(device, true));
+        assert!(fitted >= 0.999 * fixed, "{fitted} vs static {fixed}");
+    }
 }
 
 fn cfg_mla() -> mla::Config {

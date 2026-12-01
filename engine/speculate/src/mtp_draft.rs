@@ -570,7 +570,7 @@ pub(crate) fn draft_mtp_batch(
     }
     if !drafter.has_head() {
         return draft_batch_headless(target, drafter, jobs, taps, dual_stride, chain_n, &[], None)
-            .map(|(out, _)| out);
+            .map(|(out, _, _)| out);
     }
     let hidden = drafter.hidden();
     let wants = drafter.wants();

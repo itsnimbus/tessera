@@ -1,8 +1,10 @@
 //! Deterministic adaptive draft length controller for speculative decoding.
 
+pub(crate) use calibrate::Calibration;
 use length::{ADAPTIVE, FIXED, LENGTHS};
 use tessera_engine_comm::{Reader, Writer};
 
+mod calibrate;
 mod length;
 
 pub use tessera_engine_hooks::adaptive::ModeTokens;
@@ -61,6 +63,8 @@ pub struct CostModel {
     pub per_row_ms: f64,
     pub draft_round_ms: f64,
     pub draft_each_ms: f64,
+    /// Committing one peeked stream of a stateful target.
+    pub commit_ms: f64,
 }
 
 impl Default for CostModel {
@@ -77,6 +81,7 @@ impl CostModel {
             per_row_ms: 8.0,
             draft_round_ms: 6.0,
             draft_each_ms: 0.0,
+            commit_ms: 3.0,
         }
     }
 
@@ -87,6 +92,7 @@ impl CostModel {
             per_row_ms: 8.0,
             draft_round_ms: 2.5,
             draft_each_ms: 2.0,
+            commit_ms: 3.0,
         }
     }
 
@@ -97,6 +103,7 @@ impl CostModel {
             per_row_ms: 10.5,
             draft_round_ms: 4.5,
             draft_each_ms: 4.2,
+            commit_ms: 3.0,
         }
     }
 
@@ -107,6 +114,7 @@ impl CostModel {
             per_row_ms: 5.3,
             draft_round_ms: 5.7,
             draft_each_ms: 0.0,
+            commit_ms: 3.0,
         }
     }
 
@@ -117,6 +125,7 @@ impl CostModel {
             per_row_ms: 5.3,
             draft_round_ms: 1.6,
             draft_each_ms: 1.2,
+            commit_ms: 3.0,
         }
     }
 
@@ -377,6 +386,7 @@ impl SpecLen {
             .f64(self.cost.per_row_ms)
             .f64(self.cost.draft_round_ms)
             .f64(self.cost.draft_each_ms)
+            .f64(self.cost.commit_ms)
             .f64s(&self.seed)
             .f64(self.pos_decay)
             .f64(self.bucket_decay)
@@ -395,6 +405,7 @@ impl SpecLen {
             per_row_ms: r.f64()?,
             draft_round_ms: r.f64()?,
             draft_each_ms: r.f64()?,
+            commit_ms: r.f64()?,
         };
         let seed: [f64; MAX_K + 1] = r.f64s()?.try_into().ok()?;
         let pos_decay = r.f64()?;

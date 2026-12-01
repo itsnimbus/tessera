@@ -433,10 +433,11 @@ impl<'a> BatchMtp<'a> {
             );
         }
         let drafts = draft_mtp_batch(self.core.target, self.drafter, jobs, taps, stride, depth)?;
-        Ok((drafts, vec![Vec::new(); jobs.len()]))
+        let steps = drafts.iter().map(Vec::len).max().unwrap_or(0);
+        Ok((drafts, vec![Vec::new(); jobs.len()], steps))
     }
 
-    /// Runs batched MTP drafting and writes results to active slots.
+    /// Drafts batched MTP into active slots. Returns chained steps.
     pub(crate) fn apply_batch_mtp<'b, T>(
         &mut self,
         items: &'b [T],
@@ -444,7 +445,7 @@ impl<'a> BatchMtp<'a> {
         chain_n: usize,
         dual_spec: bool,
         project: impl Fn(&'b T) -> (usize, MtpJob<'b>),
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         let mut jobs = Vec::with_capacity(items.len());
         let mut active_idxs = Vec::with_capacity(items.len());
         for item in items {
@@ -473,7 +474,8 @@ impl<'a> BatchMtp<'a> {
             .iter()
             .filter_map(|&idx| self.active[idx].draft_vocab.limit())
             .max();
-        let (drafts_all, lps_all) = self.draft_jobs(&jobs, taps, chain_n, &batch_specs, vocab)?;
+        let (drafts_all, lps_all, steps) =
+            self.draft_jobs(&jobs, taps, chain_n, &batch_specs, vocab)?;
         for (((&idx, job), drafts), lps) in
             active_idxs.iter().zip(&jobs).zip(drafts_all).zip(lps_all)
         {
@@ -488,7 +490,7 @@ impl<'a> BatchMtp<'a> {
                 seq.draft_lps = lps;
             }
         }
-        Ok(())
+        Ok(steps)
     }
 
     /// Drafts initial MTP tokens after a prompt's final prefill chunk.
@@ -534,7 +536,7 @@ impl<'a> BatchMtp<'a> {
         } else {
             &[]
         };
-        let (mut got, mut lps) =
+        let (mut got, mut lps, _) =
             self.draft_jobs(&[job], &taps, avail, specs, act.draft_vocab.limit())?;
         act.draft_lps = lps.pop().unwrap_or_default();
         act.mtp_valid = n;

@@ -5,8 +5,8 @@ use super::{
     alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks, run_prefill_taps,
 };
 use crate::batch_spec::{
-    ActiveSeq, Admitted, BatchCore, RoundHost, Snap, batch_methods, drive_follow, drive_step,
-    notify_kept, queue_request, retire_finished, retire_from, verify_rows,
+    ActiveSeq, Admitted, BatchCore, RoundHost, Snap, Timing, batch_methods, drive_follow,
+    drive_step, notify_kept, queue_request, retire_finished, retire_from, verify_rows,
 };
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::span;
@@ -610,11 +610,14 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
             self.free_slot(s.seq.slot, s.seq.history, (s.prompt_snap, s.peak_rows));
         }
     }
-    fn take_timing(&mut self) -> Option<(u32, f64)> {
-        self.pending_timing.take()
+    fn take_timing(&mut self) -> Timing {
+        Timing {
+            step: self.pending_timing.take(),
+            ..Timing::default()
+        }
     }
-    fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
-        if let Some((rows, ms)) = timing {
+    fn apply_timing(&mut self, timing: Timing) {
+        if let Some((rows, ms)) = timing.step {
             self.adaptive.observe_step(rows as usize, ms);
         }
     }

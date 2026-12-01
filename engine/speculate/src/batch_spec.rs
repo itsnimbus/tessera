@@ -4,9 +4,10 @@ use crate::batch_dual::{BatchDfSeq, DualPeer};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::mtp_draft::{MtpDrafter, MtpJob};
-use crate::spec_len::{CostModel, SpecLen};
+use crate::spec_len::{Calibration, CostModel, SpecLen};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use std::collections::VecDeque;
+use std::time::Instant;
 use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, take};
@@ -24,7 +25,7 @@ pub(crate) mod mode;
 #[cfg(test)]
 mod mode_test;
 mod wire;
-pub(crate) use wire::{RoundHost, drive_follow, drive_step};
+pub(crate) use wire::{RoundHost, Timing, drive_follow, drive_step};
 
 /// Prompt snapshot length and peak rows of a kept tail.
 pub(crate) type Snap = (Option<usize>, usize);
@@ -462,6 +463,10 @@ pub struct BatchMtp<'a> {
     pub(crate) dual: Option<DualPeer<'a>>,
     pub(crate) depth: usize,
     pub(crate) spec_len: SpecLen,
+    /// Draft costs fit to this device's measured rounds.
+    pub(crate) calibration: Calibration,
+    /// Latencies measured this round, sent with the next.
+    pub(crate) timing: Timing,
     pub(crate) prefilling: VecDeque<PrefillSeq>,
     pub(crate) active: Vec<ActiveSeq>,
     pub(crate) reuse: bool,
@@ -493,6 +498,8 @@ impl<'a> BatchMtp<'a> {
             drafter,
             dual,
             depth,
+            calibration: Calibration::new(spec_len.cost),
+            timing: Timing::default(),
             spec_len,
             prefilling: VecDeque::new(),
             active: Vec::new(),
@@ -503,6 +510,7 @@ impl<'a> BatchMtp<'a> {
 
     /// Configures adaptive or fixed draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
+        self.calibration = Calibration::new(spec_len.cost);
         self.spec_len = spec_len;
         self
     }
@@ -625,20 +633,46 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             self.retire_slot(s.slot, s.history, s.mtp_valid);
         }
     }
-    fn take_timing(&mut self) -> Option<(u32, f64)> {
-        self.dual.as_mut().and_then(|p| p.pending_timing.take())
+    fn take_timing(&mut self) -> Timing {
+        Timing {
+            step: self.dual.as_mut().and_then(|p| p.pending_timing.take()),
+            ..std::mem::take(&mut self.timing)
+        }
     }
-    fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
-        if let (Some(peer), Some((rows, ms))) = (self.dual.as_mut(), timing) {
+    fn apply_timing(&mut self, timing: Timing) {
+        if let (Some(peer), Some((rows, ms))) = (self.dual.as_mut(), timing.step) {
             peer.adaptive.observe_step(rows as usize, ms);
         }
+        self.calibrate(timing);
     }
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         self.exec_round(admitted, follower)
     }
 }
 
+/// Milliseconds since `clock`.
+fn since(clock: Instant) -> f64 {
+    clock.elapsed().as_secs_f64() * 1e3
+}
+
 impl BatchMtp<'_> {
+    /// Fits costs to `timing` and gives every stream the fit.
+    fn calibrate(&mut self, timing: Timing) {
+        let fit = &mut self.calibration;
+        if let Some((rows, ms)) = timing.verify {
+            let (peeked, commit) = timing.commit.unwrap_or_default();
+            fit.verify(rows as usize, peeked as usize, ms + commit);
+        }
+        if let Some((steps, ms)) = timing.draft {
+            fit.draft(steps as usize, ms);
+        }
+        let cost = fit.model();
+        self.spec_len.cost = cost;
+        for seq in &mut self.active {
+            seq.spec.cost = cost;
+        }
+    }
+
     pub(crate) fn can_reuse(&self) -> bool {
         self.reuse && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
     }
@@ -843,7 +877,9 @@ impl BatchMtp<'_> {
         let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
         self.ensure_pages(&rows)?;
         let peek = self.core.target.stateful() && spans.iter().any(|&(_, k)| k > 0);
+        let clock = Instant::now();
         let (mut out, raw_taps) = self.step_verify_batch(&rows, sampling, peek)?;
+        self.timing.verify = Some((rows.len() as u32, since(clock)));
         let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
@@ -891,7 +927,9 @@ impl BatchMtp<'_> {
             }
         }
         if peek {
+            let clock = Instant::now();
             self.core.target.commit_rows(&keep)?;
+            self.timing.commit = Some((s_count as u32, since(clock)));
         }
         let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
@@ -932,7 +970,8 @@ impl BatchMtp<'_> {
                 }
             }
             let chain_n = jobs.iter().map(|j| j.avail).min().unwrap_or(0);
-            self.apply_batch_mtp(&jobs, &raw_taps, chain_n, false, |j| {
+            let clock = Instant::now();
+            let steps = self.apply_batch_mtp(&jobs, &raw_taps, chain_n, false, |j| {
                 (
                     j.active_idx,
                     MtpJob {
@@ -944,6 +983,7 @@ impl BatchMtp<'_> {
                     },
                 )
             })?;
+            self.timing.draft = Some((steps as u32, since(clock)));
         }
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);

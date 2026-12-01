@@ -6,6 +6,56 @@ use tessera_engine_hooks::sample::Sampling;
 use tessera_engine_hooks::{Error, Request};
 use tessera_run::Error as RunError;
 
+/// Latencies rank 0 measured last round, for every rank.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Timing {
+    /// A whole step: verify rows and milliseconds.
+    pub(crate) step: Option<(u32, f64)>,
+    /// A verify: rows and milliseconds.
+    pub(crate) verify: Option<(u32, f64)>,
+    /// A draft: chained steps and milliseconds.
+    pub(crate) draft: Option<(u32, f64)>,
+    /// A commit: peeked streams and milliseconds.
+    pub(crate) commit: Option<(u32, f64)>,
+}
+
+impl Timing {
+    fn parts(&self) -> [Option<(u32, f64)>; 4] {
+        [self.step, self.verify, self.draft, self.commit]
+    }
+
+    fn encode(&self, w: &mut Writer) {
+        for part in self.parts() {
+            match part {
+                Some((n, ms)) => {
+                    w.u32(1).u32(n).f64(ms);
+                }
+                None => {
+                    w.u32(0);
+                }
+            }
+        }
+    }
+
+    fn decode(r: &mut Reader) -> Option<Self> {
+        let mut parts = [None; 4];
+        for part in &mut parts {
+            *part = match r.u32()? {
+                0 => None,
+                1 => Some((r.u32()?, r.f64()?)),
+                _ => return None,
+            };
+        }
+        let [step, verify, draft, commit] = parts;
+        Some(Self {
+            step,
+            verify,
+            draft,
+            commit,
+        })
+    }
+}
+
 /// Shared coordinator and follower lifecycle for batched speculative loops.
 pub(crate) trait RoundHost<'a> {
     fn core(&mut self) -> &mut BatchCore<'a>;
@@ -13,10 +63,10 @@ pub(crate) trait RoundHost<'a> {
     fn collect_cancelled(&self) -> Vec<u32>;
     fn admit_local(&mut self) -> Vec<Admitted>;
     fn retire_slots(&mut self, slots: &[u32]);
-    fn take_timing(&mut self) -> Option<(u32, f64)> {
-        None
+    fn take_timing(&mut self) -> Timing {
+        Timing::default()
     }
-    fn apply_timing(&mut self, _timing: Option<(u32, f64)>) {}
+    fn apply_timing(&mut self, _timing: Timing) {}
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error>;
 }
 
@@ -76,7 +126,7 @@ pub(crate) fn encode_round(
     hash: u32,
     cancelled: &[u32],
     admitted: &[Admitted],
-    timing: Option<(u32, f64)>,
+    timing: Timing,
 ) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.u32(BATCH_STEP_TAG)
@@ -91,18 +141,11 @@ pub(crate) fn encode_round(
             .u32s(&a.request.stop);
         a.request.sampling.encode(&mut w);
     }
-    match timing {
-        Some((rows, ms)) => {
-            w.u32(1).u32(rows).f64(ms);
-        }
-        None => {
-            w.u32(0);
-        }
-    }
+    timing.encode(&mut w);
     w.0
 }
 
-pub(crate) type DecodedRound = (u32, Vec<u32>, Vec<Admitted>, Option<(u32, f64)>);
+pub(crate) type DecodedRound = (u32, Vec<u32>, Vec<Admitted>, Timing);
 
 pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     let mut r = Reader(bytes);
@@ -133,10 +176,6 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
             sink: None,
         });
     }
-    let timing = match r.u32()? {
-        0 => None,
-        1 => Some((r.u32()?, r.f64()?)),
-        _ => return None,
-    };
+    let timing = Timing::decode(&mut r)?;
     Some((hash, cancelled, admitted, timing))
 }

@@ -664,7 +664,8 @@ impl BatchMtp<'_> {
                     tap_row_off: j.tap_row_off,
                 },
             )
-        })
+        })?;
+        Ok(())
     }
 
     fn run_dual_df_jobs(

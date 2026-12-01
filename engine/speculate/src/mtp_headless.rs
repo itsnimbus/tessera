@@ -352,7 +352,7 @@ pub(crate) fn draft_mtp_headless(
 }
 
 /// Per-stream drafted token lists paired with optional softmax log-probs.
-pub(crate) type BatchDrafts = (Vec<Vec<u32>>, Vec<Vec<f32>>);
+pub(crate) type BatchDrafts = (Vec<Vec<u32>>, Vec<Vec<f32>>, usize);
 
 /// Runs batched headless MTP drafting with optional multi-slot adaptive pruning.
 #[allow(clippy::too_many_arguments)]
@@ -368,7 +368,7 @@ pub(crate) fn draft_batch_headless(
 ) -> Result<BatchDrafts, Error> {
     let n = jobs.len();
     if n == 0 || chain_n == 0 {
-        return Ok((vec![Vec::new(); n], vec![Vec::new(); n]));
+        return Ok((vec![Vec::new(); n], vec![Vec::new(); n], 0));
     }
     let hidden = drafter.hidden();
     let wants = drafter.wants();
@@ -460,14 +460,15 @@ pub(crate) fn draft_batch_headless(
             cur_dev = None;
         }
     }
+    let steps = out[0].len();
     if adaptive {
         prune_batch_drafts(&mut out, &mut lps, specs, target.stateful());
     }
-    Ok((out, lps))
+    Ok((out, lps, steps))
 }
 
 /// Effective verify rows across decode and tiled kernels.
-fn verify_tile_rows(rows: usize) -> usize {
+pub(crate) fn verify_tile_rows(rows: usize) -> usize {
     let bucket = row_bucket(rows);
     if bucket <= 8 {
         bucket
@@ -484,7 +485,11 @@ fn pick_batch_prefix(
     cost: crate::spec_len::CostModel,
     stateful: bool,
 ) -> (usize, f64) {
-    let commit_ms = if stateful { 3.0 * n as f64 } else { 0.0 };
+    let commit_ms = if stateful {
+        cost.commit_ms * n as f64
+    } else {
+        0.0
+    };
     let base_draft_ms = cost.draft_ms(drafted);
     let mut best_m = 0usize;
     let mut best_rate = (n as f64) / (cost.verify_ms(verify_tile_rows(n)) + base_draft_ms);
@@ -531,7 +536,12 @@ fn batch_cands(
 }
 
 /// Whether another batched MTP step beats its marginal cost.
-fn batch_should_chain(specs: &[SpecLen], lps: &[Vec<f32>], step: usize, stateful: bool) -> bool {
+pub(crate) fn batch_should_chain(
+    specs: &[SpecLen],
+    lps: &[Vec<f32>],
+    step: usize,
+    stateful: bool,
+) -> bool {
     let n = specs.len();
     if n == 1 {
         let slice = (!lps[0].is_empty()).then_some(lps[0].as_slice());
