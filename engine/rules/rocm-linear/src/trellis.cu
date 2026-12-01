@@ -165,10 +165,11 @@ TESSERA_FN void store_out_block(const v8f* acc, float out[ROWS][128], const floa
     }
 }
 
-template <u32 NT>
+// `W` words hold one 64-tile block: 512 per code bit.
+template <u32 NT, u32 W = 2048u>
 union alignas(16) dtr_smem {
     struct {
-        u32 wtiles[2048];
+        u32 wtiles[W];
         u32 w_lds[8][192];
         _Float16 x_hi[NT * 2048u];
         _Float16 x_lo[NT * 2048u];
@@ -249,8 +250,8 @@ TESSERA_FN dtr_cta init_dtr_cta(const u8* w, u32 n, u32 k, u32 ks, u32 bits) {
     return c;
 }
 
-template <u32 NT>
-TESSERA_FN void stage_dtr_x(dtr_smem<NT>& sm, const float* x, const float* suh, u32 r0, u32 m,
+template <u32 NT, u32 W>
+TESSERA_FN void stage_dtr_x(dtr_smem<NT, W>& sm, const float* x, const float* suh, u32 r0, u32 m,
                             u32 k, u32 k_off, u32 j, u32 lane, bool rot) {
     float sv[4];
     if (rot) trellis::load4(suh + k_off, sv);
@@ -270,8 +271,9 @@ TESSERA_FN void stage_dtr_x(dtr_smem<NT>& sm, const float* x, const float* suh, 
     prim::block_sync();
 }
 
-template <u32 NT>
-TESSERA_FN void wmma_dtr_x(const dtr_smem<NT>& sm, f16x16 wf, v8f (&acc)[NT], u32 u, u32 lane) {
+template <u32 NT, u32 W>
+TESSERA_FN void wmma_dtr_x(const dtr_smem<NT, W>& sm, f16x16 wf, v8f (&acc)[NT], u32 u,
+                           u32 lane) {
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 x_off = (ti * 8u + u) * 256u + (lane & 15u) * 16u;
@@ -282,8 +284,8 @@ TESSERA_FN void wmma_dtr_x(const dtr_smem<NT>& sm, f16x16 wf, v8f (&acc)[NT], u3
     }
 }
 
-template <u32 K, u32 BOOK, bool TURNED, bool SPLIT, u32 NT>
-TESSERA_FN void rocm_dtr_run(dtr_smem<NT>& sm, const float* x, const u8* w, const float* suh,
+template <u32 K, u32 BOOK, bool TURNED, bool SPLIT, u32 NT, u32 W>
+TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W>& sm, const float* x, const u8* w, const float* suh,
                              const float* svh, float* y, u32 m, u32 n, u32 k, u32 ks) {
     dtr_cta c = init_dtr_cta<K, SPLIT, NT>(w, n, k, ks, K);
     v8f acc[NT];
@@ -655,7 +657,7 @@ TESSERA_FN void rocm_dtr_pre_gen_run(pre_smem& sm, const u16* pre, const u8* w, 
     extern "C" __global__ __launch_bounds__(256) void NAME(                                 \
         const float* x, const u8* w, const float* suh, const float* svh, float* y, u32 m,   \
         u32 n, u32 k, u32 ks, u32, u32, u32) {                                              \
-        __shared__ dtr_smem<NT> sm;                                                         \
+        __shared__ dtr_smem<NT, 512u * K> sm;                                               \
         rocm_dtr_run<K, B, T, S, NT>(sm, x, w, suh, svh, y, m, n, k, ks);                  \
     }
 
