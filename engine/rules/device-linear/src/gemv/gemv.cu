@@ -11,6 +11,9 @@
 #ifndef GEMV_MXFP8_WARPS
 #define GEMV_MXFP8_WARPS TM_WARPS
 #endif
+#ifndef GEMV_INT4_WARPS
+#define GEMV_INT4_WARPS TM_WARPS
+#endif
 #ifndef GEMV_MXFP8_PREFETCH
 #define GEMV_MXFP8_PREFETCH 1
 #endif
@@ -305,16 +308,38 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
     }
 }
 
-extern "C" __global__ __launch_bounds__(GEMV_MXFP8_WARPS * 32, GEMV_MXFP8_BLK) void tessera_gemv_mxfp8(
+#define GEMV_CAT2(a, b) a##b
+#define GEMV_CAT(a, b) GEMV_CAT2(a, b)
+#if defined(X_BF16) && defined(Y_BF16)
+#define GEMV_IO_TAG _bf16_bf16
+#elif defined(X_BF16)
+#define GEMV_IO_TAG _bf16_f32
+#elif defined(Y_BF16)
+#define GEMV_IO_TAG _f32_bf16
+#else
+#define GEMV_IO_TAG _f32_f32
+#endif
+#if GEMV_MXFP8_WARPS == 8
+#define GEMV_MXFP8_ENTRY tessera_gemv_mxfp8
+#else
+#define GEMV_MXFP8_ENTRY GEMV_CAT(GEMV_CAT(tessera_gemv_mxfp8_w, GEMV_MXFP8_WARPS), GEMV_IO_TAG)
+#endif
+#if GEMV_INT4_WARPS == 8
+#define GEMV_INT4_ENTRY tessera_gemv_int4
+#else
+#define GEMV_INT4_ENTRY GEMV_CAT(GEMV_CAT(tessera_gemv_int4_w, GEMV_INT4_WARPS), GEMV_IO_TAG)
+#endif
+
+extern "C" __global__ __launch_bounds__(GEMV_MXFP8_WARPS * 32, GEMV_MXFP8_BLK) void GEMV_MXFP8_ENTRY(
     const mma::x_t* x, const u8* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
     fg_gemv_blk<false, GEMV_MXFP8_WARPS>(x, w, other, out, n, k, mode, a, b);
 }
 
-extern "C" __global__ __launch_bounds__(TM_WARPS * 32, GEMV_INT4_BLK) void tessera_gemv_int4(
+extern "C" __global__ __launch_bounds__(GEMV_INT4_WARPS * 32, GEMV_INT4_BLK) void GEMV_INT4_ENTRY(
     const mma::x_t* x, const u8* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
-    fg_gemv_blk<true, TM_WARPS>(x, w, other, out, n, k, mode, a, b);
+    fg_gemv_blk<true, GEMV_INT4_WARPS>(x, w, other, out, n, k, mode, a, b);
 }
 
 #endif

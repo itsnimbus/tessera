@@ -20,6 +20,7 @@ tessera_lower::knob!("fast_gemv_mxfp8", "prefetch", 0, 1);
 tessera_lower::knob!("fast_gemv_mxfp8", "load_hint", 0, 2);
 tessera_lower::knob!("fast_gemv_mxfp8", "unroll", 1, 8);
 tessera_lower::knob!("fast_gemv_int4_g32", "min_blocks", 1, 16);
+tessera_lower::knob!("fast_gemv_int4_g32", "warps", 1, 16);
 
 const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
@@ -79,7 +80,42 @@ fn rocm_trip(float: f64, int: f64, shared: f64, e4m3: f64) -> Ops {
     }
 }
 
-fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
+macro_rules! warp_entries {
+    ($base:literal; $($w:literal),+) => {[
+        $([
+            concat!($base, "_w", $w, "_f32_f32"),
+            concat!($base, "_w", $w, "_f32_bf16"),
+            concat!($base, "_w", $w, "_bf16_f32"),
+            concat!($base, "_w", $w, "_bf16_bf16"),
+        ]),+
+    ]};
+}
+
+const MXFP8_ENTRIES: [[&str; 4]; 16] = warp_entries!(
+    "tessera_gemv_mxfp8";
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+);
+
+const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!(
+    "tessera_gemv_int4";
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+);
+
+fn warped_entry(
+    base: &'static str,
+    table: &[[&'static str; 4]; 16],
+    warps: usize,
+    x_bf16: bool,
+    y_bf16: bool,
+) -> &'static str {
+    if warps == WARPS || !(1..=16).contains(&warps) {
+        return base;
+    }
+    let io = usize::from(x_bf16) * 2 + usize::from(y_bf16);
+    table[warps - 1][io]
+}
+
+fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize, x_bf16: bool, y_bf16: bool) -> Spec {
     use GemvKind::*;
     let (entry, name, smem, groups, trip) = match (rocm, kind) {
         (false, Bf16 | Bf16R4 | Bf16R2) => (
@@ -97,7 +133,7 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
             trip(8, 8, 3, 48),
         ),
         (false, Mxfp8) => (
-            "tessera_gemv_mxfp8",
+            warped_entry("tessera_gemv_mxfp8", &MXFP8_ENTRIES, warps, x_bf16, y_bf16),
             "fast_gemv_mxfp8",
             512 * 4 + warps * 268 * 4,
             n.div_ceil(warps),
@@ -108,7 +144,7 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
             },
         ),
         (false, Int4) => (
-            "tessera_gemv_int4",
+            warped_entry("tessera_gemv_int4", &INT4_ENTRIES, warps, x_bf16, y_bf16),
             "fast_gemv_int4_g32",
             512 * 4 + warps * 296 * 4,
             (n / 2).div_ceil(warps),
@@ -234,7 +270,14 @@ struct FastGemv {
 
 impl FastGemv {
     fn spec(&self) -> Spec {
-        spec(self.rocm, self.kind, self.n, self.warps)
+        spec(
+            self.rocm,
+            self.kind,
+            self.n,
+            self.warps,
+            self.x_bf16,
+            self.y_bf16,
+        )
     }
 }
 
@@ -266,10 +309,10 @@ fn gemv_source(k: &FastGemv) -> Source {
     }
     let mut defs = Vec::new();
     if k.custom_warps {
-        let def = if k.kind == GemvKind::Mxfp8 {
-            "GEMV_MXFP8_WARPS"
-        } else {
-            "GEMV_BF16_WARPS"
+        let def = match k.kind {
+            GemvKind::Mxfp8 => "GEMV_MXFP8_WARPS",
+            GemvKind::Int4 => "GEMV_INT4_WARPS",
+            _ => "GEMV_BF16_WARPS",
         };
         defs.push((def, k.warps));
     }
@@ -469,7 +512,7 @@ fn check_gemv(
         };
         (threads / 32, false, None, None, None, None)
     } else {
-        let kname = spec(false, kind, n, WARPS).name;
+        let kname = spec(false, kind, n, WARPS, false, false).name;
         let min_blocks = tree.knobs.get(kname, "min_blocks").map(|v| v as u32);
         if kind == GemvKind::Mxfp8 {
             let narrow_max_n = tree
@@ -483,10 +526,8 @@ fn check_gemv(
             } else {
                 tree.knobs.get("fast_gemv_mxfp8", "warps")
             };
-            let (w, custom) = match chosen_warps {
-                Some(w) => (w, true),
-                None => (WARPS, false),
-            };
+            let w = chosen_warps.unwrap_or(WARPS);
+            let custom = w != WARPS;
             let prefetch = tree
                 .knobs
                 .get("fast_gemv_mxfp8", "prefetch")
@@ -500,6 +541,13 @@ fn check_gemv(
                 .get("fast_gemv_mxfp8", "unroll")
                 .map(|v| v as u32);
             (w, custom, min_blocks, prefetch, load_hint, unroll)
+        } else if kind == GemvKind::Int4 {
+            let w = tree
+                .knobs
+                .get("fast_gemv_int4_g32", "warps")
+                .unwrap_or(WARPS);
+            let custom = w != WARPS;
+            (w, custom, min_blocks, None, None, None)
         } else {
             let (w, custom) = match tree.knobs.get("fast_gemv_bf16", "warps") {
                 Some(w) if bf16 => (w, true),

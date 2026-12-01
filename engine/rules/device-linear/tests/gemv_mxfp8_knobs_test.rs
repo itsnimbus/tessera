@@ -10,9 +10,10 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Limits, Pins, Platform, Shape, Source, Weight, lower};
 use tessera_run::open;
+use tessera_run::overrides::{Overrides, Pending, entry as override_entry};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::linear;
-use tessera_testkit::{Noise, cosine_f32};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn mxfp8_dev(platform: Platform) -> Device {
     let mxfp8 = named("mxfp8").expect("mxfp8 form registered");
@@ -48,8 +49,26 @@ fn cuda_platform() -> Platform {
     }
 }
 
+fn with_cuda(f: impl FnOnce(Platform, &dyn Fn(tessera_lower::Plan, &Weight, &Tensor) -> Tensor)) {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let g = linear(&[Dim::bounded(Rows, 64)], 64, 64);
+    let probe = lower(&g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
+    let plat = open(probe, &settings).unwrap().platform();
+    let eval = |plan: tessera_lower::Plan, weight: &Weight, x: &Tensor| -> Tensor {
+        let mut exe = open(plan, &settings).unwrap();
+        exe.load_weight(0, weight).unwrap();
+        exe.run(&[x.view()]).unwrap().into_iter().next().unwrap()
+    };
+    f(plat, &eval);
+}
+
 #[test]
-fn fast_gemv_mxfp8_knobs_lower_and_emit_defines() {
+fn mxfp8_knobs_lower() {
     let mut dev = mxfp8_dev(cuda_platform());
     // Default (unset): 8 warps = 256 threads, no custom GEMV_MXFP8_* defines.
     let g_wide = linear(&[Dim::bounded(Rows, 64)], 2304, 3072);
@@ -77,6 +96,13 @@ fn fast_gemv_mxfp8_knobs_lower_and_emit_defines() {
             .unwrap_or("")
             .to_string()
     };
+    let entry_of = |step: &tessera_lower::Step| -> String {
+        let Source::Fixed { entry, .. } = step.kernel.source() else {
+            panic!("expected fixed source");
+        };
+        entry.to_string()
+    };
+    assert_eq!(entry_of(step), "tessera_gemv_mxfp8");
     let p_def = preamble(step);
     assert!(!p_def.contains("GEMV_MXFP8_WARPS"), "got: {p_def}");
     assert!(!p_def.contains("GEMV_MXFP8_PREFETCH"), "got: {p_def}");
@@ -100,6 +126,7 @@ fn fast_gemv_mxfp8_knobs_lower_and_emit_defines() {
     let plan_wide = lower(&g_wide, 0, &[(Rows, 1)], &dev).unwrap();
     let sw = &plan_wide.steps[0];
     assert_eq!(sw.kernel.name(), "fast_gemv_mxfp8");
+    assert_eq!(entry_of(sw), "tessera_gemv_mxfp8_w4_f32_f32");
     assert_eq!(
         sw.kernel.shape(),
         Some(Shape::Grid {
@@ -120,6 +147,7 @@ fn fast_gemv_mxfp8_knobs_lower_and_emit_defines() {
     let plan_narrow = lower(&g_narrow, 0, &[(Rows, 1)], &dev).unwrap();
     let sn = &plan_narrow.steps[0];
     assert_eq!(sn.kernel.name(), "fast_gemv_mxfp8");
+    assert_eq!(entry_of(sn), "tessera_gemv_mxfp8_w2_f32_f32");
     assert_eq!(
         sn.kernel.shape(),
         Some(Shape::Grid {
@@ -129,155 +157,295 @@ fn fast_gemv_mxfp8_knobs_lower_and_emit_defines() {
         })
     );
     assert!(preamble(sn).contains("#define GEMV_MXFP8_WARPS 2"));
+
+    // Explicit warps=8 keeps the default entry ABI.
+    let mut dev8 = mxfp8_dev(cuda_platform());
+    dev8.knobs.parse("fast_gemv_mxfp8:warps=8").unwrap();
+    let p8 = lower(&g_wide, 0, &[(Rows, 1)], &dev8).unwrap();
+    assert_eq!(entry_of(&p8.steps[0]), "tessera_gemv_mxfp8");
+    assert!(!preamble(&p8.steps[0]).contains("GEMV_MXFP8_WARPS"));
+
+    // Prefill rows=2048 never selects fast_gemv_mxfp8.
+    let g_pre = linear(&[Dim::bounded(Rows, 2048)], 2304, 3072);
+    let p_pre = lower(&g_pre, 0, &[(Rows, 2048)], &dev).unwrap();
+    assert!(
+        p_pre
+            .steps
+            .iter()
+            .all(|s| s.kernel.name() != "fast_gemv_mxfp8")
+    );
 }
 
 #[test]
-fn fast_gemv_mxfp8_knobs_gpu_parity() {
-    let Some(settings) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
-    else {
-        return;
-    };
-    let probe = lower(
-        &linear(&[Dim::bounded(Rows, 64)], 64, 64),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
-    let mxfp8 = named("mxfp8").expect("mxfp8 form registered");
-    let mut rng = Noise(0x5EED_F808);
+fn gemv_override_abi_isolation() {
+    let plat = cuda_platform();
+    let root = tessera_testkit::scratch(&format!("gemv-abi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let ov: Overrides<String> = Overrides::new(root.clone(), Backend::Cuda);
 
-    // Exercise warps={1, 2, 4, 8, 16}, prefetch={0, 1}, load_hint={0, 1, 2}, unroll={1, 2, 4, 8}
-    // across all K tail combinations (256, 512, 768, 1024, 2304) and both f32/bf16 inputs.
-    let cases = [
+    for (form_name, knob_rule, legacy, prefix) in [
         (
-            2304u64,
-            384u64,
-            false,
-            &[
-                "fast_gemv_mxfp8:warps=1",
-                "fast_gemv_mxfp8:prefetch=0",
-                "fast_gemv_mxfp8:load_hint=1",
-                "fast_gemv_mxfp8:unroll=2",
-            ][..],
+            "mxfp8",
+            "fast_gemv_mxfp8",
+            "tessera_gemv_mxfp8",
+            "tessera_gemv_mxfp8_w4",
         ),
         (
-            2304,
-            384,
-            true,
-            &[
-                "fast_gemv_mxfp8:warps=2",
-                "fast_gemv_mxfp8:prefetch=0",
-                "fast_gemv_mxfp8:load_hint=2",
-                "fast_gemv_mxfp8:unroll=4",
-            ][..],
+            "int4_g32",
+            "fast_gemv_int4_g32",
+            "tessera_gemv_int4",
+            "tessera_gemv_int4_w4",
         ),
-        (
-            2304,
-            1024,
-            true,
-            &[
-                "fast_gemv_mxfp8:warps=4",
-                "fast_gemv_mxfp8:prefetch=0",
-                "fast_gemv_mxfp8:load_hint=1",
-                "fast_gemv_mxfp8:unroll=1",
-            ][..],
-        ),
-        (
-            3072,
-            1024,
-            false,
-            &[
-                "fast_gemv_mxfp8:warps=8",
-                "fast_gemv_mxfp8:prefetch=1",
-                "fast_gemv_mxfp8:load_hint=2",
-                "fast_gemv_mxfp8:unroll=8",
-            ][..],
-        ),
-        (
-            1792,
-            512,
-            true,
-            &[
-                "fast_gemv_mxfp8:warps=16",
-                "fast_gemv_mxfp8:prefetch=0",
-                "fast_gemv_mxfp8:load_hint=0",
-                "fast_gemv_mxfp8:unroll=4",
-            ][..],
-        ),
-        (
-            768,
-            256,
-            false,
-            &[
-                "fast_gemv_mxfp8:warps=1",
-                "fast_gemv_mxfp8:prefetch=1",
-                "fast_gemv_mxfp8:load_hint=1",
-                "fast_gemv_mxfp8:unroll=8",
-            ][..],
-        ),
-        (
-            256,
-            128,
-            true,
-            &[
-                "fast_gemv_mxfp8:warps=4",
-                "fast_gemv_mxfp8:prefetch=0",
-                "fast_gemv_mxfp8:load_hint=2",
-                "fast_gemv_mxfp8:unroll=2",
-            ][..],
-        ),
-    ];
+    ] {
+        let form = named(form_name).unwrap();
+        let f32_w4_key = format!("{prefix}_f32_f32");
+        std::fs::write(ov.path(legacy), "// legacy w8 override").unwrap();
+        std::fs::write(ov.path(&f32_w4_key), "// f32/f32 w4 override").unwrap();
 
-    for (k, n, x_bf16, specs) in cases {
-        let mut dev = mxfp8_dev(plat.clone()).favoring("fast_gemv");
-        for s in specs {
-            dev.knobs.parse(s).unwrap();
-        }
-        let g = if x_bf16 {
-            bf16_io_graph(k, n)
-        } else {
-            linear(&[Dim::bounded(Rows, 64)], k, n)
-        };
-        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_mxfp8");
-
-        let w_f32: Vec<f32> = (0..(n * k) as usize).map(|_| rng.draw() * 0.25).collect();
-        let w_raw = mxfp8.pack(&w_f32);
-        let w_dec = mxfp8.unpack_all(&w_raw);
-        let x_f32: Vec<f32> = (0..k as usize).map(|_| rng.draw() * 0.5).collect();
-        let x_in = if x_bf16 {
-            Tensor::from_bytes(vec![1, k as usize], DType::Bf16, &BF16_FORM.pack(&x_f32))
-        } else {
-            Tensor::f32(vec![1, k as usize], x_f32.clone())
-        };
-        let ref_x = if x_bf16 {
-            Tensor::f32(
-                vec![1, k as usize],
-                BF16_FORM.unpack_all(&BF16_FORM.pack(&x_f32)),
-            )
-        } else {
-            Tensor::f32(vec![1, k as usize], x_f32)
-        };
-        let ref_w = vec![Tensor::f32(vec![n as usize, k as usize], w_dec)];
-        let want = run(
-            &linear(&[Dim::bounded(Rows, 64)], k, n),
-            &ref_w,
+        // Default W=8 still resolves to the legacy override key.
+        let mut dev8 = Device::default()
+            .on(plat.clone())
+            .pinned(Pins::default().pin("w", form))
+            .favoring("fast_gemv");
+        dev8.knobs.parse(&format!("{knob_rule}:warps=8")).unwrap();
+        let p8 = lower(
+            &linear(&[Dim::bounded(Rows, 64)], 1024, 256),
             0,
-            &[ref_x],
+            &[(Rows, 1)],
+            &dev8,
         )
         .unwrap();
+        let src8 = p8.steps[0].kernel.source();
+        let k8 = override_entry(&src8);
+        assert_eq!(k8, legacy);
+        assert!(matches!(
+            ov.scan(k8, false, || String::from("stock")),
+            Some(Pending::Compile { .. })
+        ));
 
-        let mut exe = open(plan, &settings).unwrap();
-        exe.load_weight(0, &Weight::Packed(mxfp8, w_raw)).unwrap();
-        let got = exe.run(&[x_in.view()]).unwrap();
-        let cos = cosine_f32(got[0].floats().unwrap(), want[0].floats().unwrap());
-        assert!(
-            cos > 0.9999,
-            "k={k} n={n} x_bf16={x_bf16} specs={specs:?}: cos={cos}"
-        );
+        // Same W=4 across (X, Y) ABIs stays isolated.
+        for (x_bf16, y_bf16, tag) in [
+            (false, false, "f32_f32"),
+            (false, true, "f32_bf16"),
+            (true, false, "bf16_f32"),
+            (true, true, "bf16_bf16"),
+        ] {
+            let mut pins = Pins::default().pin("w", form);
+            if y_bf16 {
+                pins = pins.outputs(BF16_FORM);
+            }
+            let mut dev4 = Device::default()
+                .on(plat.clone())
+                .pinned(pins)
+                .favoring("fast_gemv");
+            dev4.knobs.parse(&format!("{knob_rule}:warps=4")).unwrap();
+            let g = if x_bf16 {
+                bf16_io_graph(1024, 256)
+            } else {
+                linear(&[Dim::bounded(Rows, 64)], 1024, 256)
+            };
+            let plan = lower(&g, 0, &[(Rows, 1)], &dev4).unwrap();
+            let src = plan.steps[0].kernel.source();
+            let key = override_entry(&src);
+            let want = format!("{prefix}_{tag}");
+            assert_eq!(key, want);
+            assert_ne!(ov.path(key), ov.path(legacy));
+
+            let hit = ov.scan(key, false, || String::from("stock"));
+            if !x_bf16 && !y_bf16 {
+                assert!(
+                    matches!(hit, Some(Pending::Compile { .. })),
+                    "f32/f32 saved override must match {key}"
+                );
+            } else {
+                assert!(
+                    hit.is_none(),
+                    "f32/f32 w4 saved override must not match BF16 plan {key}"
+                );
+            }
+        }
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn unpack_output(got: &Tensor, want: &Tensor, y_bf16: bool) -> (Vec<f32>, Vec<f32>) {
+    let want_f = if y_bf16 {
+        BF16_FORM.roundtrip(want.floats().unwrap())
+    } else {
+        want.floats().unwrap().to_vec()
+    };
+    (got.floats().unwrap().to_vec(), want_f)
+}
+
+#[test]
+fn mxfp8_knobs_parity() {
+    with_cuda(|plat, eval| {
+        let mxfp8 = named("mxfp8").expect("mxfp8 form registered");
+        let mut rng = Noise(0x5EED_F808);
+
+        // Exercise knob combinations across K tails and (x_bf16, y_bf16) ABIs.
+        let cases = [
+            (2304u64, 384u64, false, false, 1u64, 0u64, 1u64, 2u64),
+            (2304, 384, true, false, 2, 0, 2, 4),
+            (2304, 1024, true, true, 4, 0, 1, 1),
+            (3072, 1024, false, false, 8, 1, 2, 8),
+            (1792, 512, true, false, 16, 0, 0, 4),
+            (768, 256, false, true, 1, 1, 1, 8),
+            (256, 128, true, true, 4, 0, 2, 2),
+            (1024, 256, false, true, 4, 0, 1, 4),
+        ];
+
+        for (k, n, x_bf16, y_bf16, warps, prefetch, load_hint, unroll) in cases {
+            let mut pins = Pins::default().pin("w", mxfp8);
+            if y_bf16 {
+                pins = pins.outputs(BF16_FORM);
+            }
+            let mut dev = Device::default()
+                .on(plat.clone())
+                .pinned(pins)
+                .favoring("fast_gemv");
+            for (name, val) in [
+                ("warps", warps),
+                ("prefetch", prefetch),
+                ("load_hint", load_hint),
+                ("unroll", unroll),
+            ] {
+                dev.knobs
+                    .parse(&format!("fast_gemv_mxfp8:{name}={val}"))
+                    .unwrap();
+            }
+            let g = if x_bf16 {
+                bf16_io_graph(k, n)
+            } else {
+                linear(&[Dim::bounded(Rows, 64)], k, n)
+            };
+            let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+            assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_mxfp8");
+
+            let w_f32: Vec<f32> = (0..(n * k) as usize).map(|_| rng.draw() * 0.25).collect();
+            let w_raw = mxfp8.pack(&w_f32);
+            let w_dec = mxfp8.unpack_all(&w_raw);
+            let x_f32: Vec<f32> = (0..k as usize).map(|_| rng.draw() * 0.5).collect();
+            let x_in = if x_bf16 {
+                Tensor::from_bytes(vec![1, k as usize], DType::Bf16, &BF16_FORM.pack(&x_f32))
+            } else {
+                Tensor::f32(vec![1, k as usize], x_f32.clone())
+            };
+            let ref_x = if x_bf16 {
+                Tensor::f32(
+                    vec![1, k as usize],
+                    BF16_FORM.unpack_all(&BF16_FORM.pack(&x_f32)),
+                )
+            } else {
+                Tensor::f32(vec![1, k as usize], x_f32)
+            };
+            let ref_w = vec![Tensor::f32(vec![n as usize, k as usize], w_dec)];
+            let want = run(
+                &linear(&[Dim::bounded(Rows, 64)], k, n),
+                &ref_w,
+                0,
+                &[ref_x],
+            )
+            .unwrap();
+
+            let got = eval(plan, &Weight::Packed(mxfp8, w_raw), &x_in);
+            let (got_f, want_f) = unpack_output(&got, &want[0], y_bf16);
+            let cos = cosine_f32(&got_f, &want_f);
+            let diff = max_abs_diff(&got_f, &want_f);
+            assert!(
+                cos > 0.9999 && diff < 0.05,
+                "k={k} n={n} x_bf16={x_bf16} y_bf16={y_bf16} w={warps} pf={prefetch} lh={load_hint} u={unroll}: cos={cos} max_abs={diff}"
+            );
+        }
+    });
+}
+
+#[test]
+fn int4_warps_parity() {
+    let int4 = named("int4_g32").unwrap();
+    let plat = cuda_platform();
+    let mut dev = Device::default()
+        .on(plat.clone())
+        .pinned(Pins::default().pin("w", int4))
+        .favoring("fast_gemv");
+    dev.knobs.parse("fast_gemv_int4_g32:warps=4").unwrap();
+    let g = linear(&[Dim::bounded(Rows, 64)], 1024, 256);
+    let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+    assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_int4_g32");
+    let Source::Fixed { entry, text, .. } = plan.steps[0].kernel.source() else {
+        panic!("expected fixed source");
+    };
+    assert_eq!(entry, "tessera_gemv_int4_w4_f32_f32");
+    let preamble = text
+        .0
+        .iter()
+        .find(|src| src.contains("TESSERA_CUDA"))
+        .unwrap()
+        .split("#line 1 ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        preamble.contains("#define GEMV_INT4_WARPS 4"),
+        "got: {preamble}"
+    );
+
+    with_cuda(|gpu_plat, eval| {
+        let mut rng = Noise(0x1474_0A19);
+        for (warps, y_bf16) in [
+            (1u64, false),
+            (4, false),
+            (4, true),
+            (8, false),
+            (16, false),
+        ] {
+            let mut pins = Pins::default().pin("w", int4);
+            if y_bf16 {
+                pins = pins.outputs(BF16_FORM);
+            }
+            let mut dev = Device::default()
+                .on(gpu_plat.clone())
+                .pinned(pins)
+                .favoring("fast_gemv");
+            dev.knobs
+                .parse(&format!("fast_gemv_int4_g32:warps={warps}"))
+                .unwrap();
+            let g = linear(&[Dim::bounded(Rows, 64)], 1024, 256);
+            let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+            assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_int4_g32");
+            let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+                panic!("expected fixed source");
+            };
+            let want_entry = if warps == 8 {
+                "tessera_gemv_int4".to_string()
+            } else if y_bf16 {
+                format!("tessera_gemv_int4_w{warps}_f32_bf16")
+            } else {
+                format!("tessera_gemv_int4_w{warps}_f32_f32")
+            };
+            assert_eq!(entry, &want_entry);
+
+            let w_f32: Vec<f32> = (0..(256 * 1024)).map(|_| rng.draw() * 0.25).collect();
+            let w_raw = int4.pack(&w_f32);
+            let w_dec = int4.unpack_all(&w_raw);
+            let x_f32: Vec<f32> = (0..1024).map(|_| rng.draw() * 0.5).collect();
+            let x_in = Tensor::f32(vec![1, 1024], x_f32);
+            let want = run(
+                &g,
+                &[Tensor::f32(vec![256, 1024], w_dec)],
+                0,
+                std::slice::from_ref(&x_in),
+            )
+            .unwrap();
+
+            let got = eval(plan, &Weight::Packed(int4, w_raw), &x_in);
+            let (got_f, want_f) = unpack_output(&got, &want[0], y_bf16);
+            let cos = cosine_f32(&got_f, &want_f);
+            let diff = max_abs_diff(&got_f, &want_f);
+            assert!(
+                cos > 0.9999 && diff < 0.05,
+                "int4 warps={warps} y_bf16={y_bf16}: cos={cos} max_abs={diff}"
+            );
+        }
+    });
 }
