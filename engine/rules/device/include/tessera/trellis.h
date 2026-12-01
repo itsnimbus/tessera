@@ -348,9 +348,13 @@ TESSERA_FN u32 shf_l(u32 lo, u32 hi, u32 shift) {
     return (shift == 0u) ? hi : __builtin_amdgcn_alignbit(hi, lo, 32u - shift);
 }
 
-// Full-rate 24-bit multiply for 16- and 20-bit states.
-TESSERA_FN u32 mul_u24_const(u32 w, u32 c) {
-    return __umul24(w, c & 0x00FFFFFFu) + (__umul24(w, c >> 24u) << 24u);
+// Low word of `w * C`, `w` < 2^24, without v_mul_lo_u32.
+template <u32 C>
+TESSERA_FN u32 mul_u24_const(u32 w) {
+    u32 lo, hi;
+    asm("v_mul_u32_u24 %0, %1, %2" : "=v"(lo) : "n"(C & 0x00FFFFFFu), "v"(w));
+    asm("v_mul_u32_u24 %0, %1, %2" : "=v"(hi) : "n"(C >> 24u), "v"(w));
+    return lo + (hi << 24u);
 }
 
 TESSERA_FN u32 shfl_u32(u32 v, u32 src) {
@@ -383,14 +387,14 @@ TESSERA_FN float narrow_f32(float v) {
 template <u32 BOOK>
 TESSERA_FN u32 decode_pair_f16x2(u32 a, u32 b) {
     if constexpr (BOOK == BOOK_MUL1) {
-        u32 za = mul_u24_const(a, MUL1), zb = mul_u24_const(b, MUL1);
+        u32 za = mul_u24_const<MUL1>(a), zb = mul_u24_const<MUL1>(b);
         u32 sa = (za & 255u) + ((za >> 8u) & 255u) + ((za >> 16u) & 255u) + (za >> 24u);
         u32 sb = (zb & 255u) + ((zb >> 8u) & 255u) + ((zb >> 16u) & 255u) + (zb >> 24u);
         return f32x2_to_f16x2(float(1024u + sa) * MUL1_SCALE + MUL1_OFFSET,
                               float(1024u + sb) * MUL1_SCALE + MUL1_OFFSET);
     } else {
-        u32 x = (mul_u24_const(a, MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-        u32 y = (mul_u24_const(b, MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        u32 x = (mul_u24_const<MCG>(a) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        u32 y = (mul_u24_const<MCG>(b) & 0x8FFF8FFFu) ^ 0x3B603B60u;
         f16x2 sum = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(y, x, 0x05040100u)) +
                     __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(y, x, 0x07060302u));
         return __builtin_bit_cast(u32, sum);
@@ -398,8 +402,8 @@ TESSERA_FN u32 decode_pair_f16x2(u32 a, u32 b) {
 }
 
 TESSERA_FN u32 decode_pmcgx_f16x2(u32 w) {
-    u32 x = (mul_u24_const(w, MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    u32 y = (mul_u24_const(w, PMCG2) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    u32 x = (mul_u24_const<MCG>(w) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    u32 y = (mul_u24_const<PMCG2>(w) & 0x8FFF8FFFu) ^ 0x3B603B60u;
     f16x2 sum = __builtin_bit_cast(f16x2, x) +
                 __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(y, y, 0x01000302u));
     return __builtin_bit_cast(u32, sum);
@@ -407,7 +411,7 @@ TESSERA_FN u32 decode_pmcgx_f16x2(u32 w) {
 
 // Decodes one pmul1x-f16 state to exact fp16x2 integers `S_j - 510`.
 TESSERA_FN u32 decode_pmul1x_f16_int_f16x2(u32 w) {
-    u32 x1 = mul_u24_const(w, PMUL1X_1), x2 = mul_u24_const(w, PMUL1X_2);
+    u32 x1 = mul_u24_const<PMUL1X_1>(w), x2 = mul_u24_const<PMUL1X_2>(w);
     u32 s0 = (x1 & 255u) + ((x1 >> 8u) & 255u) + ((x2 >> 16u) & 255u) + (x2 >> 24u);
     u32 s1 = ((x1 >> 16u) & 255u) + (x1 >> 24u) + (x2 & 255u) + ((x2 >> 8u) & 255u);
     return f32x2_to_f16x2(float(int(s0) - 510), float(int(s1) - 510));
