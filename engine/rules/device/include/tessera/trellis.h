@@ -163,14 +163,51 @@ TESSERA_FN void blk_store(const u32 reg[8], u32 tid, u32* smem) {
 
 #if defined(TESSERA_CUDA)
 
+// Packed f16x2 max of two non-negative values.
+TESSERA_FN u32 max_f16x2(u32 a, u32 b) {
+    u32 out;
+    asm("max.f16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
+    return out;
+}
+
+TESSERA_FN u32 fma_f16x2(u32 a, u32 b, u32 c) {
+    u32 out;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+}
+
+#elif defined(TESSERA_HIP)
+
+typedef float v8f __attribute__((ext_vector_type(8)));
+typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
+typedef u16 u16x2 __attribute__((ext_vector_type(2)));
+
+// Packed f16x2 max of two non-negative values, as integers.
+TESSERA_FN u32 max_f16x2(u32 a, u32 b) {
+    return __builtin_bit_cast(
+        u32, __builtin_elementwise_max(__builtin_bit_cast(u16x2, a), __builtin_bit_cast(u16x2, b)));
+}
+
+TESSERA_FN u32 fma_f16x2(u32 a, u32 b, u32 c) {
+    return __builtin_bit_cast(
+        u32, __builtin_elementwise_fma(__builtin_bit_cast(f16x2, a), __builtin_bit_cast(f16x2, b),
+                                       __builtin_bit_cast(f16x2, c)));
+}
+
+#endif
+
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
+
 // Rounds two codebook f16 values, |v| < 512, to E4M3.
 TESSERA_FN u32 narrow_f16x2_e4m3_sw(u32 h) {
-    u32 c, t, r;
-    asm("max.f16x2 %0, %1, %2;" : "=r"(c) : "r"(h & 0x7C007C00u), "r"(0x24002400u));
-    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(t) : "r"(c), "r"(0x5A005A00u), "r"(h));
-    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(c), "r"(0xDA00DA00u), "r"(t));
-    return r | (h & 0x80008000u);
+    u32 c = max_f16x2(h & 0x7C007C00u, 0x24002400u);
+    return fma_f16x2(c, 0xDA00DA00u, fma_f16x2(c, 0x5A005A00u, h)) | (h & 0x80008000u);
 }
+
+#endif
+
+#if defined(TESSERA_CUDA)
 
 // Rounds two codebook f16 values to E4M3.
 TESSERA_FN u32 narrow_f16x2_e4m3(u32 h) {
@@ -307,10 +344,6 @@ TESSERA_FN float narrow_f32(float v) {
 
 #elif defined(TESSERA_HIP)
 
-typedef float v8f __attribute__((ext_vector_type(8)));
-typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
-typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
-
 TESSERA_FN u32 shf_l(u32 lo, u32 hi, u32 shift) {
     return (shift == 0u) ? hi : __builtin_amdgcn_alignbit(hi, lo, 32u - shift);
 }
@@ -333,20 +366,8 @@ TESSERA_FN u32 ld_nc_u32(const u8* p) {
     return *reinterpret_cast<const u32*>(p);
 }
 
-// Fast-path packed f16x2-to-E4M3 RNE for bounded codebook pairs.
-TESSERA_FN u32 narrow_f16x2_e4m3_fast(u32 h) {
-    u32 norm = (h + 0x003F003Fu + ((h >> 7u) & 0x00010001u)) & 0xFF80FF80u;
-    u32 mag = h & 0x7FFF7FFFu, ge = (mag + 0x5C005C00u) & 0x80008000u;
-    if (__builtin_expect(ge == 0x80008000u, 1)) return norm;
-    const f16x2 two = {static_cast<_Float16>(2.0f), static_cast<_Float16>(2.0f)};
-    u32 sub = __builtin_bit_cast(u32, (__builtin_bit_cast(f16x2, mag) + two) - two) | (h & 0x80008000u);
-    u32 out;
-    asm("v_bfi_b32 %0, %1, %2, %3" : "=v"(out) : "v"(ge - (ge >> 15u)), "v"(norm), "v"(sub));
-    return out;
-}
-
 TESSERA_FN u32 narrow_pair_e4m3(u32 h) {
-    return narrow_f16x2_e4m3_fast(h);
+    return narrow_f16x2_e4m3_sw(h);
 }
 
 // Rounds one f16 value to E4M3, saturated at 448.
@@ -355,7 +376,7 @@ TESSERA_FN float narrow_f32(float v) {
     u32 sign = h & 0x8000u, mag = h & 0x7FFFu;
     if (mag > 0x7C00u) return f16_to_f32(sign | 0x7E00u);
     if (mag >= 0x5F00u) return f16_to_f32(sign | 0x5F00u);
-    u32 res = narrow_f16x2_e4m3_fast(u32(h)) & 0xFFFFu;
+    u32 res = narrow_f16x2_e4m3_sw(u32(h)) & 0xFFFFu;
     return f16_to_f32((res & 0x7FFFu) >= 0x5F00u ? (sign | 0x5F00u) : res);
 }
 
