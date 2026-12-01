@@ -780,11 +780,40 @@ TESSERA_FN void blk_stream_k2(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, 
     }
 }
 
+// Words in each staged table of `stage_smem`.
+constexpr u32 STAGE_WORDS = 2048u;
+
 // Streams `nb` 64-tile blocks through shared memory into MMA.
 template <u32 K, u32 BOOK, u32 NT, bool EVICT = false>
 TESSERA_FN void blk_stream(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j,
                            bool aligned, const word_map& wm, u32 nw[8], u32* wtiles, const u32* xb,
                            u32 xts, float acc[NT][4]) {
+    constexpr u32 BW = 512u * K;
+    if constexpr (2u * BW <= STAGE_WORDS) {
+        // Two blocks fit: alternate halves, one barrier per block.
+        if (c0 == 0u) {
+            blk_store<K>(nw, tid, wtiles);
+            if (total > 1u) {
+                gb += sG;
+                blk_load<K, EVICT>(gb, tid, aligned, nw);
+            }
+        }
+        prim::block_sync();
+        for (u32 g = 0u; g < nb; g++) {
+            u32 i = c0 + g;
+            if (g > 0u) prim::block_sync();
+            blk_mma<K, BOOK, NT>(wtiles + (i & 1u) * BW, xb, xts, j, wm, acc);
+            if (i + 1u < total) {
+                blk_store<K>(nw, tid, wtiles + ((i + 1u) & 1u) * BW);
+                if (i + 2u < total) {
+                    gb += sG;
+                    blk_load<K, EVICT>(gb, tid, aligned, nw);
+                }
+            }
+            xb += 512u;
+        }
+        return;
+    }
     for (u32 g = 0u; g < nb; g++) {
         if (g > 0u) prim::block_sync();
         blk_store<K>(nw, tid, wtiles);
@@ -900,8 +929,8 @@ TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
 template <typename Out>
 union alignas(16) stage_smem {
     struct {
-        u32 btab[2048];
-        u32 wtiles[2048];
+        u32 btab[STAGE_WORDS];
+        u32 wtiles[STAGE_WORDS];
     } k;
     Out out;
 };
