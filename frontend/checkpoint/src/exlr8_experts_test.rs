@@ -15,6 +15,21 @@ const ENDS: [&str; 6] = [
 ];
 
 fn write_layer(dir: &Path, layer: usize, widths: &[u32], suffix: &str) {
+    write_layer_projs(dir, layer, widths, suffix, true);
+}
+
+fn write_layer_projs(dir: &Path, layer: usize, widths: &[u32], suffix: &str, gated: bool) {
+    let projs: &[&str] = if gated {
+        &["gate", "up", "down"]
+    } else {
+        &["up", "down"]
+    };
+    let ends: &[&str] = if gated {
+        &ENDS
+    } else {
+        &["up.su_block", "down.sv_block", "up.svh", "down.suh"]
+    };
+    let np = projs.len();
     let signs: Vec<u8> = (0..128)
         .map(|i| if i % 3 == 0 { 0xFF } else { 1 })
         .collect();
@@ -23,7 +38,7 @@ fn write_layer(dir: &Path, layer: usize, widths: &[u32], suffix: &str) {
         let n = 128 * 128 * k as usize / 8;
         let (set, one) = (ramp(2 * n, 3 + k as usize), ramp(n, 7 + k as usize));
         let mut names = Vec::new();
-        for p in ["gate", "up", "down"] {
+        for &p in projs {
             names.push((format!("trellis.{p}{suffix}"), set.clone()));
             if k >= 3 {
                 names.push((format!("shared.trellis.{p}{suffix}"), one.clone()));
@@ -36,10 +51,10 @@ fn write_layer(dir: &Path, layer: usize, widths: &[u32], suffix: &str) {
         let path = dir.join(format!("experts/exlr8-layer-{layer:03}.k{k}.safetensors"));
         write(&path, &stored);
         let code_file = File::open(&path).unwrap();
-        let mut vecs: Vec<Vec<u8>> = Vec::with_capacity(6);
-        let mut svecs: Vec<Vec<u8>> = Vec::with_capacity(6);
-        for (i, end) in ENDS.iter().enumerate() {
-            let width = if i < 3 { 1 } else { 128 };
+        let mut vecs: Vec<Vec<u8>> = Vec::with_capacity(2 * np);
+        let mut svecs: Vec<Vec<u8>> = Vec::with_capacity(2 * np);
+        for (i, end) in ends.iter().enumerate() {
+            let width = if i < np { 1 } else { 128 };
             let value = k as f32 + 0.5 * (i + 1) as f32;
             let bytes = halves(&vec![value; 2 * width]);
             owned.push((format!("k{k}.{end}"), "F16", vec![2, width], bytes.clone()));
@@ -57,39 +72,44 @@ fn write_layer(dir: &Path, layer: usize, widths: &[u32], suffix: &str) {
         }
         let (mut r_idx, mut r_ck) = (Vec::new(), Vec::new());
         for j in 0..2 {
-            for (p_idx, p) in ["gate", "up", "down"].iter().enumerate() {
+            for (p_idx, p) in projs.iter().enumerate() {
                 let (a, _) = code_file
                     .data_range(&format!("trellis.{p}{suffix}"))
                     .unwrap();
                 let off = a + (j * n) as u64;
                 r_idx.extend([off as i64, n as i64]);
                 let raw = &set[j * n..(j + 1) * n];
-                let chan = &vecs[3 + p_idx][j * 256..(j + 1) * 256];
+                let chan = &vecs[np + p_idx][j * 256..(j + 1) * 256];
                 let blk = &vecs[p_idx][j * 2..(j + 1) * 2];
                 r_ck.push(xxh64(&[raw, chan, blk]));
             }
         }
-        owned.push((format!("k{k}.index"), "I64", vec![2, 3, 1, 2], i64s(&r_idx)));
-        owned.push((format!("k{k}.checksum"), "U64", vec![2, 3, 1], u64s(&r_ck)));
+        owned.push((
+            format!("k{k}.index"),
+            "I64",
+            vec![2, np, 1, 2],
+            i64s(&r_idx),
+        ));
+        owned.push((format!("k{k}.checksum"), "U64", vec![2, np, 1], u64s(&r_ck)));
         if k >= 3 {
             let (mut s_idx, mut s_ck) = (Vec::new(), Vec::new());
-            for (p_idx, p) in ["gate", "up", "down"].iter().enumerate() {
+            for (p_idx, p) in projs.iter().enumerate() {
                 let (a, _) = code_file
                     .data_range(&format!("shared.trellis.{p}{suffix}"))
                     .unwrap();
                 s_idx.extend([a as i64, n as i64]);
-                s_ck.push(xxh64(&[&one, &svecs[3 + p_idx], &svecs[p_idx]]));
+                s_ck.push(xxh64(&[&one, &svecs[np + p_idx], &svecs[p_idx]]));
             }
             owned.push((
                 format!("shared.k{k}.index"),
                 "I64",
-                vec![1, 3, 1, 2],
+                vec![1, np, 1, 2],
                 i64s(&s_idx),
             ));
             owned.push((
                 format!("shared.k{k}.checksum"),
                 "U64",
-                vec![1, 3, 1],
+                vec![1, np, 1],
                 u64s(&s_ck),
             ));
         }
@@ -871,5 +891,67 @@ fn half_width_shared_ffn() {
             .unwrap(),
         trellis::packed(128, 128, 1, &r2p5)
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn non_gated_experts() {
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-2proj", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_dense_stubs(&dir, 2);
+    write_layer_projs(&dir, 1, &[2, 3, 4], ".mul1", false);
+    let mjson = r#"{
+        "format": "exlr8-v4-manifest",
+        "layers": {"1": {"up": [[3, 3], [2, 2]], "down": [3, 2], "shared": {"up": [4, 4], "down": 4}}}
+    }"#;
+    let meta = [("format", "exlr8-v4-manifest"), ("manifest", mjson)];
+    let mpath = dir.join("manifests/exlr8-manifest-ng.safetensors");
+    write_meta(
+        &mpath,
+        &meta,
+        &[
+            (
+                "experts.L001.k3.up.su_block",
+                "F16",
+                vec![2, 1],
+                halves(&[9.0, 9.0]),
+            ),
+            (
+                "experts.L001.shared.k4.down.sv_block",
+                "F16",
+                vec![1, 1],
+                halves(&[7.0]),
+            ),
+        ],
+    );
+    let r = Release::open(&dir).manifest("ng").unwrap();
+    let at = "model.layers.1.mlp.";
+    let names: Vec<String> = r.slices().into_iter().map(|s| s.name).collect();
+    assert!(!names.iter().any(|n| n.contains(".gate")));
+    for k in [
+        "experts.up.weight",
+        "experts.down.weight",
+        "shared_experts.up_proj.weight",
+        "shared_experts.down_proj.weight",
+    ] {
+        assert!(names.contains(&format!("{at}{k}")), "missing {k}");
+    }
+    assert_eq!(r.floats(&format!("{at}experts.up.su")).unwrap()[0], 9.0);
+    assert!(r.packed(&format!("{at}experts.up.weight"), None).is_ok());
+    assert!(
+        r.packed(&format!("{at}shared_experts.down_proj.weight"), None)
+            .is_ok()
+    );
+    let k3 = dir.join("experts/exlr8-layer-001.k3.safetensors");
+    let off = File::open(&k3)
+        .unwrap()
+        .data_range("trellis.up.mul1")
+        .unwrap()
+        .0;
+    let mut raw = std::fs::read(&k3).unwrap();
+    raw[off as usize] ^= 1;
+    std::fs::write(&k3, raw).unwrap();
+    let bad = Release::open(&dir).manifest("ng").unwrap();
+    assert!(bad.floats(&format!("{at}experts.up.su")).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,10 +1,12 @@
 use super::{ErgoOffer, parse_config, rules};
+use crate::family::mla::has_rotated_experts;
 use crate::names::resolve;
 use std::collections::HashMap;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::block;
-use tessera_engine::ergo::{Config, program, stepper};
+use tessera_engine::ergo::{Config, program, program_rotated, stepper, stepper_rotated};
 use tessera_engine::storage::Form;
+use tessera_engine::trellis::{self, Codebook};
 
 struct MemOffer {
     slices: Vec<Slice>,
@@ -32,33 +34,112 @@ impl Offer for MemOffer {
     }
 }
 
-fn sl(name: impl Into<String>, shape: Vec<usize>, stored: Stored) -> Slice {
-    Slice {
-        name: name.into(),
-        shape,
-        stored,
+fn push(out: &mut Vec<Slice>, prefix: &str, items: &[(&str, Vec<usize>, Stored)]) {
+    for (name, shape, stored) in items {
+        let full = if prefix.is_empty() {
+            (*name).to_string()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        out.push(Slice {
+            name: full,
+            shape: shape.clone(),
+            stored: *stored,
+        });
     }
 }
 
+fn push_trunk(out: &mut Vec<Slice>, c: &Config, hf: bool) {
+    let (v, h) = (c.stack.vocab as usize, c.stack.hidden as usize);
+    let names = if hf {
+        [
+            "model.embed_tokens.weight",
+            "model.norm.weight",
+            "lm_head.weight",
+        ]
+    } else {
+        ["tok_embeddings.weight", "norm.weight", "output.weight"]
+    };
+    push(
+        out,
+        "",
+        &[
+            (names[0], vec![v, h], Stored::F32),
+            (names[1], vec![h], Stored::F32),
+            (names[2], vec![v, h], Stored::BF16),
+        ],
+    );
+}
+
+fn push_layer_attn(out: &mut Vec<Slice>, p: &str, c: &Config, hf: bool) {
+    let h = c.stack.hidden as usize;
+    let q = (c.stack.heads * c.stack.head_dim) as usize;
+    let kv = (c.kv_heads * c.stack.head_dim) as usize;
+    let hd = c.stack.head_dim as usize;
+    let specs: &[(&str, Vec<usize>, Stored)] = if hf {
+        &[
+            ("input_layernorm.weight", vec![h], Stored::F32),
+            (
+                "self_attn.qkv_proj.weight",
+                vec![q + 2 * kv, h],
+                Stored::BF16,
+            ),
+            ("self_attn.q_norm.weight", vec![hd], Stored::F32),
+            ("self_attn.k_norm.weight", vec![hd], Stored::F32),
+            ("self_attn.o_proj.weight", vec![h, q], Stored::BF16),
+            ("post_attention_layernorm.weight", vec![h], Stored::F32),
+            ("attention_residual_gate", vec![h], Stored::F32),
+            ("pre_feedforward_layernorm.weight", vec![h], Stored::F32),
+            ("post_feedforward_layernorm.weight", vec![h], Stored::F32),
+            ("feedforward_residual_gate", vec![h], Stored::F32),
+        ]
+    } else {
+        &[
+            ("attention_norm.weight", vec![h], Stored::F32),
+            ("attention.wqkv.weight", vec![q + 2 * kv, h], Stored::BF16),
+            ("attention.q_norm.weight", vec![hd], Stored::F32),
+            ("attention.k_norm.weight", vec![hd], Stored::F32),
+            ("attention.wo.weight", vec![h, q], Stored::BF16),
+            ("post_attention_norm.weight", vec![h], Stored::F32),
+            ("post_attention_residual.scale", vec![h], Stored::F32),
+            ("ffn_norm.weight", vec![h], Stored::F32),
+            ("post_ffn_norm.weight", vec![h], Stored::F32),
+            ("post_ffn_residual.scale", vec![h], Stored::F32),
+        ]
+    };
+    push(out, p, specs);
+}
+
+fn push_dense_mlp(out: &mut Vec<Slice>, p: &str, c: &Config, hf: bool) {
+    let (h, df) = (c.stack.hidden as usize, c.dense_ffn as usize);
+    let (up, down) = if hf {
+        ("mlp.up_proj.weight", "mlp.down_proj.weight")
+    } else {
+        ("feed_forward.up.weight", "feed_forward.down.weight")
+    };
+    push(
+        out,
+        p,
+        &[
+            (up, vec![df, h], Stored::BF16),
+            (down, vec![h, df], Stored::BF16),
+        ],
+    );
+}
+
 fn mock_official(c: &Config, expert_stored: Stored) -> MemOffer {
-    let (v, h, q, kv) = (
-        c.stack.vocab as usize,
+    let (h, q, kv) = (
         c.stack.hidden as usize,
         (c.stack.heads * c.stack.head_dim) as usize,
         (c.kv_heads * c.stack.head_dim) as usize,
     );
-    let (hd, df, sf, ef, e) = (
-        c.stack.head_dim as usize,
-        c.dense_ffn as usize,
+    let (sf, ef, e) = (
         c.shared_ffn as usize,
         c.stack.ffn as usize,
         c.experts as usize,
     );
-    let mut slices = vec![
-        sl("tok_embeddings.weight", vec![v, h], Stored::F32),
-        sl("norm.weight", vec![h], Stored::F32),
-        sl("output.weight", vec![v, h], Stored::BF16),
-    ];
+    let mut slices = Vec::new();
+    push_trunk(&mut slices, c, false);
     let mut floats = HashMap::new();
     let mut packed = HashMap::new();
     let qkv_vals: Vec<f32> = (0..(q + 2 * kv) * h).map(|i| i as f32).collect();
@@ -66,52 +147,14 @@ fn mock_official(c: &Config, expert_stored: Stored) -> MemOffer {
     let up_vals: Vec<f32> = (0..e * h * ef).map(|i| i as f32).collect();
     for l in 0..c.stack.layers as usize {
         let p = format!("layers.{l}");
-        let wqkv = format!("{p}.attention.wqkv.weight");
         if l == 0 {
+            let wqkv = format!("{p}.attention.wqkv.weight");
             floats.insert(wqkv.clone(), qkv_vals.clone());
-            packed.insert(wqkv.clone(), tessera_engine::storage::Bf16.pack(&qkv_vals));
+            packed.insert(wqkv, tessera_engine::storage::Bf16.pack(&qkv_vals));
         }
-        slices.extend([
-            sl(format!("{p}.attention_norm.weight"), vec![h], Stored::F32),
-            sl(wqkv, vec![q + 2 * kv, h], Stored::BF16),
-            sl(
-                format!("{p}.attention.q_norm.weight"),
-                vec![hd],
-                Stored::F32,
-            ),
-            sl(
-                format!("{p}.attention.k_norm.weight"),
-                vec![hd],
-                Stored::F32,
-            ),
-            sl(format!("{p}.attention.wo.weight"), vec![h, q], Stored::BF16),
-            sl(
-                format!("{p}.post_attention_norm.weight"),
-                vec![h],
-                Stored::F32,
-            ),
-            sl(
-                format!("{p}.post_attention_residual.scale"),
-                vec![h],
-                Stored::F32,
-            ),
-            sl(format!("{p}.ffn_norm.weight"), vec![h], Stored::F32),
-            sl(format!("{p}.post_ffn_norm.weight"), vec![h], Stored::F32),
-            sl(format!("{p}.post_ffn_residual.scale"), vec![h], Stored::F32),
-        ]);
+        push_layer_attn(&mut slices, &p, c, false);
         if (l as u64) < c.dense_layers {
-            slices.extend([
-                sl(
-                    format!("{p}.feed_forward.up.weight"),
-                    vec![df, h],
-                    Stored::BF16,
-                ),
-                sl(
-                    format!("{p}.feed_forward.down.weight"),
-                    vec![h, df],
-                    Stored::BF16,
-                ),
-            ]);
+            push_dense_mlp(&mut slices, &p, c, false);
         } else {
             let quant = !matches!(expert_stored.name(), "bf16" | "f32" | "f16");
             let (up_shape, down_shape) = if quant {
@@ -119,56 +162,118 @@ fn mock_official(c: &Config, expert_stored: Stored) -> MemOffer {
             } else {
                 (vec![e, h, ef], vec![e, ef, h])
             };
-            let up_name = format!("{p}.feed_forward.up_proj.weight");
-            let down_name = format!("{p}.feed_forward.down_proj.weight");
-            let gk = format!("{p}.feed_forward.gate_kernel");
             if l == 1 {
+                let gk = format!("{p}.feed_forward.gate_kernel");
                 floats.insert(gk.clone(), router_vals.clone());
-                packed.insert(gk.clone(), tessera_engine::storage::Bf16.pack(&router_vals));
+                packed.insert(gk, tessera_engine::storage::Bf16.pack(&router_vals));
                 if !quant {
-                    floats.insert(up_name.clone(), up_vals.clone());
-                    packed.insert(
-                        up_name.clone(),
-                        tessera_engine::storage::Bf16.pack(&up_vals),
-                    );
+                    let up = format!("{p}.feed_forward.up_proj.weight");
+                    floats.insert(up.clone(), up_vals.clone());
+                    packed.insert(up, tessera_engine::storage::Bf16.pack(&up_vals));
                 }
             }
-            slices.extend([
-                sl(gk, vec![h, e], Stored::BF16),
-                sl(
-                    format!("{p}.feed_forward.router_bias"),
-                    vec![e],
-                    Stored::F32,
-                ),
-                sl(up_name, up_shape, expert_stored),
-                sl(down_name, down_shape, expert_stored),
-                sl(
-                    format!("{p}.feed_forward.expert_output_norm.scale"),
-                    vec![e, h],
-                    Stored::F32,
-                ),
-                sl(
-                    format!("{p}.feed_forward.shared_up_proj"),
-                    vec![h, sf],
-                    Stored::BF16,
-                ),
-                sl(
-                    format!("{p}.feed_forward.shared_down_proj"),
-                    vec![sf, h],
-                    Stored::BF16,
-                ),
-                sl(
-                    format!("{p}.feed_forward.shared_expert_output_norm.scale"),
-                    vec![h],
-                    Stored::F32,
-                ),
-            ]);
+            push(
+                &mut slices,
+                &p,
+                &[
+                    ("feed_forward.gate_kernel", vec![h, e], Stored::BF16),
+                    ("feed_forward.router_bias", vec![e], Stored::F32),
+                    ("feed_forward.up_proj.weight", up_shape, expert_stored),
+                    ("feed_forward.down_proj.weight", down_shape, expert_stored),
+                    (
+                        "feed_forward.expert_output_norm.scale",
+                        vec![e, h],
+                        Stored::F32,
+                    ),
+                    ("feed_forward.shared_up_proj", vec![h, sf], Stored::BF16),
+                    ("feed_forward.shared_down_proj", vec![sf, h], Stored::BF16),
+                    (
+                        "feed_forward.shared_expert_output_norm.scale",
+                        vec![h],
+                        Stored::F32,
+                    ),
+                ],
+            );
         }
     }
     MemOffer {
         slices,
         floats,
         packed,
+    }
+}
+
+fn mock_exlr8(c: &Config, hf: bool) -> MemOffer {
+    let (h, sf, ef, e) = (
+        c.stack.hidden as usize,
+        c.shared_ffn as usize,
+        c.stack.ffn as usize,
+        c.experts as usize,
+    );
+    let routed = Stored::Form(trellis::form_for_half(6, Codebook::Mul1).unwrap());
+    let shared = Stored::Form(trellis::turned_for_half(8, Codebook::Mul1).unwrap());
+    let mut slices = Vec::new();
+    push_trunk(&mut slices, c, hf);
+    for l in 0..c.stack.layers as usize {
+        let p = if hf {
+            format!("model.layers.{l}")
+        } else {
+            format!("layers.{l}")
+        };
+        push_layer_attn(&mut slices, &p, c, hf);
+        if (l as u64) < c.dense_layers {
+            push_dense_mlp(&mut slices, &p, c, hf);
+            continue;
+        }
+        let meta: &[(&str, Vec<usize>, Stored)] = if hf {
+            &[
+                ("mlp.gate.linear.weight", vec![e, h], Stored::BF16),
+                ("mlp.gate.e_score_correction_bias", vec![e], Stored::F32),
+                (
+                    "mlp.experts.post_expert_norm.weight",
+                    vec![e, h],
+                    Stored::F32,
+                ),
+                ("mlp.shared_experts.norm.weight", vec![h], Stored::F32),
+            ]
+        } else {
+            &[
+                ("feed_forward.gate_kernel", vec![h, e], Stored::BF16),
+                ("feed_forward.router_bias", vec![e], Stored::F32),
+                (
+                    "feed_forward.expert_output_norm.scale",
+                    vec![e, h],
+                    Stored::F32,
+                ),
+                (
+                    "feed_forward.shared_expert_output_norm.scale",
+                    vec![h],
+                    Stored::F32,
+                ),
+            ]
+        };
+        push(&mut slices, &p, meta);
+        push(
+            &mut slices,
+            &p,
+            &[
+                ("mlp.experts.signs_in", vec![h], Stored::F32),
+                ("mlp.experts.signs_out", vec![h], Stored::F32),
+                ("mlp.experts.up.weight", vec![e, ef, h], routed),
+                ("mlp.experts.up.su", vec![e, h], Stored::F32),
+                ("mlp.experts.up.sv", vec![e, ef], Stored::F32),
+                ("mlp.experts.down.weight", vec![e, h, ef], routed),
+                ("mlp.experts.down.su", vec![e, ef], Stored::F32),
+                ("mlp.experts.down.sv", vec![e, h], Stored::F32),
+                ("mlp.shared_experts.up_proj.weight", vec![sf, h], shared),
+                ("mlp.shared_experts.down_proj.weight", vec![h, sf], shared),
+            ],
+        );
+    }
+    MemOffer {
+        slices,
+        floats: HashMap::new(),
+        packed: HashMap::new(),
     }
 }
 
@@ -254,5 +359,26 @@ fn offer_resolves_and_transforms() {
                 .unwrap();
             assert_eq!(row1.len(), ef * h * 2);
         }
+    }
+}
+
+#[test]
+fn exlr8_rotated_resolves() {
+    let mut c = Config::ergo_small();
+    c.stack.hidden = 128;
+    c.stack.ffn = 128;
+    c.shared_ffn = 128;
+    for hf in [false, true] {
+        let offer = ErgoOffer::new(Box::new(mock_exlr8(&c, hf)), &c);
+        let slices = offer.slices();
+        assert!(has_rotated_experts(&slices));
+        let r = rules(&c, &slices);
+        let g = program_rotated(&c);
+        assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
+        let sg = stepper_rotated(&c);
+        assert_eq!(
+            resolve(&sg, &slices, &[&r]).unwrap().len(),
+            sg.weights.len()
+        );
     }
 }

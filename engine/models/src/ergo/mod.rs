@@ -1,7 +1,10 @@
 //! Amazon Ergo: hybrid sliding-RoPE/global-NoPE GQA, ReLU^2 MoE, residual gates.
 
+#[cfg(test)]
+mod ergo_test;
+
 use crate::keys::{At, Keys};
-use crate::shared::{Attend, Side, Stack, Steps, TapSink, sparse_pick, with_head};
+use crate::shared::{Attend, ROTATION, Side, Stack, Steps, TapSink, cat, sparse_pick, with_head};
 use serde_json::json;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
@@ -260,17 +263,78 @@ pub struct DenseMlp {
     pub down: Linear,
 }
 
-/// Non-gated ReLU^2 MoE with per-expert RMSNorm and shared expert.
+/// Routed 2-projection ReLU^2 expert set interface.
+pub trait ErgoExperts: Weights {
+    fn apply(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor;
+}
+
+/// Unrotated 2-projection Ergo routed experts.
 #[derive(Weights)]
-pub struct Moe {
-    #[shape(Hidden, Experts)]
-    pub router: Linear,
-    #[shape(Experts)]
-    pub router_bias: Vector,
+pub struct PlainExperts {
     #[shape(Experts, Hidden, Ffn)]
     pub up: Linears,
     #[shape(Experts, Ffn, Hidden)]
     pub down: Linears,
+}
+
+impl ErgoExperts for PlainExperts {
+    fn apply(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor {
+        let on = |set: &Linears, x: &Tensor| x.matmul_rows(&m.pick(set, ids));
+        let inner = relu2(on(&self.up, h));
+        on(&self.down, &inner)
+    }
+}
+
+/// Coded 2-projection Ergo experts between 128-channel Hadamard rotations.
+#[derive(Weights)]
+pub struct CodedExperts {
+    #[shape(Hidden)]
+    pub signs_in: Vector,
+    #[shape(Hidden)]
+    pub signs_out: Vector,
+    #[shape(Experts, Hidden, Ffn)]
+    pub up: Linears,
+    #[shape(Experts, Hidden)]
+    pub up_su: Embed,
+    #[shape(Experts, Ffn)]
+    pub up_sv: Embed,
+    #[shape(Experts, Ffn, Hidden)]
+    pub down: Linears,
+    #[shape(Experts, Ffn)]
+    pub down_su: Embed,
+    #[shape(Experts, Hidden)]
+    pub down_sv: Embed,
+}
+
+impl ErgoExperts for CodedExperts {
+    fn apply(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor {
+        let picks = h.ty().rank() as u32 - 1;
+        let lead = &h.ty().shape.0[..picks as usize];
+        let slots = h
+            .mul_vector(&self.signs_in)
+            .reshape(cat(lead, [DimExpr::Const(1), Hidden.into()]))
+            .expand(picks, TopK);
+        let turn = |x: &Tensor, codes: &Linears, su: &Embed, sv: &Embed| {
+            let turned = x
+                .mul(&m.embed(ids, su))
+                .hadamard(ROTATION)
+                .matmul_rows(&m.pick(codes, ids));
+            turned.hadamard(ROTATION).mul(&m.embed(ids, sv))
+        };
+        let inner = relu2(turn(&slots, &self.up, &self.up_su, &self.up_sv));
+        turn(&inner, &self.down, &self.down_su, &self.down_sv).mul_vector(&self.signs_out)
+    }
+}
+
+/// Non-gated ReLU^2 MoE with per-expert RMSNorm and shared expert.
+#[derive(Weights)]
+pub struct MoeOf<E: ErgoExperts> {
+    #[shape(Hidden, Experts)]
+    pub router: Linear,
+    #[shape(Experts)]
+    pub router_bias: Vector,
+    #[flatten]
+    pub experts: E,
     #[shape(Experts, Hidden)]
     pub expert_norm: Embed,
     #[shape(Hidden, SHARED_FFN)]
@@ -283,7 +347,7 @@ pub struct Moe {
 
 /// Ergo trunk weights. Untied output head sits beside them.
 #[derive(Weights)]
-pub struct Ergo {
+pub struct ErgoOf<E: ErgoExperts> {
     #[shape(Vocab, Hidden)]
     pub embed: Embed,
     #[shape(Layers)]
@@ -293,7 +357,7 @@ pub struct Ergo {
     #[shape(DENSE_LAYERS)]
     pub dense: Vec<DenseMlp>,
     #[shape(MOE_LAYERS)]
-    pub moe: Vec<Moe>,
+    pub moe: Vec<MoeOf<E>>,
     #[shape(Hidden)]
     pub norm: Norm,
 }
@@ -327,14 +391,14 @@ fn relu2(x: Tensor) -> Tensor {
     r.mul(&r)
 }
 
-impl Moe {
+impl<E: ErgoExperts> MoeOf<E> {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
         let scores = h.matmul(&self.router).act(Act::Sigmoid);
         let ids = scores.add_vector(&self.router_bias).top_k(TopK);
         let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-        let on = |set: &Linears, x: &Tensor| x.matmul_rows(&m.pick(set, &ids));
-        let inner = relu2(on(&self.up, h));
-        let out = on(&self.down, &inner)
+        let out = self
+            .experts
+            .apply(m, h, &ids)
             .rms(c.eps)
             .mul(&m.embed(&ids, &self.expert_norm));
         let picks = h.ty().rank() as u32 - 1;
@@ -347,9 +411,9 @@ impl Moe {
 }
 
 impl Pass<'_> {
-    fn logits_taps(
+    fn logits_taps<E: ErgoExperts>(
         &self,
-        w: &Ergo,
+        w: &ErgoOf<E>,
         tokens: &Tensor,
         kept: Option<&[Cache]>,
         layers: &[u64],
@@ -370,14 +434,19 @@ impl Pass<'_> {
         (logits, Some(tapped))
     }
 
-    fn hidden(&self, w: &Ergo, tokens: &Tensor, kept: Option<&[Cache]>) -> Tensor {
+    fn hidden<E: ErgoExperts>(
+        &self,
+        w: &ErgoOf<E>,
+        tokens: &Tensor,
+        kept: Option<&[Cache]>,
+    ) -> Tensor {
         let x = self.trunk(w, tokens, kept, |_, _| {});
         x.rms_norm(&w.norm, self.c.eps)
     }
 
-    fn trunk(
+    fn trunk<E: ErgoExperts>(
         &self,
-        w: &Ergo,
+        w: &ErgoOf<E>,
         tokens: &Tensor,
         kept: Option<&[Cache]>,
         mut tap: impl FnMut(u64, &Tensor),
@@ -445,10 +514,10 @@ impl Pass<'_> {
 }
 
 /// Forward pass: tokens and positions in, logits out.
-pub fn forward(
+pub fn forward<E: ErgoExperts>(
     m: &Model,
     c: &Config,
-    (w, head): (&Ergo, Option<&Embed>),
+    (w, head): (&ErgoOf<E>, Option<&Embed>),
     tokens: &Tensor,
     positions: &Tensor,
 ) -> Tensor {
@@ -463,30 +532,37 @@ pub fn forward(
     pass.logits_taps(w, tokens, None, &[]).0
 }
 
-/// One forward entry: tokens and positions in, logits out.
-pub fn program(c: &Config) -> Graph {
+fn program_of<E: ErgoExperts>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
-    let (w, head) = with_head::<Ergo>(&m, c.tied);
+    let (w, head) = with_head::<ErgoOf<E>>(&m, c.tied);
     let [tokens, positions] = tokens(&m);
     let logits = forward(&m, c, (&w, head.as_ref()), &tokens, &positions);
     m.finish([(Role::Logits, &logits)])
 }
 
-/// One step entry: rows in, each row's likeliest token out.
-pub fn stepper(c: &Config) -> Graph {
+/// One forward entry: tokens and positions in, logits out.
+pub fn program(c: &Config) -> Graph {
+    program_of::<PlainExperts>(c)
+}
+
+/// One forward entry with EXLR8 Hadamard-rotated experts.
+pub fn program_rotated(c: &Config) -> Graph {
+    program_of::<CodedExperts>(c)
+}
+
+fn stepper_of<E: ErgoExperts>(c: &Config) -> Graph {
     let mut dims = c.dims();
-    let size = Size::Bounded(c.stack.max_context);
-    dims.push(Dim { name: Rows, size });
+    dims.push(Dim {
+        name: Rows,
+        size: Size::Bounded(c.stack.max_context),
+    });
     let m = Model::new(dims);
-    let (w, head) = with_head::<Ergo>(&m, c.tied);
-    let masked = c.stack.steps == Steps::Masked;
-    let ([tokens, positions, slots], allowed) = step_ports(&m, masked);
-    let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let kept: Vec<Cache> = w
-        .attn
-        .iter()
-        .map(|_| [m.kept(ty.clone()), m.kept(ty.clone())])
+    let (w, head) = with_head::<ErgoOf<E>>(&m, c.tied);
+    let kv = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let kept: Vec<Cache> = (0..c.stack.layers)
+        .map(|_| [m.kept(kv.clone()), m.kept(kv.clone())])
         .collect();
+    let ([tokens, positions, slots], allowed) = step_ports(&m, c.stack.steps == Steps::Masked);
     let pass = Pass {
         m: &m,
         c,
@@ -508,6 +584,16 @@ pub fn stepper(c: &Config) -> Graph {
     };
     let h = pass.hidden(&w, &tokens, Some(&kept));
     sparse_pick(&m, &h, &ids, pass.head, 1.0)
+}
+
+/// One step entry: rows in, each row's likeliest token out.
+pub fn stepper(c: &Config) -> Graph {
+    stepper_of::<PlainExperts>(c)
+}
+
+/// One step entry with EXLR8 Hadamard-rotated experts.
+pub fn stepper_rotated(c: &Config) -> Graph {
+    stepper_of::<CodedExperts>(c)
 }
 
 crate::preset::preset!(

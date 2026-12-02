@@ -191,10 +191,10 @@ impl Release {
         ];
         let (hf, full_names) = self.with(VOCAB, |f| {
             let hf = f.meta("hf_names").map(String::from);
-            let full = f
-                .slices()
-                .iter()
-                .any(|s| s.name.starts_with("model.") || s.name == "lm_head.weight");
+            let full = f.slices().iter().any(|s| {
+                s.name.starts_with("model.")
+                    || matches!(s.name.as_str(), "lm_head.weight" | "tok_embeddings.weight")
+            });
             Ok((hf, full))
         })?;
         let vocab = match hf {
@@ -318,12 +318,24 @@ impl Release {
         self.dense()?.experts.mixed(layer, proj)
     }
 
+    /// Which projection probes layer shapes: `gate` or `up`.
+    fn probe_proj(&self, layer: usize) -> experts::Proj {
+        let index = experts::index_file(layer);
+        match self.with(&index, |f| Ok(experts::has_gate(f))) {
+            Ok(false) => experts::Proj::Up,
+            _ => experts::Proj::Gate,
+        }
+    }
+
     /// Trellis forms for one routed layer's projections.
     fn expert_forms(&self, layer: usize) -> Result<experts::Forms, String> {
         let index = experts::index_file(layer);
-        let mut routed = Vec::with_capacity(3);
-        let mut shared = Vec::with_capacity(3);
-        for p in experts::Proj::ALL {
+        let projs: &[experts::Proj] = match self.probe_proj(layer) {
+            experts::Proj::Gate => &experts::Proj::ALL,
+            _ => &experts::Proj::NO_GATE,
+        };
+        let (mut routed, mut shared, mut shared_n) = ([None; 3], [None; 3], 0usize);
+        for &p in projs {
             let kr = self.expert_width(layer, false, p);
             let ks = self.expert_width(layer, true, p);
             let book = |k2: u32| -> Result<Codebook, String> {
@@ -344,7 +356,7 @@ impl Release {
                     })
             };
             let rbook = book(kr)?;
-            routed.push(match self.expert_mix(layer, p) {
+            routed[p as usize] = Some(match self.expert_mix(layer, p) {
                 // Every width's file must use one codebook.
                 Some(each) => {
                     for k2 in experts::distinct(each) {
@@ -374,14 +386,13 @@ impl Release {
                 .ok()
                 .and_then(|book| trellis::turned_for_half(ks, book));
             if let Some(f) = sform {
-                shared.push(f);
+                shared[p as usize] = Some(f);
+                shared_n += 1;
             }
         }
         Ok(experts::Forms {
-            routed: routed
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("three projections")),
-            shared: shared.try_into().ok(),
+            routed,
+            shared: (shared_n == projs.len()).then_some(shared),
         })
     }
 
@@ -424,10 +435,11 @@ impl Release {
     fn expert_codes(&self, layer: usize, local: &str, cut: experts::Cut) -> Result<Vec<u8>, Error> {
         let (shared, proj) = experts::target(local).ok_or_else(|| Error::Missing(local.into()))?;
         let width = self.expert_width(layer, shared, proj);
-        let gate_k = self.expert_width(layer, false, experts::Proj::Gate);
-        let shared_gate_k = self.expert_width(layer, true, experts::Proj::Gate);
+        let probe = self.probe_proj(layer);
+        let probe_k = self.expert_width(layer, false, probe);
+        let shared_k = self.expert_width(layer, true, probe);
         let sizes = self.with(&experts::index_file(layer), |f| {
-            experts::sizes(f, gate_k, shared_gate_k).ok_or_else(|| Error::Missing(local.into()))
+            experts::sizes(f, probe_k, shared_k).ok_or_else(|| Error::Missing(local.into()))
         })?;
         let mix = self.expert_mix(layer, proj).filter(|_| !shared);
         self.check_expert(layer, shared, proj, width, mix)?;
@@ -862,22 +874,25 @@ impl Release {
                     continue;
                 }
             };
-            let gate_k = self.expert_width(layer, false, experts::Proj::Gate);
-            let shared_gate_k = self.expert_width(layer, true, experts::Proj::Gate);
+            let probe = self.probe_proj(layer);
+            let (probe_k, shared_k) = (
+                self.expert_width(layer, false, probe),
+                self.expert_width(layer, true, probe),
+            );
             let found = self
                 .with(&index, |f| {
                     Ok(experts::offered(
                         f,
                         &dense.prefix,
                         layer,
-                        gate_k,
-                        shared_gate_k,
+                        probe_k,
+                        shared_k,
                         forms,
                     ))
                 })
                 .unwrap_or_default();
             if found.is_empty() {
-                let tag = experts::width_tag(gate_k);
+                let tag = experts::width_tag(probe_k);
                 notes.push(format!(
                     "layer {layer}: {index}.safetensors lacks {tag} metadata"
                 ));
