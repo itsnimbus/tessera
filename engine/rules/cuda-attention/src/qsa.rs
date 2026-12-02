@@ -694,7 +694,13 @@ fn check_qsa_mode(tree: &Tree, at: T, mode: QsaScoreMode) -> Option<Result<Vec<D
             .div_ceil(64);
         let kg = max_blocks.checked_mul(n_sc)?.div_ceil(64);
         let max_g = i32::MAX as usize;
-        if !fits_u32(lay.dim_pad) || !fits_u32(lay.sc_stride) || qg > max_g || kg > max_g {
+        if !fits_u32(lay.dim_pad)
+            || lay.dim_pad > u32::MAX as usize - 64
+            || span.heads > u32::MAX as usize - 3
+            || !fits_u32(lay.sc_stride)
+            || qg > max_g
+            || kg > max_g
+        {
             return None;
         }
         Some(lay)

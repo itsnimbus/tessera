@@ -238,11 +238,12 @@ static __device__ __forceinline__ void qsa_score_fp8_body(
                 if (warp_active) { u32 hl = (lane >> 2u) & 3u; qsa_fp8_accum_heads(a[0], hl < heads, true, hl, tot0); qsa_fp8_accum_heads(a[1], hl < heads, true, hl, tot1); }
             } else {
 #pragma unroll 1
-                for (u32 h0 = 0u; h0 < heads; h0 += 4u) {
+                for (u64 h0 = 0ull; h0 < u64(heads); h0 += 4ull) {
                     float a[2][4][4]; qsa_fp8_zero_acc(a);
-                    u32 qh = h0 + (r_ld & 3u), qr0 = r_ld >> 2u, qr1 = qr0 + 16u;
-                    const u8* qp0 = (qh < heads && qr0 < nr) ? (q_fp8 + (u64(m0 + r0 + qr0) * u64(heads) + u64(qh)) * u64(dim_pad)) : nullptr;
-                    const u8* qp1 = (qh < heads && qr1 < nr) ? (q_fp8 + (u64(m0 + r0 + qr1) * u64(heads) + u64(qh)) * u64(dim_pad)) : nullptr;
+                    u64 qh = h0 + u64(r_ld & 3u);
+                    u32 qr0 = r_ld >> 2u, qr1 = qr0 + 16u;
+                    const u8* qp0 = (qh < u64(heads) && qr0 < nr) ? (q_fp8 + (u64(m0 + r0 + qr0) * u64(heads) + qh) * u64(dim_pad)) : nullptr;
+                    const u8* qp1 = (qh < u64(heads) && qr1 < nr) ? (q_fp8 + (u64(m0 + r0 + qr1) * u64(heads) + qh) * u64(dim_pad)) : nullptr;
 #pragma unroll 1
                     for (u32 d0 = 0u; d0 < dim_pad; d0 += 64u) {
                         u32 d_off = d0 + (ch_ld << 4u);
@@ -250,17 +251,18 @@ static __device__ __forceinline__ void qsa_score_fp8_body(
                         *reinterpret_cast<uint4*>(&sm.q[r_ld + 64u][sw1]) = qsa_ldg_u4(qp1, d_off);
                         *reinterpret_cast<uint4*>(&sm.k[r_ld][sw0]) = qsa_ldg_u4(k_row_p, d_off);
                         if (tid < 128u) {
-                            u32 s0 = d0 >> 5u, qsr = tid >> 2u, qsh = h0 + (tid & 3u);
-                            *reinterpret_cast<u16*>(&sm.q_sc[tid][0]) = (qsr < nr && qsh < heads)
-                                ? *reinterpret_cast<const u16*>(q_sc + (u64(m0 + r0 + qsr) * u64(heads) + u64(qsh)) * u64(n_sc) + u64(s0)) : u16(0x7F7Fu);
+                            u32 s0 = d0 >> 5u, qsr = tid >> 2u;
+                            u64 qsh = h0 + u64(tid & 3u);
+                            *reinterpret_cast<u16*>(&sm.q_sc[tid][0]) = (qsr < nr && qsh < u64(heads))
+                                ? *reinterpret_cast<const u16*>(q_sc + (u64(m0 + r0 + qsr) * u64(heads) + qsh) * u64(n_sc) + u64(s0)) : u16(0x7F7Fu);
                             if (tid < 64u) *reinterpret_cast<u16*>(&sm.k_sc[tid][0]) = ((b0 + tid) < max_comp)
                                 ? *reinterpret_cast<const u16*>(k_sc + (k_slot_base + u64(b0 + tid)) * u64(n_sc) + u64(s0)) : u16(0x7F7Fu);
                         }
                         prim::block_sync();
                         if (warp_active) { qsa_fp8_mma_step(sm, 0u, wm, wn, lane, 0u, 0u, a); qsa_fp8_mma_step(sm, 1u, wm, wn, lane, 0u, 0u, a); }
-                        if (d0 + 64u < dim_pad || h0 + 4u < heads || need_tail_sync) prim::block_sync();
+                        if (d0 + 64u < dim_pad || h0 + 4ull < u64(heads) || need_tail_sync) prim::block_sync();
                     }
-                    if (warp_active) { u32 hl = (lane >> 2u) & 3u; qsa_fp8_accum_heads(a[0], (h0 + hl) < heads, h0 == 0u, hl, tot0); qsa_fp8_accum_heads(a[1], (h0 + hl) < heads, h0 == 0u, hl, tot1); }
+                    if (warp_active) { u32 hl = (lane >> 2u) & 3u; qsa_fp8_accum_heads(a[0], (h0 + u64(hl)) < u64(heads), h0 == 0ull, hl, tot0); qsa_fp8_accum_heads(a[1], (h0 + u64(hl)) < u64(heads), h0 == 0ull, hl, tot1); }
                 }
             }
             if (warp_active) {

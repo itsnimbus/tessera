@@ -65,6 +65,17 @@ fn fast_qsa_fp8_selection() {
             assert_eq!(entry_of(&lower(&graph, 0, &dims, &opted).unwrap()), opt);
         }
     }
+    let big_h = build_qsa(
+        [1, 64, 1, u64::from(u32::MAX) - 2, 64],
+        cfg(4, 8, 0),
+        true,
+        false,
+    );
+    let sm121 = fp8_dev(&cuda_dev("sm_121").pinned(Pins::all(BF16_FORM).kept(FP8_FORM)));
+    assert_eq!(
+        entry_of(&lower(&big_h, 0, &sz(1, 64, 1), &sm121).unwrap()),
+        TC_ENTRY
+    );
 }
 
 #[test]
