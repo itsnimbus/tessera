@@ -11,6 +11,43 @@ use tessera_lower::{
 /// Sentinel index skipped by listed attention.
 const SKIP: u32 = 0xffff_ffffu32;
 
+/// Pools one dimension across `r` rows without overflow or underflow.
+#[kernel]
+fn qsa_pool(
+    #[form(kf)] k: Buf<Dyn>,
+    s: u32,
+    b0: u32,
+    dim: u32,
+    r: u32,
+    d: u32,
+    #[build] kf: &'static dyn Stored,
+) -> f32 {
+    let mut sum = 0.0f32;
+    for o in 0..r {
+        sum += k[kept_row(s, b0 + o) as u64 * dim as u64 + d as u64];
+    }
+    let mut m = sum / r as f32;
+    if (m.to_bits() & 0x7f80_0000) == 0x7f80_0000 {
+        let mut dmax = 0.0f32;
+        let mut bad = 0u32;
+        for o in 0..r {
+            let v = k[kept_row(s, b0 + o) as u64 * dim as u64 + d as u64];
+            if (v.to_bits() & 0x7f80_0000) == 0x7f80_0000 {
+                bad = 1;
+            }
+            dmax = max(dmax, if v < 0.0f32 { -v } else { v });
+        }
+        if bad == 0 && dmax > 0.0f32 {
+            let mut ssum = 0.0f32;
+            for o in 0..r {
+                ssum += k[kept_row(s, b0 + o) as u64 * dim as u64 + d as u64] / dmax;
+            }
+            m = clamp(ssum / r as f32, -1.0f32, 1.0f32) * dmax;
+        }
+    }
+    m
+}
+
 /// Pools, normalizes and rotates block keys (whole or incremental cache).
 #[kernel]
 #[allow(clippy::too_many_arguments)]
@@ -65,13 +102,9 @@ fn qsa_keys(
         start = b * compress;
     }
     let row_w = dim / compress;
-    let inv_r = 1.0f32 / compress as f32;
     let mut max_abs = 0.0f32;
     for d in 0..dim {
-        let mut sum = 0.0f32;
-        for o in 0..compress {
-            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64] * inv_r;
-        }
+        let sum = qsa_pool(k, s, start, dim, compress, d, k_form);
         max_abs = max(max_abs, if sum < 0.0f32 { -sum } else { sum });
     }
     let fin = (max_abs.to_bits() & 0x7f80_0000) != 0x7f80_0000;
@@ -82,11 +115,7 @@ fn qsa_keys(
     };
     let mut sq = 0.0f32;
     for d in 0..dim {
-        let mut sum = 0.0f32;
-        for o in 0..compress {
-            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64] * inv_r;
-        }
-        let u = sum / norm_sc;
+        let u = qsa_pool(k, s, start, dim, compress, d, k_form) / norm_sc;
         sq += u * u;
     }
     let inv = rsqrt(sq / dim as f32 + (eps / norm_sc) / norm_sc);
@@ -101,15 +130,10 @@ fn qsa_keys(
     let fpos = start as f32;
     for j in 0..pairs {
         let j2 = j + pairs;
-        let mut sa = 0.0f32;
-        let mut sc = 0.0f32;
-        for o in 0..compress {
-            let kr = kept_row(s, start + o) as u64 * dim as u64;
-            sa += k[kr + j as u64] * inv_r;
-            sc += k[kr + j2 as u64] * inv_r;
-        }
-        let a = (sa / norm_sc) * inv * (1.0f32 + kn[j as u64]);
-        let c = (sc / norm_sc) * inv * (1.0f32 + kn[j2 as u64]);
+        let a = qsa_pool(k, s, start, dim, compress, j, k_form) / norm_sc * inv;
+        let c = qsa_pool(k, s, start, dim, compress, j2, k_form) / norm_sc * inv;
+        let a = a * (1.0f32 + kn[j as u64]);
+        let c = c * (1.0f32 + kn[j2 as u64]);
         let ang = fpos * pow(theta, -((2 * j) as f32) / rotary as f32);
         let cs = cos(ang);
         let sn = sin(ang);
@@ -123,11 +147,8 @@ fn qsa_keys(
         out[d1] = a * sn + c * cs;
     }
     for d in rotary..dim {
-        let mut sum = 0.0f32;
-        for o in 0..compress {
-            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64] * inv_r;
-        }
-        let v = (sum / norm_sc) * inv * (1.0f32 + kn[d as u64]);
+        let m = qsa_pool(k, s, start, dim, compress, d, k_form);
+        let v = (m / norm_sc) * inv * (1.0f32 + kn[d as u64]);
         let dst = if !inc || contig {
             base + d as u64
         } else {
@@ -307,11 +328,8 @@ impl Sizes {
         let mut args = vec![step.read(0), step.read(1), step.read(2), step.read(3), out];
         args.extend(step.kept_for(lay, true));
         args.extend_from_slice(extra);
-        args.extend(
-            lay.values(self.seqs, self.context)
-                .into_iter()
-                .map(|v| Arg::count(v as usize)),
-        );
+        let vals = lay.values(self.seqs, self.context);
+        args.extend(vals.into_iter().map(|v| Arg::count(v as usize)));
         vec![Launch {
             args,
             shape: Shape::Line(n),
@@ -358,7 +376,7 @@ fn keys_launches(k: &QsaKeys, step: &Step) -> Vec<Launch> {
     } else {
         (step.out(), Arg::count(n), n)
     };
-    let extra = [
+    let ex = [
         Arg::value(&s.op.theta),
         Arg::value(&s.op.eps),
         jobs,
@@ -368,7 +386,7 @@ fn keys_launches(k: &QsaKeys, step: &Step) -> Vec<Launch> {
         Arg::count(s.r()),
         Arg::count(s.op.rotary as usize),
     ];
-    s.kept_launch(step, s.kept, out, &extra, threads)
+    s.kept_launch(step, s.kept, out, &ex, threads)
 }
 
 /// Pass 2: score block keys per query row.
@@ -409,8 +427,8 @@ fn score_source(k: &QsaScore) -> Source {
 }
 
 fn score_launches(k: &QsaScore, step: &Step) -> Vec<Launch> {
-    let s = &k.0;
-    let (lay, b) = (if s.cached { s.kept } else { &Dense }, s.blocks());
+    let (s, b) = (&k.0, k.0.blocks());
+    let lay: &dyn Layout = if s.cached { s.kept } else { &Dense };
     let c = [
         s.rows,
         s.queries,
@@ -464,11 +482,8 @@ fn expand_launches(k: &QsaExpand, step: &Step) -> Vec<Launch> {
         (s.op.budget / s.op.compress) as usize,
     );
     let c = [s.rows, s.queries, pk, tk, s.r(), s.op.ragged as usize];
-    let mut args = vec![
-        step.read(if k.1 { 4 } else { 0 }),
-        step.read(if k.1 { 4 } else { 1 }),
-        step.out(),
-    ];
+    let r = |i| step.read(if k.1 { 4 } else { i });
+    let mut args = vec![r(0), r(1), step.out()];
     args.extend(c.map(Arg::count));
     vec![Launch {
         args,
@@ -550,13 +565,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         d.push(Draft::new(QsaExpand(s, true), [q, k, kn, sl, pos], out));
         return Some(d);
     }
-    let (prep, sr) = if let Some(bk) = cached_bk {
-        (inc(bk), vec![Rn(q), Rk(bk), Rn(sl), Rn(pos), Rd(0)])
-    } else {
-        (
+    let (prep, sr) = match cached_bk {
+        Some(bk) => (inc(bk), vec![Rn(q), Rk(bk), Rn(sl), Rn(pos), Rd(0)]),
+        None => (
             Draft::new(QsaKeys(s), [k, kn, k, k], seqs * b * dim),
             vec![Rn(q), Rd(0), Rn(sl), Rn(pos)],
-        )
+        ),
     };
     let top = QsaTop {
         rows: s.rows,

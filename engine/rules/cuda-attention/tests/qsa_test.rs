@@ -845,21 +845,25 @@ fn fast_qsa_cached_parity() {
 
 #[test]
 fn fast_qsa_cached_range() {
-    // Extreme finite keys must not overflow pooling or RMSNorm.
-    let (rows, dim, sz) = (16usize, 16usize, [(Seqs, 1), (Context, 16), (Rows, 16)]);
-    let norm = [Tensor::f32(vec![dim], vec![0.0f32; dim])];
-    for (scale, eps, lbl) in [
-        (1e20f32, 1e-6f32, "1e20"),
-        (1e38f32, 1e-6f32, "1e38"),
-        (1e-20f32, 0.0f32, "1e-20"),
+    // Extreme finite keys stay range-safe through pooling and RMSNorm.
+    for (r, scale, eps, lbl) in [
+        (4usize, 1e20f32, 1e-6f32, "1e20"),
+        (4, 1e38f32, 1e-6f32, "1e38"),
+        (4, 1e-20f32, 0.0f32, "1e-20"),
+        (4, f32::from_bits(1), 0.0f32, "tiny"),
+        (10, f32::MAX, 1e-6f32, "max"),
     ] {
+        let (rows, dim) = (4 * r, 4 * r);
+        let sz = [(Seqs, 1), (Context, rows as u64), (Rows, rows as u64)];
+        let norm = [Tensor::f32(vec![dim], vec![0.0f32; dim])];
+        let want: Vec<usize> = (r..2 * r).collect();
         let cfg = Qsa {
             eps,
-            ..qsa_cfg(4, 4, 0)
+            ..qsa_cfg(r as u32, r as u32, 0)
         };
         let (mut kr, mut qi) = (vec![0.0f32; rows * dim], vec![0.0f32; rows * dim]);
         for t in 0..rows {
-            kr[t * dim + [0, 1, 2, 2][t / 4]] = scale;
+            kr[t * dim + [0, 1, 2, 2][t / r]] = scale;
             qi[t * dim + 1] = 1.0;
         }
         let feeds = [
@@ -874,11 +878,11 @@ fn fast_qsa_cached_range() {
             (true, "cached", "fast_qsa_keys_inc"),
             (false, "uncached", "fast_qsa_keys"),
         ] {
-            let g = build_ragged_qsa([1, 16, 16, 1, 16], cfg, cached, 0);
+            let g = build_ragged_qsa([1, rows as u64, rows as u64, 1, dim as u64], cfg, cached, 0);
             let w = run_kept(&g, &norm, &mut Store::default(), 0, &feeds).unwrap();
             assert_eq!(
-                &w[0].indices().unwrap()[base..base + 4],
-                &[4, 5, 6, 7],
+                &w[0].indices().unwrap()[base..base + r],
+                &want[..],
                 "{lbl} {mode} i"
             );
             for st in runs() {
@@ -898,8 +902,8 @@ fn fast_qsa_cached_range() {
                 let mut rp = open_loaded(plan_p, &st, &norm);
                 let gp = rp.run(&vs).unwrap();
                 assert_eq!(
-                    &gp[0].indices().unwrap()[base..base + 4],
-                    &[4, 5, 6, 7],
+                    &gp[0].indices().unwrap()[base..base + r],
+                    &want[..],
                     "{lbl} {mode} p"
                 );
                 if st.gpu() != Some(Backend::Cuda) {
@@ -914,8 +918,8 @@ fn fast_qsa_cached_range() {
                 let mut rc = open_loaded(plan, &st, &norm);
                 let gc = rc.run(&vs).unwrap();
                 assert_eq!(
-                    &gc[0].indices().unwrap()[base..base + 4],
-                    &[4, 5, 6, 7],
+                    &gc[0].indices().unwrap()[base..base + r],
+                    &want[..],
                     "{lbl} {mode} c"
                 );
             }

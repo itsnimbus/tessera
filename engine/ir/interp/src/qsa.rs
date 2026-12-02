@@ -18,13 +18,12 @@ fn one_block_key(
     let r = op.compress as usize;
     let rotary = op.rotary as usize;
     let half = rotary / 2;
-    let inv_r = 1.0 / r as f32;
-    dst.fill(0.0);
-    for o in 0..r {
-        let src = &k[(s * keys + b * r + o) * dim..][..dim];
-        for d in 0..dim {
-            dst[d] += src[d] * inv_r;
+    for d in 0..dim {
+        let mut sum = 0.0f64;
+        for o in 0..r {
+            sum += k[(s * keys + b * r + o) * dim + d] as f64;
         }
+        dst[d] = (sum / r as f64) as f32;
     }
     let mut max_abs = 0.0f32;
     for &v in dst.iter() {

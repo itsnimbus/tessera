@@ -184,17 +184,25 @@ extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys(
     __shared__ float s_scale;
     __shared__ float s_inv;
     __shared__ float s_pool[QSA_KEY_SMEM];
-    float inv_r = 1.0f / float(compress);
     for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
         float sum = 0.0f;
         for (u32 o = 0u; o < compress; o++) {
             bool is_host = false;
             u64 row = kv_row_tier(page_table, s, b * compress + o, ctx_param, page_shift, is_host);
-            float kv = qsa_load_k(is_host ? k_host : k_ptr, row * u64(dim) + d, k_fmt);
-            sum = fmaf(kv, inv_r, sum);
+            sum += qsa_load_k(is_host ? k_host : k_ptr, row * u64(dim) + d, k_fmt);
         }
-        if (dim <= QSA_KEY_SMEM) s_pool[d] = sum;
-        else out[dst + d] = sum;
+        float m = sum / float(compress);
+        if (!isfinite(m)) {
+            double dsum = 0.0;
+            for (u32 o = 0u; o < compress; o++) {
+                bool is_host = false;
+                u64 row = kv_row_tier(page_table, s, b * compress + o, ctx_param, page_shift, is_host);
+                dsum += double(qsa_load_k(is_host ? k_host : k_ptr, row * u64(dim) + d, k_fmt));
+            }
+            m = float(dsum / double(compress));
+        }
+        if (dim <= QSA_KEY_SMEM) s_pool[d] = m;
+        else out[dst + d] = m;
     }
     prim::block_sync();
     if (tid == 0u) {
@@ -253,14 +261,20 @@ extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys_i
     u64 row0 = kv_row_tier(page_table, s, start, ctx_param, page_shift, is_host);
     const void* k_src = is_host ? k_host : k_ptr;
     void* bk_dst = is_host ? bk_host : bk_ptr;
-    float inv_r = 1.0f / float(compress);
     for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
         float sum = 0.0f;
         for (u32 o = 0u; o < compress; o++) {
-            float kv = qsa_load_k(k_src, (row0 + u64(o)) * u64(dim) + u64(d), k_fmt);
-            sum = fmaf(kv, inv_r, sum);
+            sum += qsa_load_k(k_src, (row0 + u64(o)) * u64(dim) + u64(d), k_fmt);
         }
-        s_pool[d] = sum;
+        float m = sum / float(compress);
+        if (!isfinite(m)) {
+            double dsum = 0.0;
+            for (u32 o = 0u; o < compress; o++) {
+                dsum += double(qsa_load_k(k_src, (row0 + u64(o)) * u64(dim) + u64(d), k_fmt));
+            }
+            m = float(dsum / double(compress));
+        }
+        s_pool[d] = m;
     }
     prim::block_sync();
     if (tid == 0u) {
