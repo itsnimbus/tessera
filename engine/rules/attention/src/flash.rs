@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use tessera_codegen::ir::Body;
 use tessera_codegen::prelude::*;
-use tessera_graph::{Mask, Order};
+use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Attn, Draft, Kernel, Launch, Load, Needs, Read, Source, Step, T, Tree, module::LANES,
@@ -938,26 +938,14 @@ pub(crate) fn check_width(w: usize) -> Result<(), String> {
 }
 
 /// Checks whether `site` satisfies flash attention shape and mask rules.
-fn check_flash(site: &sites::Attend) -> Result<(), String> {
-    let w = site.sizes.width;
-    check_width(w)?;
+fn check_flash(tree: &Tree, site: &sites::Attend) -> Result<u32, String> {
+    check_width(site.sizes.width)?;
     if site.rows.is_some() {
-        if !w.is_multiple_of(16) {
-            return Err(format!("ragged head width {w} is not a multiple of 16"));
-        }
-        if site.sizes.mask != Mask::Causal {
-            return Err("ragged flash requires causal mask".into());
-        }
-        if w > CW as usize {
-            return Err(format!("head width {w} exceeds ragged limit {CW}"));
-        }
-        // Keys stage a block at a time, in one run.
-        let run = site.sizes.kept.run(site.sizes.context);
-        if !run.is_multiple_of(WAYS[0].0 as usize) {
-            return Err(format!("kept run {run} is not a multiple of {}", WAYS[0].0));
-        }
+        let bk = crate::flash_rows::rows_bk(tree, site.sizes.queries);
+        crate::flash_rows::check_rows(site, bk)?;
+        return Ok(bk);
     }
-    Ok(())
+    Ok(WAYS[0].0)
 }
 
 /// Scale the queries, then attend by tiles.
@@ -965,10 +953,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site = tree
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none())?;
-    check_flash(&site).ok()?;
+    let bk = check_flash(tree, &site).ok()?;
     let w = site.sizes.width;
     if site.rows.is_some() {
-        return site.ragged(crate::flash_rows::FlashRows(site.sizes));
+        return site.ragged(crate::flash_rows::FlashRows(site.sizes, bk));
     }
     let tune = Tune::of(&tree.knobs);
     let want_bk = tune.bk().map(|v| v as u32);
@@ -993,7 +981,7 @@ fn why_not(tree: &Tree, at: T) -> Option<String> {
     let site = tree
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none())?;
-    check_flash(&site).err()
+    check_flash(tree, &site).err()
 }
 
 tessera_lower::rule!("flash", propose, why = why_not);

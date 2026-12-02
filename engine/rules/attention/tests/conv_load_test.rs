@@ -17,13 +17,22 @@ use tessera_trace::{EntryKind, Model, Port, Role};
 const RULE: &str = "conv_span";
 
 fn spark_dev() -> Device {
-    Device::guess(&host()).on(Platform {
+    let p = Platform {
         backend: "cuda".into(),
         arch: "sm_121".into(),
         units: 48,
         bandwidth: 273e9,
         ..Platform::assumed(Limits::assumed())
-    })
+    };
+    Device::guess(&host()).on(p)
+}
+
+fn with_knobs(base: &Device, specs: &[&str]) -> Device {
+    let mut dev = base.clone();
+    for spec in specs {
+        dev.knobs.parse(spec).unwrap();
+    }
+    dev
 }
 
 fn port(role: Role, shape: Vec<DimExpr>, dtype: DType) -> Port {
@@ -34,44 +43,30 @@ fn port(role: Role, shape: Vec<DimExpr>, dtype: DType) -> Port {
 }
 
 fn dynamic_conv_graph(width: u64, max_rows: u64, taps: u64) -> Graph {
-    let m = Model::new(vec![
+    let dims = vec![
         Dim::bounded(Seqs, 4),
         Dim::bounded(Rows, max_rows),
         Dim::fixed(Hidden, width),
-    ]);
-    let rows: DimExpr = Rows.into();
-    let [x, w, s, p, res] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, vec![rows.clone(), Hidden.into()], DType::F32),
-            port(
-                Role::Tokens,
-                vec![rows.clone(), Hidden.into(), taps.into()],
-                DType::F32,
-            ),
-            port(Role::Slots, vec![rows.clone()], DType::U32),
-            port(Role::Positions, vec![rows.clone()], DType::U32),
-            port(Role::Tokens, vec![rows, Hidden.into()], DType::F32),
-        ],
+    ];
+    let m = Model::new(dims);
+    let (r, h, t): (DimExpr, DimExpr, DimExpr) = (Rows.into(), Hidden.into(), taps.into());
+    let tok = port(Role::Tokens, vec![r.clone(), h.clone()], DType::F32);
+    let w_p = port(Role::Tokens, vec![r.clone(), h.clone(), t], DType::F32);
+    let (sp, pp) = (
+        port(Role::Slots, vec![r.clone()], DType::U32),
+        port(Role::Positions, vec![r], DType::U32),
     );
-    let state = TensorType::new(
-        vec![Seqs.into(), (taps - 1).into(), Hidden.into()],
-        DType::F32,
-    );
-    let y = x.conv_rows_dynamic(&w, 1, &m.kept(state), [&s, &p]);
+    let [x, w, s, p, res] = m.entry(EntryKind::Step, [tok.clone(), w_p, sp, pp, tok]);
+    let st = TensorType::new(vec![Seqs.into(), (taps - 1).into(), h], DType::F32);
+    let y = x.conv_rows_dynamic(&w, 1, &m.kept(st), [&s, &p]);
     let out = res.add(&x.add(&y).scale(5f32.sqrt().recip()));
     m.finish([(Role::Logits, &out)])
 }
 
 #[test]
 fn spark_conv_selection() {
-    let plan = lower(
-        &dynamic_conv_graph(1024, 2048, 4),
-        0,
-        &[(Seqs, 4), (Rows, 2048)],
-        &spark_dev(),
-    )
-    .unwrap();
+    let g = dynamic_conv_graph(1024, 2048, 4);
+    let plan = lower(&g, 0, &[(Seqs, 4), (Rows, 2048)], &spark_dev()).unwrap();
     assert!(
         plan.steps
             .iter()
@@ -82,13 +77,8 @@ fn spark_conv_selection() {
 #[test]
 fn conv_commit_load_distinct() {
     let g = dynamic_conv_graph(1024, 2048, 4);
-    let plan = lower(
-        &g,
-        0,
-        &[(Seqs, 4), (Rows, 2048), (PEEK, 1)],
-        &Device::guess(&host()).favoring(RULE),
-    )
-    .unwrap();
+    let dev = Device::guess(&host()).favoring(RULE);
+    let plan = lower(&g, 0, &[(Seqs, 4), (Rows, 2048), (PEEK, 1)], &dev).unwrap();
     let peek = &plan
         .steps
         .iter()
@@ -132,13 +122,12 @@ macro_rules! cuda_settings {
 #[test]
 fn conv_knobs_lower() {
     let base = spark_dev();
-    let gs = dynamic_conv_graph(1024, 2048, 4);
-    let gsh = dynamic_conv_graph(1024, 32, 4);
+    let (gs, gsh) = (
+        dynamic_conv_graph(1024, 2048, 4),
+        dynamic_conv_graph(1024, 32, 4),
+    );
     let step = |g: &Graph, rows: u64, specs: &[&str], nm: &str| {
-        let mut d = base.clone();
-        for s in specs {
-            d.knobs.parse(s).unwrap();
-        }
+        let d = with_knobs(&base, specs);
         lower(g, 0, &[(Seqs, 4), (Rows, rows)], &d)
             .unwrap()
             .steps
@@ -150,17 +139,12 @@ fn conv_knobs_lower() {
     let (be, bt) = cuda_src(b.kernel.source());
     assert!(be == "cc_span64_f32_d" && !bt.lines().take(5).any(|l| l.starts_with("#define CC_")));
 
-    let t = step(
-        &gs,
-        2048,
-        &[
-            "conv_span_cuda:warps=4",
-            "conv_span_cuda:rtile=32",
-            "conv_span_cuda:min_blocks=4",
-        ],
-        "conv_span_cuda",
-    )
-    .unwrap();
+    let sp = [
+        "conv_span_cuda:warps=4",
+        "conv_span_cuda:rtile=32",
+        "conv_span_cuda:min_blocks=4",
+    ];
+    let t = step(&gs, 2048, &sp, "conv_span_cuda").unwrap();
     let (te, tt) = cuda_src(t.kernel.source());
     assert_ne!(b.kernel.load_key(), t.kernel.load_key());
     assert_eq!(te, "cc_span64_f32_d_w4_r32");
@@ -195,46 +179,32 @@ fn conv_knobs_lower() {
 }
 
 fn static_conv_graph(width: u64, taps: u64, mode: u8) -> Graph {
-    let m = Model::new(vec![
+    let dims = vec![
         Dim::bounded(Seqs, 4),
         Dim::bounded(Rows, 512),
         Dim::fixed(Hidden, width),
-    ]);
-    let rows: DimExpr = Rows.into();
-    let st = TensorType::new(
-        vec![Seqs.into(), (taps - 1).into(), Hidden.into()],
-        DType::F32,
+    ];
+    let m = Model::new(dims);
+    let (r, h): (DimExpr, DimExpr) = (Rows.into(), Hidden.into());
+    let st = TensorType::new(vec![Seqs.into(), (taps - 1).into(), h.clone()], DType::F32);
+    let (r2, w2, r1) = (
+        vec![r.clone(), h.clone()],
+        vec![h, taps.into()],
+        vec![r.clone()],
     );
-    let r2 = vec![rows.clone(), Hidden.into()];
-    let w2 = vec![Hidden.into(), taps.into()];
-    let r1 = vec![rows.clone()];
+    let p_x = port(Role::Tokens, r2, DType::F32);
+    let p_w = port(Role::Tokens, w2, DType::F32);
+    let p_s = port(Role::Slots, r1.clone(), DType::U32);
+    let p_p = port(Role::Positions, r1.clone(), DType::U32);
     if mode == 0 {
-        let [x, w, s, p] = m.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, r2, DType::F32),
-                port(Role::Tokens, w2, DType::F32),
-                port(Role::Slots, r1.clone(), DType::U32),
-                port(Role::Positions, r1, DType::U32),
-            ],
-        );
-        return m.finish([(
-            Role::Logits,
-            &x.conv_rows_dynamic(&w, 1, &m.kept(st), [&s, &p]),
-        )]);
+        let [x, w, s, p] = m.entry(EntryKind::Step, [p_x, p_w, p_s, p_p]);
+        let y = x.conv_rows_dynamic(&w, 1, &m.kept(st), [&s, &p]);
+        return m.finish([(Role::Logits, &y)]);
     }
-    let r3 = vec![rows, 4u64.into(), (width / 4).into()];
-    let [x, w, s, p, res, id] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, r2, DType::F32),
-            port(Role::Tokens, w2, DType::F32),
-            port(Role::Slots, r1.clone(), DType::U32),
-            port(Role::Positions, r1.clone(), DType::U32),
-            port(Role::Tokens, r3.clone(), DType::F32),
-            port(Role::Tokens, r1, DType::U32),
-        ],
-    );
+    let r3 = vec![r, 4u64.into(), (width / 4).into()];
+    let p_res = port(Role::Tokens, r3.clone(), DType::F32);
+    let p_id = port(Role::Tokens, r1, DType::U32);
+    let [x, w, s, p, res, id] = m.entry(EntryKind::Step, [p_x, p_w, p_s, p_p, p_res, p_id]);
     let y = x
         .scale(1.0)
         .conv_rows_dynamic(&w, 1, &m.kept(st), [&s, &p])
@@ -251,17 +221,12 @@ fn static_conv_graph(width: u64, taps: u64, mode: u8) -> Graph {
 fn feeds(at: &[(u32, u32)], width: usize, taps: usize, extra: bool, d: &mut Noise) -> Vec<Tensor> {
     let n = at.len();
     let f = |sh: Vec<usize>, d: &mut Noise| {
-        Tensor::f32(
-            sh.clone(),
-            (0..sh.iter().product()).map(|_| d.draw()).collect(),
-        )
+        let vals = (0..sh.iter().product()).map(|_| d.draw()).collect();
+        Tensor::f32(sh, vals)
     };
-    let mut v = vec![
-        f(vec![n, width], d),
-        f(vec![width, taps], d),
-        Tensor::u32(vec![n], at.iter().map(|&(s, _)| s).collect()),
-        Tensor::u32(vec![n], at.iter().map(|&(_, p)| p).collect()),
-    ];
+    let sl = Tensor::u32(vec![n], at.iter().map(|&(s, _)| s).collect());
+    let po = Tensor::u32(vec![n], at.iter().map(|&(_, p)| p).collect());
+    let mut v = vec![f(vec![n, width], d), f(vec![width, taps], d), sl, po];
     if extra {
         v.push(f(vec![n, 4, width / 4], d));
         v.push(Tensor::u32(vec![n], (0..n as u32).collect()));
@@ -345,12 +310,9 @@ fn conv_knobs_bf16_parity() {
     ];
     for (specs, mode, bf16, s1, s2) in &cases {
         let g = static_conv_graph(256, 4, *mode);
-        let mut dev = Device::guess(&settings);
+        let mut dev = with_knobs(&Device::guess(&settings), specs);
         if *bf16 {
             dev = dev.pinned(Pins::default().activations(BF16_FORM));
-        }
-        for spec in *specs {
-            dev.knobs.parse(spec).unwrap();
         }
         let tol = if *bf16 { 5e-2 } else { 1e-4 };
         let mut d = Noise(0xC047_A00B ^ u64::from(*mode));
@@ -410,29 +372,63 @@ fn conv_bf16_intermediate_cancel() {
                 .collect()
         };
         // post == 3: bf16(silu(1.0))=0.73046875 + (-0.73046875) == 0.0
-        run_zero(
-            &static_conv_graph(16, 4, 2),
-            rows,
-            &[
-                Tensor::f32(vec![rows, 16], vec![1.0; rows * 16]),
-                Tensor::f32(vec![16, 4], tap(16, 1.0)),
-                slots.clone(),
-                pos.clone(),
-                Tensor::f32(vec![rows, 4, 4], vec![-silu1; rows * 16]),
-                Tensor::u32(vec![rows], (0..rows as u32).collect()),
-            ],
-        );
+        let in3 = [
+            Tensor::f32(vec![rows, 16], vec![1.0; rows * 16]),
+            Tensor::f32(vec![16, 4], tap(16, 1.0)),
+            slots.clone(),
+            pos.clone(),
+            Tensor::f32(vec![rows, 4, 4], vec![-silu1; rows * 16]),
+            Tensor::u32(vec![rows], (0..rows as u32).collect()),
+        ];
+        run_zero(&static_conv_graph(16, 4, 2), rows, &in3);
         // post == 2: bf16(x+2^-9)=1.0 -> bf16(*scale)=sc -> +(-sc)==0.0
-        run_zero(
-            &dynamic_conv_graph(16, 128, 4),
-            rows,
-            &[
-                Tensor::f32(vec![rows, 16], vec![1.0; rows * 16]),
-                Tensor::f32(vec![rows, 16, 4], tap(rows * 16, 1.0 / 512.0)),
-                slots,
-                pos,
-                Tensor::f32(vec![rows, 16], vec![-sc; rows * 16]),
-            ],
-        );
+        let in2 = [
+            Tensor::f32(vec![rows, 16], vec![1.0; rows * 16]),
+            Tensor::f32(vec![rows, 16, 4], tap(rows * 16, 1.0 / 512.0)),
+            slots,
+            pos,
+            Tensor::f32(vec![rows, 16], vec![-sc; rows * 16]),
+        ];
+        run_zero(&dynamic_conv_graph(16, 128, 4), rows, &in2);
+    }
+}
+
+#[test]
+fn conv_span_knobs() {
+    let g = dynamic_conv_graph(64, 64, 4);
+    let base = Device::guess(&host()).favoring(RULE);
+    let has = |d: &Device, rows: u64| {
+        let plan = lower(&g, 0, &[(Seqs, 2), (Rows, rows)], d).unwrap();
+        plan.steps.iter().any(|s| s.kernel.name() == RULE)
+    };
+    let on_arch = |d: &Device, a: &str| {
+        d.clone().on(Platform {
+            arch: a.into(),
+            ..Platform::assumed(Limits::assumed())
+        })
+    };
+    let scoped = with_knobs(&base, &["conv_span:span_rows=8,rows=16..16"]);
+    let sm121 = with_knobs(
+        &on_arch(&base, "sm_121a"),
+        &["conv_span:span_rows=8,chip=sm_121a"],
+    );
+    let sm90 = on_arch(&sm121, "sm_90");
+    let sm90_on = with_knobs(&sm90, &["conv_span:span_rows=8,chip=sm_90"]);
+    for (dev, rows, want) in [
+        (&base, 16, false),
+        (&base, 48, true),
+        (&with_knobs(&base, &["conv_span:span_rows=8"]), 16, true),
+        (&with_knobs(&base, &["conv_span:span_rows=64"]), 48, false),
+        (&scoped, 16, true),
+        (&scoped, 24, false),
+        (&sm121, 16, true),
+        (&sm90, 16, false),
+        (&sm90_on, 16, true),
+    ] {
+        assert_eq!(has(dev, rows), want);
+    }
+    let mut bad = base;
+    for flag in ["conv_span:span_rows=0", "conv_span:span_rows=257"] {
+        assert!(bad.knobs.parse(flag).is_err(), "{flag} must fail");
     }
 }

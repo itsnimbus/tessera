@@ -9,8 +9,10 @@ use tessera_lower::{
     T, Term, Tree, load_key, source,
 };
 
-/// Fewer rows scan as fast per slot.
-const SPAN_ROWS: usize = 32;
+tessera_lower::knob_table! {
+    kernel "conv_span";
+    span_rows = 32, knob 1..=256;
+}
 
 /// Largest history depth held in thread registers.
 const MAX_HIST: usize = 16;
@@ -646,8 +648,14 @@ fn rows_drafts(tree: &Tree, at: T, span: bool) -> Option<Vec<Draft>> {
             return None;
         };
         let rows = tree.node(x).extents[0];
-        if span && rows.most() < SPAN_ROWS {
-            return None;
+        if span {
+            let target = tessera_lower::module::Target {
+                rows: rows.most() as u64,
+                chip: &tree.chip,
+            };
+            if rows.most() < Tune::at(&tree.knobs, target).span_rows() {
+                return None;
+            }
         }
         if site.post >= 3
             || (site.post != 0
