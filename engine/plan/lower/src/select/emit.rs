@@ -274,6 +274,16 @@ impl<'a> Emit<'a> {
                         };
                         (sh, kf)
                     }
+                    crate::Term::Op(tessera_graph::Op::Qsa(_)) => {
+                        let sh = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
+                        let kf = tree.node(node.args[1]).form;
+                        let bf = if kf.name() == "f32" {
+                            form::F32_FORM
+                        } else {
+                            form::BF16_FORM
+                        };
+                        (sh, bf)
+                    }
                     _ => (node.shape.clone(), node.form),
                 };
                 let all = &all_buf;

@@ -241,6 +241,9 @@ pub struct Qsa {
     /// Query rows carry slot and position arguments.
     #[serde(default)]
     pub ragged: bool,
+    /// Kept compressed block key cache `[Seqs, Context, D / compress]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_cache: Option<u32>,
 }
 
 impl Qsa {

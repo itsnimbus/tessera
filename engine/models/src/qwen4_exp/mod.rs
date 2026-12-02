@@ -12,8 +12,8 @@ use crate::shared::{
     cat, hc_post, part, routed_calib, rows, swiglu_tapped,
 };
 use config::{
-    GDN_HIST, HC, HC_RANK, INDEX_DIM, INDEX_HEADS, INDEX_NOPE, PLE_DIM, PLE_HIST, PLE_WINDOW,
-    SHARED_FFN,
+    GDN_HIST, HC, HC_RANK, INDEX_BLOCK_DIM, INDEX_DIM, INDEX_HEADS, INDEX_NOPE, PLE_DIM, PLE_HIST,
+    PLE_WINDOW, SHARED_FFN,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -179,7 +179,7 @@ fn pick_qsa(
     h: &Tensor,
     positions: &Tensor,
     lead: &[DimExpr],
-    step: Option<(&Kept, &Tensor)>,
+    step: Option<(&Kept, Option<&Kept>, &Tensor)>,
 ) -> Tensor {
     let cfg = c.qsa.expect("qsa configured");
     let axis = lead.len() as u32;
@@ -197,16 +197,29 @@ fn pick_qsa(
         theta: c.rope_theta,
         eps: c.eps,
         ragged: false,
+        block_cache: None,
     };
     let kn = ix.k_norm.stored();
     match step {
-        Some((idx_kept, slots)) => {
-            let k_all = k_raw.append(idx_kept, [slots, positions]);
-            m.qsa_rows(op, [&q_idx, &k_all, kn], [slots, positions])
+        Some((idx, Some(blk), sl)) => {
+            let k_all = k_raw.append(idx, [sl, positions]);
+            m.qsa_rows_cached(op, [&q_idx, &k_all, kn], [sl, positions], blk)
+        }
+        Some((idx, None, sl)) => {
+            let k_all = k_raw.append(idx, [sl, positions]);
+            m.qsa_rows(op, [&q_idx, &k_all, kn], [sl, positions])
         }
         None => m.qsa(op, [&q_idx, &k_raw, kn]),
     }
 }
+
+type FullStep<'a> = (
+    &'a Kept,
+    &'a Kept,
+    Option<&'a Kept>,
+    Option<&'a Kept>,
+    &'a Tensor,
+);
 
 /// Applies full or QSA GQA attention, whole-sequence or ragged step.
 fn apply_full(
@@ -216,11 +229,11 @@ fn apply_full(
     h: &Tensor,
     positions: &Tensor,
     lead: &[DimExpr],
-    step: Option<(&Kept, &Kept, Option<&Kept>, &Tensor)>,
+    step: Option<FullStep<'_>>,
 ) -> Tensor {
     let f = &a.full;
     let picked = a.indexer.as_ref().map(|ix| {
-        let idx_step = step.map(|(_, _, ik, sl)| (ik.expect("qsa index cache"), sl));
+        let idx_step = step.map(|(_, _, idx, blk, sl)| (idx.expect("qsa index cache"), blk, sl));
         pick_qsa(ix, m, c, h, positions, lead, idx_step)
     });
     let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
@@ -242,14 +255,16 @@ fn apply_full(
     let (q, k) = (heads.rotate(q), heads.rotate(k));
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
     let out = match step {
-        Some((k_kept, v_kept, _, slots)) => {
-            let k = k.append(k_kept, [slots, positions]);
-            let v = v.append(v_kept, [slots, positions]);
+        Some((k_kept, v_kept, _, _, sl)) => {
+            let (k, v) = (
+                k.append(k_kept, [sl, positions]),
+                v.append(v_kept, [sl, positions]),
+            );
             m.attend_rows(
                 Mask::Causal,
                 scale,
                 [&q, &k, &v],
-                [slots, positions],
+                [sl, positions],
                 picked.as_ref(),
             )
         }
@@ -477,6 +492,7 @@ enum LayerCache {
         k: Kept,
         v: Kept,
         index: Option<Kept>,
+        blocks: Option<Kept>,
     },
 }
 
@@ -542,17 +558,26 @@ fn run<R: Routed>(
                             Some((conv_q, conv_k, conv_v, state, [sl, positions])),
                         ),
                         (Mixer::Linear(net), None) => apply_gdn(net, m, c, &mixed, &lead, None),
-                        (Mixer::Full(attn), Some((LayerCache::Full { k, v, index }, sl))) => {
-                            apply_full(
-                                attn,
-                                m,
-                                c,
-                                &mixed,
-                                positions,
-                                &lead,
-                                Some((k, v, index.as_ref(), sl)),
-                            )
-                        }
+                        (
+                            Mixer::Full(attn),
+                            Some((
+                                LayerCache::Full {
+                                    k,
+                                    v,
+                                    index,
+                                    blocks,
+                                },
+                                sl,
+                            )),
+                        ) => apply_full(
+                            attn,
+                            m,
+                            c,
+                            &mixed,
+                            positions,
+                            &lead,
+                            Some((k, v, index.as_ref(), blocks.as_ref(), sl)),
+                        ),
                         (Mixer::Full(attn), None) => {
                             apply_full(attn, m, c, &mixed, positions, &lead, None)
                         }
@@ -595,39 +620,20 @@ fn run<R: Routed>(
 
 fn forward_entry(m: &Model, c: &Config) -> (Tensor, Tensor, Option<Tensor>) {
     let tok_ty = TensorType::new([Seqs, Context], DType::U32);
+    let port = |role, ty| Port { role, ty };
+    let base = [
+        port(Role::Tokens, tok_ty.clone()),
+        port(Role::Positions, tok_ty),
+    ];
     if c.ple.is_some() {
-        let [t, p, ple] = m.entry(
-            EntryKind::Forward,
-            [
-                Port {
-                    role: Role::Tokens,
-                    ty: tok_ty.clone(),
-                },
-                Port {
-                    role: Role::Positions,
-                    ty: tok_ty,
-                },
-                Port {
-                    role: Role::Ple,
-                    ty: TensorType::new([Seqs, Context, PLE_DIM], DType::F32),
-                },
-            ],
+        let ple = port(
+            Role::Ple,
+            TensorType::new([Seqs, Context, PLE_DIM], DType::F32),
         );
+        let [t, p, ple] = m.entry(EntryKind::Forward, [base[0].clone(), base[1].clone(), ple]);
         (t, p, Some(ple))
     } else {
-        let [t, p] = m.entry(
-            EntryKind::Forward,
-            [
-                Port {
-                    role: Role::Tokens,
-                    ty: tok_ty.clone(),
-                },
-                Port {
-                    role: Role::Positions,
-                    ty: tok_ty,
-                },
-            ],
-        );
+        let [t, p] = m.entry(EntryKind::Forward, base);
         (t, p, None)
     }
 }
@@ -666,55 +672,38 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     });
     let masked = c.stack.steps == Steps::Masked;
     let ([tokens, positions, slots], ple_in, allowed) = step_ports_with(&m, masked, ple);
-    let ple_state = c.ple.map(|_| {
-        m.kept(TensorType::new(
-            vec![Seqs.into(), PLE_HIST.into(), HC * Hidden],
-            DType::F32,
-        ))
-    });
-    let key_width = KEY_HEADS * KEY_DIM;
-    let val_width = VALUE_HEADS * VALUE_DIM;
-    let mut layers = Vec::with_capacity(c.layers.len());
-    for kind in &c.layers {
-        layers.push(match kind {
+    let kept = |shape: Vec<DimExpr>| m.kept(TensorType::new(shape, DType::F32));
+    let ple_state = c
+        .ple
+        .map(|_| kept(vec![Seqs.into(), PLE_HIST.into(), HC * Hidden]));
+    let (key_w, val_w) = (KEY_HEADS * KEY_DIM, VALUE_HEADS * VALUE_DIM);
+    let kv_shape = rows([KvHeads.into(), HeadDim.into()]);
+    let layers = c
+        .layers
+        .iter()
+        .map(|kind| match kind {
             Mixing::Linear => LayerCache::Linear {
-                conv_q: m.kept(TensorType::new(
-                    vec![Seqs.into(), GDN_HIST.into(), key_width.clone()],
-                    DType::F32,
-                )),
-                conv_k: m.kept(TensorType::new(
-                    vec![Seqs.into(), GDN_HIST.into(), key_width.clone()],
-                    DType::F32,
-                )),
-                conv_v: m.kept(TensorType::new(
-                    vec![Seqs.into(), GDN_HIST.into(), val_width.clone()],
-                    DType::F32,
-                )),
-                state: m.kept(TensorType::new(
-                    vec![
-                        Seqs.into(),
-                        VALUE_HEADS.into(),
-                        KEY_DIM.into(),
-                        VALUE_DIM.into(),
-                    ],
-                    DType::F32,
-                )),
+                conv_q: kept(vec![Seqs.into(), GDN_HIST.into(), key_w.clone()]),
+                conv_k: kept(vec![Seqs.into(), GDN_HIST.into(), key_w.clone()]),
+                conv_v: kept(vec![Seqs.into(), GDN_HIST.into(), val_w.clone()]),
+                state: kept(vec![
+                    Seqs.into(),
+                    VALUE_HEADS.into(),
+                    KEY_DIM.into(),
+                    VALUE_DIM.into(),
+                ]),
             },
             Mixing::Full => LayerCache::Full {
-                k: m.kept(TensorType::new(
-                    rows([KvHeads.into(), HeadDim.into()]),
-                    DType::F32,
-                )),
-                v: m.kept(TensorType::new(
-                    rows([KvHeads.into(), HeadDim.into()]),
-                    DType::F32,
-                )),
-                index: c
+                k: kept(kv_shape.clone()),
+                v: kept(kv_shape.clone()),
+                index: c.qsa.map(|_| kept(rows([INDEX_DIM.into()]))),
+                blocks: c
                     .qsa
-                    .map(|_| m.kept(TensorType::new(rows([INDEX_DIM.into()]), DType::F32))),
+                    .filter(|q| q.head_dim.is_multiple_of(q.compress))
+                    .map(|_| kept(rows([INDEX_BLOCK_DIM.into()]))),
             },
-        });
-    }
+        })
+        .collect();
     let state = StepState {
         slots: &slots,
         taps: &c.stack.taps,

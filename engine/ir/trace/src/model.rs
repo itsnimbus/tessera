@@ -295,6 +295,7 @@ impl Model {
     /// Block-compressed sparse attention indexer for whole sequences.
     pub fn qsa(&self, mut qsa: Qsa, [q, k, k_norm]: [&Tensor; 3]) -> Tensor {
         qsa.ragged = false;
+        qsa.block_cache = None;
         push(&self.g, Op::Qsa(qsa), &[q, k, k_norm])
     }
 
@@ -306,6 +307,20 @@ impl Model {
         [slots, positions]: [&Tensor; 2],
     ) -> Tensor {
         qsa.ragged = true;
+        qsa.block_cache = None;
+        push(&self.g, Op::Qsa(qsa), &[q, k, k_norm, slots, positions])
+    }
+
+    /// Ragged QSA indexer updating a persistent block-key cache.
+    pub fn qsa_rows_cached(
+        &self,
+        mut qsa: Qsa,
+        [q, k, k_norm]: [&Tensor; 3],
+        [slots, positions]: [&Tensor; 2],
+        block_cache: &Kept,
+    ) -> Tensor {
+        qsa.ragged = true;
+        qsa.block_cache = Some(block_cache.0);
         push(&self.g, Op::Qsa(qsa), &[q, k, k_norm, slots, positions])
     }
 

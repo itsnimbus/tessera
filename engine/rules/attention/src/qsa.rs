@@ -2,100 +2,123 @@
 
 use tessera_codegen::kept::{self, Dense, Layout};
 use tessera_codegen::prelude::*;
-use tessera_graph::Op;
-use tessera_lower::form::{Load as Stored, plain};
+use tessera_graph::{Op, Qsa};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::{Arg, Draft, Extent, Kernel, Launch, Read, Shape, Source, Step, T, Term, Tree};
 
 /// Sentinel index skipped by listed attention.
 const SKIP: u32 = 0xffff_ffffu32;
 
-/// Selects every causal token when all blocks fit the budget.
-#[kernel]
-#[allow(clippy::too_many_arguments)]
-fn qsa_all(
-    #[form(q_form)] _q: Buf<Dyn>,
-    #[form(k_form)] _k: Buf<Dyn>,
-    #[form(n_form)] _kn: Buf<Dyn>,
-    _slots: Buf<U32>,
-    positions: Buf<U32>,
-    mut out: BufMut<U32>,
-    rows: u32,
-    queries: u32,
-    picks: u32,
-    ragged: u32,
-    #[build] q_form: &'static dyn Stored,
-    #[build] k_form: &'static dyn Stored,
-    #[build] n_form: &'static dyn Stored,
-) {
-    if gid() >= rows * picks {
-        return;
-    }
-    let row = gid() / picks;
-    let i = gid() % picks;
-    let mut pos = row % queries;
-    if ragged == 1 {
-        pos = positions[row as u64];
-    }
-    out[gid() as u64] = if i <= pos { i } else { SKIP };
-}
-
-/// Pools, normalizes and rotates one index key per complete block.
+/// Pools, normalizes and rotates block keys (whole or incremental cache).
 #[kernel]
 #[allow(clippy::too_many_arguments)]
 fn qsa_keys(
     #[form(k_form)] k: Buf<Dyn>,
     #[form(n_form)] kn: Buf<Dyn>,
-    mut out: BufMut<F32>,
+    slots: Buf<U32>,
+    positions: Buf<U32>,
+    #[form(b_form)] mut out: BufMut<Dyn>,
     theta: f32,
     eps: f32,
-    seqs: u32,
+    jobs: u32,
     max_blocks: u32,
     live_keys: u32,
     dim: u32,
     compress: u32,
     rotary: u32,
+    #[build] inc: bool,
+    #[build] contig: bool,
     #[build] k_form: &'static dyn Stored,
     #[build] n_form: &'static dyn Stored,
+    #[build] b_form: &'static dyn Stored,
 ) {
-    if gid() >= seqs * max_blocks {
+    let g = gid();
+    if g >= jobs {
         return;
     }
-    let s = gid() / max_blocks;
-    let b = gid() % max_blocks;
-    let live_blocks = live_keys / compress;
-    let dst = gid() as u64 * dim as u64;
-    if b >= live_blocks {
-        for d in 0..dim {
-            out[dst + d as u64] = 0.0f32;
+    let mut s = 0u32;
+    let mut start = 0u32;
+    if inc {
+        let pos = positions[g as u64];
+        let b = pos / compress;
+        if b >= max_blocks {
+            return;
         }
-        return;
+        start = b * compress;
+        s = slots[g as u64];
+        for j in (g + 1)..jobs {
+            if slots[j as u64] == s && positions[j as u64] / compress == b {
+                return;
+            }
+        }
+    } else {
+        s = g / max_blocks;
+        let b = g % max_blocks;
+        if b >= live_keys / compress {
+            for d in 0..dim {
+                out[g as u64 * dim as u64 + d as u64] = 0.0f32;
+            }
+            return;
+        }
+        start = b * compress;
     }
+    let row_w = dim / compress;
     let inv_r = 1.0f32 / compress as f32;
     let mut sq = 0.0f32;
     for d in 0..dim {
         let mut sum = 0.0f32;
         for o in 0..compress {
-            let row = kept_row(s, b * compress + o);
-            sum += k[row as u64 * dim as u64 + d as u64];
+            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64];
         }
         let m = sum * inv_r;
-        out[dst + d as u64] = m;
         sq += m * m;
     }
-    let inv = rsqrt(sq / dim as f32 + eps);
-    for d in 0..dim {
-        out[dst + d as u64] = out[dst + d as u64] * inv * (1.0f32 + kn[d as u64]);
-    }
+    let scale = inv_r * rsqrt(sq / dim as f32 + eps);
+    let base = if !inc {
+        g as u64 * dim as u64
+    } else if contig {
+        kept_row(s, start) as u64 * row_w as u64
+    } else {
+        0u64
+    };
     let pairs = rotary / 2;
-    let pos = (b * compress) as f32;
+    let fpos = start as f32;
     for j in 0..pairs {
-        let ang = pos * pow(theta, -((2 * j) as f32) / rotary as f32);
+        let j2 = j + pairs;
+        let mut sa = 0.0f32;
+        let mut sc = 0.0f32;
+        for o in 0..compress {
+            let kr = kept_row(s, start + o) as u64 * dim as u64;
+            sa += k[kr + j as u64];
+            sc += k[kr + j2 as u64];
+        }
+        let a = sa * scale * (1.0f32 + kn[j as u64]);
+        let c = sc * scale * (1.0f32 + kn[j2 as u64]);
+        let ang = fpos * pow(theta, -((2 * j) as f32) / rotary as f32);
         let cs = cos(ang);
         let sn = sin(ang);
-        let a = out[dst + j as u64];
-        let c = out[dst + (j + pairs) as u64];
-        out[dst + j as u64] = a * cs - c * sn;
-        out[dst + (j + pairs) as u64] = a * sn + c * cs;
+        if !inc || contig {
+            out[base + j as u64] = a * cs - c * sn;
+            out[base + j2 as u64] = a * sn + c * cs;
+        } else {
+            out[kept_row(s, start + j / row_w) as u64 * row_w as u64 + (j % row_w) as u64] =
+                a * cs - c * sn;
+            out[kept_row(s, start + j2 / row_w) as u64 * row_w as u64 + (j2 % row_w) as u64] =
+                a * sn + c * cs;
+        }
+    }
+    for d in rotary..dim {
+        let mut sum = 0.0f32;
+        for o in 0..compress {
+            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64];
+        }
+        let v = sum * scale * (1.0f32 + kn[d as u64]);
+        let dst = if !inc || contig {
+            base + d as u64
+        } else {
+            kept_row(s, start + d / row_w) as u64 * row_w as u64 + (d % row_w) as u64
+        };
+        out[dst] = v;
     }
 }
 
@@ -104,7 +127,7 @@ fn qsa_keys(
 #[allow(clippy::too_many_arguments)]
 fn qsa_score(
     #[form(q_form)] q: Buf<Dyn>,
-    bk: Buf<F32>,
+    #[form(b_form)] bk: Buf<Dyn>,
     slots: Buf<U32>,
     positions: Buf<U32>,
     mut out: BufMut<F32>,
@@ -115,7 +138,10 @@ fn qsa_score(
     dim: u32,
     compress: u32,
     ragged: u32,
+    #[build] cached: bool,
+    #[build] contig: bool,
     #[build] q_form: &'static dyn Stored,
+    #[build] b_form: &'static dyn Stored,
 ) {
     if gid() >= rows * max_blocks {
         return;
@@ -128,18 +154,33 @@ fn qsa_score(
         slot = slots[row as u64];
         pos = positions[row as u64];
     }
-    let complete = (pos + 1) / compress;
-    if b >= complete {
+    if b >= (pos + 1) / compress {
         out[gid() as u64] = f32::NEG_INFINITY;
         return;
     }
-    let kb = (slot * max_blocks + b) as u64 * dim as u64;
+    let start = b * compress;
+    let row_w = dim / compress;
+    let kb = if cached && contig {
+        kept_row(slot, start) as u64 * row_w as u64
+    } else if !cached {
+        (slot * max_blocks + b) as u64 * dim as u64
+    } else {
+        0u64
+    };
     let mut sum = 0.0f32;
     for h in 0..heads {
         let qh = (row * heads + h) as u64 * dim as u64;
         let mut dot = 0.0f32;
-        for d in 0..dim {
-            dot += q[qh + d as u64] * bk[kb + d as u64];
+        if cached && !contig {
+            for d in 0..dim {
+                let idx =
+                    kept_row(slot, start + d / row_w) as u64 * row_w as u64 + (d % row_w) as u64;
+                dot += q[qh + d as u64] * bk[idx];
+            }
+        } else {
+            for d in 0..dim {
+                dot += q[qh + d as u64] * bk[kb + d as u64];
+            }
         }
         if dot > 0.0f32 {
             sum += dot;
@@ -190,6 +231,7 @@ fn qsa_expand(
     block_topk: u32,
     compress: u32,
     ragged: u32,
+    #[build] all: bool,
 ) {
     if gid() >= rows * picks {
         return;
@@ -200,6 +242,10 @@ fn qsa_expand(
     if ragged == 1 {
         pos = positions[row as u64];
     }
+    if all {
+        out[gid() as u64] = if i <= pos { i } else { SKIP };
+        return;
+    }
     let complete = (pos + 1) / compress;
     if complete <= block_topk {
         out[gid() as u64] = if i <= pos { i } else { SKIP };
@@ -208,8 +254,7 @@ fn qsa_expand(
     let block_tokens = block_topk * compress;
     let tail_len = (pos + 1) % compress;
     if i < block_tokens {
-        let b = top[(row * block_topk + i / compress) as u64];
-        out[gid() as u64] = b * compress + i % compress;
+        out[gid() as u64] = top[(row * block_topk + i / compress) as u64] * compress + i % compress;
     } else if i < block_tokens + tail_len {
         out[gid() as u64] = complete * compress + (i - block_tokens);
     } else {
@@ -220,7 +265,9 @@ fn qsa_expand(
 /// Sizes and storage forms for one QSA indexer launch.
 #[derive(Clone, Copy, Debug)]
 struct Sizes {
+    op: Qsa,
     rows: usize,
+    rows_ext: Extent,
     seqs: usize,
     queries: usize,
     keys: Extent,
@@ -228,76 +275,45 @@ struct Sizes {
     kept: &'static dyn Layout,
     heads: usize,
     dim: usize,
-    compress: usize,
-    budget: usize,
-    rotary: usize,
-    theta: f32,
-    eps: f32,
-    ragged: bool,
-    q_form: &'static dyn Stored,
-    k_form: &'static dyn Stored,
-    n_form: &'static dyn Stored,
+    cached: bool,
+    /// `[q, k, k_norm, block_cache]` storage forms.
+    forms: [&'static dyn Stored; 4],
 }
 
 impl Sizes {
-    fn picks(&self) -> usize {
-        self.budget + self.compress - 1
+    fn r(&self) -> usize {
+        self.op.compress as usize
     }
-
-    fn block_topk(&self) -> usize {
-        self.budget / self.compress
+    fn blocks(&self) -> usize {
+        self.keys.most() / self.r()
     }
-
-    fn max_blocks(&self) -> usize {
-        self.keys.most() / self.compress
+    fn kept_launch(
+        &self,
+        step: &Step,
+        lay: &'static dyn Layout,
+        out: Arg,
+        extra: &[Arg],
+        n: usize,
+    ) -> Vec<Launch> {
+        let mut args = vec![step.read(0), step.read(1), step.read(2), step.read(3), out];
+        args.extend(step.kept_for(lay, true));
+        args.extend_from_slice(extra);
+        for v in lay.values(self.seqs, self.context) {
+            args.push(Arg::count(v as usize));
+        }
+        vec![Launch {
+            args,
+            shape: Shape::Line(n),
+        }]
     }
-
-    fn out_len(&self) -> usize {
-        self.rows * self.picks()
-    }
-}
-
-/// Fast path when every visible block fits the budget.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "qsa_all",
-    sizes = [self.0.rows, self.0.picks()],
-    work = self.0.out_len(),
-    accepts = all_accepts,
-    source = all_source,
-    launches = all_launches,
-)]
-struct QsaAll(Sizes);
-
-fn all_accepts(k: &QsaAll, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == k.0.q_form.name(),
-        1 => form.name() == k.0.k_form.name(),
-        2 => form.name() == k.0.n_form.name(),
-        3 | 4 if !k.0.ragged => true,
-        _ => !form.narrow(),
-    }
-}
-
-fn all_source(k: &QsaAll) -> Source {
-    let s = &k.0;
-    let body = qsa_all_ir(s.q_form, s.k_form, s.n_form);
-    let tag = crate::listed::Sizes::form_suffix(&[s.q_form, s.k_form, s.n_form]);
-    Source::named(body, format!("plan_qsa_all{tag}"))
-}
-
-fn all_launches(k: &QsaAll, step: &Step) -> Vec<Launch> {
-    let s = &k.0;
-    let counts = [s.rows, s.queries, s.picks(), usize::from(s.ragged)];
-    vec![Launch::plain(step, &counts, Shape::Line(s.out_len()))]
 }
 
 /// Pass 1: pool, norm and rotate block keys.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "qsa_keys",
-    sizes = [self.0.seqs, self.0.max_blocks(), self.0.dim],
-    work = self.0.seqs * self.0.max_blocks() * self.0.dim * self.0.compress,
+    sizes = [self.0.seqs, self.0.blocks(), self.0.dim],
+    work = if self.0.cached { self.0.rows * self.0.dim } else { self.0.seqs * self.0.blocks() * self.0.dim * self.0.r() },
     accepts = keys_accepts,
     source = keys_source,
     launches = keys_launches,
@@ -306,48 +322,55 @@ struct QsaKeys(Sizes);
 
 fn keys_accepts(k: &QsaKeys, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == k.0.k_form.name(),
-        1 => form.name() == k.0.n_form.name(),
+        0 => form.name() == k.0.forms[1].name(),
+        1 => form.name() == k.0.forms[2].name(),
+        2 | 3 if !k.0.cached => true,
+        4 if k.0.cached => form.name() == k.0.forms[3].name(),
         _ => !form.narrow(),
     }
 }
 
 fn keys_source(k: &QsaKeys) -> Source {
     let s = &k.0;
-    let body = kept::attach(qsa_keys_ir(s.k_form, s.n_form), s.kept);
-    let tag = crate::listed::Sizes::form_suffix(&[s.k_form, s.n_form]);
-    Source::named(body, format!("plan_qsa_keys_{}{tag}", s.kept.name()))
+    let [_, kf, nf, bf] = s.forms;
+    let contig = s.kept.run(s.context) >= s.r();
+    let body = kept::attach(qsa_keys_ir(s.cached, contig, kf, nf, bf), s.kept);
+    let m = match (s.cached, contig) {
+        (true, true) => "_inc_c",
+        (true, false) => "_inc_s",
+        (false, _) => "",
+    };
+    let tag = crate::listed::Sizes::form_suffix(&[kf, nf, bf]);
+    Source::named(body, format!("plan_qsa_keys{m}_{}{tag}", s.kept.name()))
 }
 
 fn keys_launches(k: &QsaKeys, step: &Step) -> Vec<Launch> {
     let s = &k.0;
-    let jobs = s.seqs * s.max_blocks();
-    let mut args = vec![step.read(0), step.read(1), step.out()];
-    args.extend(step.kept_for(s.kept, true));
-    args.push(Arg::value(&s.theta));
-    args.push(Arg::value(&s.eps));
-    args.push(Arg::count(s.seqs));
-    args.push(Arg::count(s.max_blocks()));
-    args.push(Arg::size(s.keys));
-    args.extend([s.dim, s.compress, s.rotary].map(Arg::count));
-    args.extend(
-        s.kept
-            .values(s.seqs, s.context)
-            .into_iter()
-            .map(|v| Arg::count(v as usize)),
-    );
-    vec![Launch {
-        args,
-        shape: Shape::Line(jobs),
-    }]
+    let (out, jobs, threads) = if s.cached {
+        (step.read(4), Arg::size(s.rows_ext), s.rows)
+    } else {
+        let n = s.seqs * s.blocks();
+        (step.out(), Arg::count(n), n)
+    };
+    let extra = [
+        Arg::value(&s.op.theta),
+        Arg::value(&s.op.eps),
+        jobs,
+        Arg::count(s.blocks()),
+        Arg::size(s.keys),
+        Arg::count(s.dim),
+        Arg::count(s.r()),
+        Arg::count(s.op.rotary as usize),
+    ];
+    s.kept_launch(step, s.kept, out, &extra, threads)
 }
 
 /// Pass 2: score block keys per query row.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "qsa_score",
-    sizes = [self.0.rows, self.0.max_blocks(), self.0.heads, self.0.dim],
-    work = self.0.rows * self.0.max_blocks() * self.0.heads * self.0.dim,
+    sizes = [self.0.rows, self.0.blocks(), self.0.heads, self.0.dim],
+    work = self.0.rows * self.0.blocks() * self.0.heads * self.0.dim,
     accepts = score_accepts,
     source = score_source,
     launches = score_launches,
@@ -356,181 +379,211 @@ struct QsaScore(Sizes);
 
 fn score_accepts(k: &QsaScore, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == k.0.q_form.name(),
-        2 | 3 if !k.0.ragged => true,
+        0 => form.name() == k.0.forms[0].name(),
+        1 if k.0.cached => form.name() == k.0.forms[3].name(),
+        2 | 3 if !k.0.op.ragged => true,
+        4 if k.0.cached => true,
         _ => !form.narrow(),
     }
 }
 
 fn score_source(k: &QsaScore) -> Source {
     let s = &k.0;
-    let tag = crate::listed::Sizes::form_suffix(&[s.q_form]);
-    Source::named(qsa_score_ir(s.q_form), format!("plan_qsa_score{tag}"))
+    let layout = if s.cached { s.kept } else { &Dense };
+    let [qf, _, _, bf] = s.forms;
+    let contig = s.kept.run(s.context) >= s.r();
+    let body = kept::attach(qsa_score_ir(s.cached, contig, qf, bf), layout);
+    let name = if s.cached {
+        let ct = ["s", "c"][usize::from(contig)];
+        format!(
+            "plan_qsa_score_cached_{}_{ct}{}",
+            layout.name(),
+            crate::listed::Sizes::form_suffix(&[qf, bf])
+        )
+    } else {
+        format!("plan_qsa_score{}", crate::listed::Sizes::form_suffix(&[qf]))
+    };
+    Source::named(body, name)
 }
 
 fn score_launches(k: &QsaScore, step: &Step) -> Vec<Launch> {
     let s = &k.0;
-    let counts = [
+    let (lay, b) = (if s.cached { s.kept } else { &Dense }, s.blocks());
+    let c = [
         s.rows,
         s.queries,
-        s.max_blocks(),
+        b,
         s.heads,
         s.dim,
-        s.compress,
-        usize::from(s.ragged),
+        s.r(),
+        s.op.ragged as usize,
     ];
-    let jobs = s.rows * s.max_blocks();
-    vec![Launch::plain(step, &counts, Shape::Line(jobs))]
+    s.kept_launch(step, lay, step.out(), &c.map(Arg::count), s.rows * b)
 }
 
 /// Pass 3: stable top-k over block scores.
 #[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    qsa_top,
-    threads = self.rows * self.width,
-    work = self.rows * self.width * self.width,
-)]
+#[launch(qsa_top, threads = self.rows * self.width, work = self.rows * self.width * self.width)]
 struct QsaTop {
     rows: usize,
     width: usize,
     k: usize,
 }
 
-/// Pass 4: expand top blocks and append tail tokens.
+/// Pass 4: expand top blocks and tail, or all tokens.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "qsa_expand",
-    sizes = [self.0.rows, self.0.picks()],
-    work = self.0.out_len(),
+    sizes = [self.0.rows, self.0.op.picks() as usize],
+    work = self.0.rows * self.0.op.picks() as usize,
     accepts = expand_accepts,
-    source = Source::named(qsa_expand_ir(), "plan_qsa_expand"),
+    source = expand_source,
     launches = expand_launches,
 )]
-struct QsaExpand(Sizes);
+struct QsaExpand(Sizes, bool);
 
 fn expand_accepts(k: &QsaExpand, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        1 if !k.0.ragged => true,
+    match (k.1, input) {
+        (true, 0..=2) => form.name() == k.0.forms[input].name(),
+        (true, 3 | 4) | (false, 1) if !k.0.op.ragged => true,
         _ => !form.narrow(),
     }
 }
 
+fn expand_source(k: &QsaExpand) -> Source {
+    Source::named(
+        qsa_expand_ir(k.1),
+        if k.1 {
+            "plan_qsa_all"
+        } else {
+            "plan_qsa_expand"
+        },
+    )
+}
+
 fn expand_launches(k: &QsaExpand, step: &Step) -> Vec<Launch> {
     let s = &k.0;
-    let counts = [
+    let tk = (s.op.budget / s.op.compress) as usize;
+    let c = [
         s.rows,
         s.queries,
-        s.picks(),
-        s.block_topk(),
-        s.compress,
-        usize::from(s.ragged),
+        s.op.picks() as usize,
+        tk,
+        s.r(),
+        s.op.ragged as usize,
     ];
-    vec![Launch::plain(step, &counts, Shape::Line(s.out_len()))]
+    let (top, pos) = if k.1 {
+        (step.read(4), step.read(4))
+    } else {
+        (step.read(0), step.read(1))
+    };
+    let mut args = vec![top, pos, step.out()];
+    args.extend(c.map(Arg::count));
+    vec![Launch {
+        args,
+        shape: Shape::Line(s.rows * s.op.picks() as usize),
+    }]
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    use Read::{Draft as Rd, Kept as Rk, Node as Rn};
     let node = tree.node(at);
     let Term::Op(Op::Qsa(op)) = node.term else {
         return None;
     };
     let (q, k, kn) = (node.args[0], node.args[1], node.args[2]);
-    let wide = |t: T| &tree.node(t).shape;
-    let &[seqs, most, dim] = &wide(k)[..] else {
+    let &[seqs, most, dim] = &tree.node(k).shape[..] else {
         return None;
     };
-    let (rows, queries, heads, keys, context, kept, slots, positions) = if op.ragged {
-        let &[rows, heads, _] = &wide(q)[..] else {
+    let kf = plain(tree.node(k).form);
+    let mut s = Sizes {
+        op,
+        rows: 0,
+        rows_ext: Extent::Fixed(0),
+        seqs,
+        queries: 1,
+        keys: Extent::Fixed(most),
+        context: most,
+        kept: &Dense,
+        heads: 0,
+        dim,
+        cached: false,
+        forms: [
+            plain(tree.node(q).form),
+            kf,
+            plain(tree.node(kn).form),
+            F32_FORM,
+        ],
+    };
+    let (sl, pos) = if op.ragged {
+        let &[rows, heads, _] = &tree.node(q).shape[..] else {
             return None;
         };
-        let (kept, context): (&'static dyn Layout, usize) = match &tree.node(k).term {
-            Term::Op(Op::Append(ki)) => {
-                let (_, layout, ctx) = tree.kept_layout(*ki)?;
-                (layout, ctx)
-            }
-            _ => (&Dense, most),
-        };
-        (
-            rows,
-            1,
-            heads,
-            tree.node(k).extents[1],
-            context,
-            kept,
-            node.args[3],
-            node.args[4],
-        )
+        if let Term::Op(Op::Append(ki)) = &tree.node(k).term {
+            let (_, l, c) = tree.kept_layout(*ki)?;
+            (s.kept, s.context) = (l, c);
+        }
+        s.rows = rows;
+        s.rows_ext = tree.node(q).extents[0];
+        s.heads = heads;
+        s.keys = tree.node(k).extents[1];
+        (node.args[3], node.args[4])
     } else {
-        let &[_, queries, heads, _] = &wide(q)[..] else {
+        let &[_, queries, heads, _] = &tree.node(q).shape[..] else {
             return None;
         };
-        let keys_ext = tree.node(k).extents[1];
-        if keys_ext.runtime() || tree.kept.run(keys_ext.most()) < keys_ext.most() {
+        let ke = tree.node(k).extents[1];
+        if ke.runtime() || tree.kept.run(ke.most()) < ke.most() {
             return None;
         }
-        (
-            seqs * queries,
-            queries,
-            heads,
-            Extent::Fixed(most),
-            most,
-            &Dense as &dyn Layout,
-            q,
-            q,
-        )
+        let rows = seqs * queries;
+        (s.rows, s.rows_ext, s.queries, s.heads) = (rows, Extent::Fixed(rows), queries, heads);
+        (q, q)
     };
-    let sizes = Sizes {
-        rows,
-        seqs,
-        queries,
-        keys,
-        context,
-        kept,
-        heads,
-        dim,
-        compress: op.compress as usize,
-        budget: op.budget as usize,
-        rotary: op.rotary as usize,
-        theta: op.theta,
-        eps: op.eps,
-        ragged: op.ragged,
-        q_form: plain(tree.node(q).form),
-        k_form: plain(tree.node(k).form),
-        n_form: plain(tree.node(kn).form),
-    };
-    if sizes.max_blocks() <= sizes.block_topk() {
-        return Some(vec![Draft::new(
-            QsaAll(sizes),
-            [q, k, kn, slots, positions],
-            sizes.out_len(),
-        )]);
+    let direct_k = matches!(&tree.node(k).term, Term::Op(Op::Append(_)))
+        && tree.node(k).args[1] == sl
+        && tree.node(k).args[2] == pos;
+    let cached_bk = op.block_cache.filter(|&bk| {
+        let r = op.compress as usize;
+        direct_k
+            && dim.is_multiple_of(r)
+            && tree
+                .kept_layout(bk)
+                .is_some_and(|(_, l, c)| l == s.kept && c == s.context)
+            && s.kept.page().is_none_or(|p| p >= r && p.is_multiple_of(r))
+    });
+    if cached_bk.is_some() {
+        s.cached = true;
+        s.forms[3] = [F32_FORM, BF16_FORM][usize::from(kf.name() != "f32")];
     }
-    let blocks = sizes.max_blocks();
-    let bk_len = seqs * blocks * dim;
-    let scores_len = rows * blocks;
-    let top_len = rows * sizes.block_topk();
-    let top_kernel = QsaTop {
-        rows,
-        width: blocks,
-        k: sizes.block_topk(),
+    let inc = |bk| Draft::new(QsaKeys(s), [Rn(k), Rn(kn), Rn(sl), Rn(pos), Rk(bk)], 1);
+    let (out, b, tk) = (
+        s.rows * s.op.picks() as usize,
+        s.blocks(),
+        (s.op.budget / s.op.compress) as usize,
+    );
+    if b <= tk {
+        let mut d: Vec<_> = cached_bk.into_iter().map(inc).collect();
+        d.push(Draft::new(QsaExpand(s, true), [q, k, kn, sl, pos], out));
+        return Some(d);
+    }
+    let (prep, sr) = match cached_bk {
+        Some(bk) => (inc(bk), vec![Rn(q), Rk(bk), Rn(sl), Rn(pos), Rd(0)]),
+        None => (
+            Draft::new(QsaKeys(s), [k, kn, k, k], seqs * b * dim),
+            vec![Rn(q), Rd(0), Rn(sl), Rn(pos)],
+        ),
+    };
+    let top = QsaTop {
+        rows: s.rows,
+        width: b,
+        k: tk,
     };
     Some(vec![
-        Draft::new(QsaKeys(sizes), [k, kn], bk_len),
-        Draft::new(
-            QsaScore(sizes),
-            [
-                Read::Node(q),
-                Read::Draft(0),
-                Read::Node(slots),
-                Read::Node(positions),
-            ],
-            scores_len,
-        ),
-        Draft::new(top_kernel, [Read::Draft(1)], top_len),
-        Draft::new(
-            QsaExpand(sizes),
-            [Read::Draft(2), Read::Node(positions)],
-            sizes.out_len(),
-        ),
+        prep,
+        Draft::new(QsaScore(s), sr, s.rows * b),
+        Draft::new(top, [Rd(1)], s.rows * tk),
+        Draft::new(QsaExpand(s, false), [Rd(2), Rn(pos)], out),
     ])
 }
 

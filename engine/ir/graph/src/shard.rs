@@ -893,6 +893,10 @@ pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), crate::infer:
     {
         out.kept[rk as usize].placement = Placement::Replicated;
         out.kept[gk as usize].placement = Placement::Replicated;
+    } else if let Op::Qsa(qsa) = out.nodes[i].op
+        && let Some(bk) = qsa.block_cache
+    {
+        out.kept[bk as usize].placement = Placement::Replicated;
     }
     let args: Vec<_> = out.nodes[i]
         .args

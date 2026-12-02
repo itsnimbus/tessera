@@ -158,7 +158,7 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             }
         }
         Op::GroupIndex(gi) => group_index(g, *gi, args),
-        Op::Qsa(q) => qsa(&g.dims, q, args),
+        Op::Qsa(q) => qsa(g, q, args),
         Op::Row(r) => row(&g.dims, &r.0, args),
         Op::Mask(_) => select::mask(args[0]),
         Op::Append(i) => {
@@ -487,7 +487,8 @@ fn delta_rows(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<Tens
 }
 
 /// Block-compressed sparse attention indexer.
-fn qsa(dims: &[Dim], op: &Qsa, a: &[&TensorType]) -> Result<TensorType, TypeError> {
+fn qsa(g: &Graph, op: &Qsa, a: &[&TensorType]) -> Result<TensorType, TypeError> {
+    let dims = &g.dims;
     need(op.compress >= 1, ErrorKind::Value, || {
         format!("qsa compress is {}", op.compress)
     })?;
@@ -558,6 +559,30 @@ fn qsa(dims: &[Dim], op: &Qsa, a: &[&TensorType]) -> Result<TensorType, TypeErro
             qi.placement, kr.placement, kn.placement
         )
     })?;
+    if let Some(bk_i) = op.block_cache {
+        need(op.ragged, ErrorKind::Shape, || {
+            "qsa block_cache requires ragged mode".into()
+        })?;
+        let bk = g.kept.get(bk_i as usize).ok_or_else(|| TypeError {
+            kind: ErrorKind::Reference,
+            message: "qsa block_cache index out of range".into(),
+        })?;
+        let scaled = DimExpr::Mul(
+            Box::new(bk.shape.0.get(2).cloned().unwrap_or(DimExpr::Const(0))),
+            Box::new(DimExpr::Const(u64::from(op.compress))),
+        );
+        let cache_ok = bk.rank() == 3
+            && bk.dtype == DType::F32
+            && bk.placement == Placement::Replicated
+            && same_shape(dims, &front(&bk.shape, 2), &front(&kr.shape, 2))?
+            && same(dims, &scaled, &kn.shape.0[0])?;
+        need(cache_ok, ErrorKind::Shape, || {
+            format!(
+                "qsa block_cache requires [Seqs, Context, D / compress], got {}",
+                bk.shape
+            )
+        })?;
+    }
     let mut shape = qi.shape.0[..lead].to_vec();
     shape.push(DimExpr::Const(op.picks()));
     Ok(TensorType {

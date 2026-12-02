@@ -96,6 +96,12 @@ fn can_own_attn(g: &Graph, r: &Region) -> bool {
                     return false;
                 }
             }
+            Op::Qsa(qsa) if qsa.block_cache.is_some() => {
+                let bk = qsa.block_cache.expect("checked") as usize;
+                if g.kept[bk].placement != Placement::Replicated {
+                    return false;
+                }
+            }
             _ => {}
         }
     }

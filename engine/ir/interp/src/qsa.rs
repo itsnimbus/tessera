@@ -6,39 +6,52 @@ use std::cmp::Ordering;
 use tessera_graph::Qsa;
 use tessera_mem::Tensor;
 
-/// Builds normalized and rotated block keys `[seqs, blocks, dim]`.
-fn block_keys(op: &Qsa, k: &[f32], kn: &[f32], [seqs, keys, dim]: [usize; 3]) -> Vec<f32> {
+/// Pools, normalizes and rotates one block key into `dst`.
+fn one_block_key(
+    op: &Qsa,
+    k: &[f32],
+    kn: &[f32],
+    [keys, dim]: [usize; 2],
+    (s, b): (usize, usize),
+    dst: &mut [f32],
+) {
     let r = op.compress as usize;
-    let blocks = keys / r;
     let rotary = op.rotary as usize;
     let half = rotary / 2;
     let inv_r = 1.0 / r as f32;
+    dst.fill(0.0);
+    for o in 0..r {
+        let src = &k[(s * keys + b * r + o) * dim..][..dim];
+        for d in 0..dim {
+            dst[d] += src[d];
+        }
+    }
+    let mut sq = 0.0f32;
+    for v in dst.iter_mut() {
+        *v *= inv_r;
+        sq += *v * *v;
+    }
+    let inv = 1.0 / (sq / dim as f32 + op.eps).sqrt();
+    for d in 0..dim {
+        dst[d] *= inv * (1.0 + kn[d]);
+    }
+    let pos = b * r;
+    for j in 0..half {
+        let (sin, cos) = angle(pos, j, rotary, op.theta).sin_cos();
+        let (a, c) = (dst[j], dst[j + half]);
+        dst[j] = a * cos - c * sin;
+        dst[j + half] = a * sin + c * cos;
+    }
+}
+
+/// Builds normalized and rotated block keys `[seqs, blocks, dim]`.
+fn block_keys(op: &Qsa, k: &[f32], kn: &[f32], [seqs, keys, dim]: [usize; 3]) -> Vec<f32> {
+    let blocks = keys / op.compress as usize;
     let mut out = vec![0.0f32; seqs * blocks * dim];
     for s in 0..seqs {
         for b in 0..blocks {
             let dst = &mut out[(s * blocks + b) * dim..][..dim];
-            for o in 0..r {
-                let src = &k[(s * keys + b * r + o) * dim..][..dim];
-                for d in 0..dim {
-                    dst[d] += src[d];
-                }
-            }
-            let mut sq = 0.0f32;
-            for v in dst.iter_mut() {
-                *v *= inv_r;
-                sq += *v * *v;
-            }
-            let inv = 1.0 / (sq / dim as f32 + op.eps).sqrt();
-            for d in 0..dim {
-                dst[d] *= inv * (1.0 + kn[d]);
-            }
-            let pos = b * r;
-            for j in 0..half {
-                let (sin, cos) = angle(pos, j, rotary, op.theta).sin_cos();
-                let (a, c) = (dst[j], dst[j + half]);
-                dst[j] = a * cos - c * sin;
-                dst[j + half] = a * sin + c * cos;
-            }
+            one_block_key(op, k, kn, [keys, dim], (s, b), dst);
         }
     }
     out
@@ -54,24 +67,19 @@ fn cmp_score(a: &(usize, f32), b: &(usize, f32)) -> Ordering {
     }
 }
 
-/// Picks token indices for each query row.
-fn pick_rows(
+/// Picks token indices for each query row using `key_at(slot, block)`.
+fn pick_rows_with(
     op: &Qsa,
     q: &[f32],
-    k: &[f32],
-    kn: &[f32],
     [seqs, keys, heads, dim]: [usize; 4],
     rows: &[(usize, usize)],
+    key_at: impl Fn(usize, usize) -> usize,
+    bk: &[f32],
 ) -> Result<Vec<u32>, Error> {
     let r = op.compress as usize;
     let block_topk = (op.budget / op.compress) as usize;
     let picks = op.picks() as usize;
     let blocks = keys / r;
-    let bk = if blocks > block_topk {
-        block_keys(op, k, kn, [seqs, keys, dim])
-    } else {
-        Vec::new()
-    };
     let mut out = vec![u32::MAX; rows.len() * picks];
     let mut scored = Vec::with_capacity(blocks);
     for (row, &(slot, pos)) in rows.iter().enumerate() {
@@ -89,7 +97,7 @@ fn pick_rows(
         }
         scored.clear();
         for b in 0..complete {
-            let kb = &bk[(slot * blocks + b) * dim..][..dim];
+            let kb = &bk[key_at(slot, b)..][..dim];
             let mut sum = 0.0f32;
             for h in 0..heads {
                 let qh = &q[(row * heads + h) * dim..][..dim];
@@ -116,6 +124,26 @@ fn pick_rows(
         }
     }
     Ok(out)
+}
+
+/// Picks token indices for each query row.
+fn pick_rows(
+    op: &Qsa,
+    q: &[f32],
+    k: &[f32],
+    kn: &[f32],
+    dims: [usize; 4],
+    rows: &[(usize, usize)],
+) -> Result<Vec<u32>, Error> {
+    let [seqs, keys, _, dim] = dims;
+    let r = op.compress as usize;
+    let blocks = keys / r;
+    let bk = if blocks > (op.budget / op.compress) as usize {
+        block_keys(op, k, kn, [seqs, keys, dim])
+    } else {
+        Vec::new()
+    };
+    pick_rows_with(op, q, dims, rows, |s, b| (s * blocks + b) * dim, &bk)
 }
 
 /// Whole-sequence QSA indexer over `[Seqs, Context, Heads, Dim]`.
@@ -153,10 +181,7 @@ pub(crate) fn qsa_rows(
         return Err(Error::Mismatch("ragged qsa wants rank 3 keys".into()));
     };
     let (sl, po) = (slots.indices()?, positions.indices()?);
-    let mut rows = Vec::with_capacity(n_rows);
-    for r in 0..n_rows {
-        rows.push((sl[r], po[r]));
-    }
+    let rows: Vec<_> = (0..n_rows).map(|r| (sl[r], po[r])).collect();
     let ids = pick_rows(
         op,
         q.floats()?,
@@ -164,6 +189,49 @@ pub(crate) fn qsa_rows(
         kn.floats()?,
         [seqs, keys, heads, dim],
         &rows,
+    )?;
+    Ok(Tensor::u32(vec![n_rows, op.picks() as usize], ids))
+}
+
+/// Ragged QSA indexer backed by a persistent block-key cache.
+pub(crate) fn qsa_rows_cached(
+    op: &Qsa,
+    [q, k, kn]: [&Tensor; 3],
+    [slots, positions]: [&Tensor; 2],
+    ctx: usize,
+    bk: &mut [f32],
+) -> Result<Tensor, Error> {
+    let [n_rows, heads, dim] = q.shape[..] else {
+        return Err(Error::Mismatch("ragged qsa wants rank 3 queries".into()));
+    };
+    let [seqs, keys, _] = k.shape[..] else {
+        return Err(Error::Mismatch("ragged qsa wants rank 3 keys".into()));
+    };
+    let (sl, po) = (slots.indices()?, positions.indices()?);
+    let (qf, kf, knf) = (q.floats()?, k.floats()?, kn.floats()?);
+    let r = op.compress as usize;
+    let row_w = dim / r;
+    let rows: Vec<_> = (0..n_rows).map(|i| (sl[i], po[i])).collect();
+    for (row, &(slot, pos)) in rows.iter().enumerate() {
+        if slot >= seqs || pos >= keys {
+            let msg = format!("qsa row {row} at slot {slot}, pos {pos} outside ({seqs}, {keys})");
+            return Err(Error::Mismatch(msg));
+        }
+    }
+    for &(slot, pos) in &rows {
+        let b = pos / r;
+        if (b + 1) * r <= keys {
+            let dst = &mut bk[(slot * ctx + b * r) * row_w..][..dim];
+            one_block_key(op, kf, knf, [keys, dim], (slot, b), dst);
+        }
+    }
+    let ids = pick_rows_with(
+        op,
+        qf,
+        [seqs, keys, heads, dim],
+        &rows,
+        |s, b| (s * ctx + b * r) * row_w,
+        bk,
     )?;
     Ok(Tensor::u32(vec![n_rows, op.picks() as usize], ids))
 }

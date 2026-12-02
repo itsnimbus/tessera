@@ -370,6 +370,7 @@ impl<'a> Tree<'a> {
             let k = match &n.term {
                 Term::Op(Op::Append(k)) => Some(*k),
                 Term::Op(Op::GroupIndex(gi)) => gi.group_cache,
+                Term::Op(Op::Qsa(qsa)) => qsa.block_cache,
                 _ => None,
             };
             if let Some(k) = k

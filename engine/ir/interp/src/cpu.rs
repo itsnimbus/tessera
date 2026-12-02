@@ -886,3 +886,46 @@ pub(crate) fn gather(table: &Tensor, ids: &Tensor, first: usize) -> Result<Tenso
     shape.extend_from_slice(&table.shape[1..]);
     Ok(Tensor::from_bytes(shape, table.dtype(), &out))
 }
+
+/// Each row's largest finite entries, best first.
+pub(crate) fn top_k(x: &Tensor, k: usize, first: usize, whole: usize) -> Result<Tensor, Error> {
+    let (_, width) = x.rows();
+    let mut ids = Vec::with_capacity(x.len() / width.max(1) * k);
+    for row in x.floats()?.chunks(width.max(1)) {
+        let mut order: Vec<usize> = (0..width).filter(|i| row[*i] > f32::NEG_INFINITY).collect();
+        // A stable sort keeps the lower index. 0.0 ties -0.0.
+        order.sort_by(|a, b| {
+            row[*b]
+                .partial_cmp(&row[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut picks: Vec<u32> = order
+            .into_iter()
+            .take(k)
+            .map(|i| (first + i) as u32)
+            .collect();
+        // Spare slots hold the whole row width.
+        picks.resize(k, whole as u32);
+        ids.extend(picks);
+    }
+    let mut shape = x.shape.clone();
+    *shape.last_mut().expect("verified rank") = k;
+    Ok(Tensor::u32(shape, ids))
+}
+
+/// Scores over `[.., queries, keys]` a query cannot see become -inf.
+pub(crate) fn masked(mask: Mask, x: &Tensor) -> Result<Tensor, Error> {
+    let rank = x.shape.len();
+    let (queries, keys) = (x.shape[rank - 2], x.shape[rank - 1]);
+    let past = keys.saturating_sub(queries);
+    let mut out = x.floats()?.to_vec();
+    for (r, row) in out.chunks_mut(keys).enumerate() {
+        let (from, to) = seen(mask, past + r % queries, keys);
+        for (j, v) in row.iter_mut().enumerate() {
+            if !(from..to).contains(&j) {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+    }
+    Ok(Tensor::f32(x.shape.clone(), out))
+}

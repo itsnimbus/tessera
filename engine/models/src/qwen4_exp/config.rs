@@ -19,6 +19,7 @@ pub(super) const PLE_WINDOW: DimName = DimName::named("PleWindow");
 pub(super) const PLE_HIST: DimName = DimName::named("PleHist");
 pub(super) const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 pub(super) const INDEX_DIM: DimName = DimName::named("IndexDim");
+pub(super) const INDEX_BLOCK_DIM: DimName = DimName::named("IndexBlockDim");
 pub(super) const INDEX_NOPE: DimName = DimName::named("IndexNope");
 
 /// Layer PLE configuration.
@@ -412,6 +413,9 @@ impl Config {
         }
         if let Some(q) = self.qsa {
             own.extend([(INDEX_HEADS, q.heads), (INDEX_DIM, q.head_dim)]);
+            if q.head_dim.is_multiple_of(q.compress) {
+                own.push((INDEX_BLOCK_DIM, q.head_dim / q.compress));
+            }
             if self.rotary > 0 && self.rotary < q.head_dim {
                 own.push((INDEX_NOPE, q.head_dim - self.rotary));
             }
