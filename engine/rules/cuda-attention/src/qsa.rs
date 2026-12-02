@@ -7,8 +7,8 @@ use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, Home, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source,
-    Step, T, Term, Tree,
+    Arg, ByBackend, Compute, Draft, Extent, Home, Kernel, Launch, Load, Needs, Ops, Read, Shape,
+    Source, Step, T, Term, Tree,
 };
 
 const KERNEL_QSA: &str = include_str!("qsa.cu");
@@ -241,12 +241,12 @@ fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
     },
     accepts = qbatch_accepts,
     emits = qbatch_emits,
-    needs = qbatch_needs(),
+    needs = qbatch_needs(self),
     order = Order::PerConfig,
-    source = qsa_source("tessera_qsa_batch_v2"),
+    source = qsa_source(if self.tc_bf16 { "tessera_qsa_batch_tc" } else { "tessera_qsa_batch_v2" }),
     launches = qbatch_launches,
     load = qbatch_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.cached, self.kept.name(), self.score_off))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.cached, self.tc_bf16, self.kept.name(), self.score_off))),
     unproven,
 )]
 struct FastQsaBatch {
@@ -267,11 +267,15 @@ struct FastQsaBatch {
     q_bf16: bool,
     bk_bf16: bool,
     cached: bool,
+    tc_bf16: bool,
     score_off: usize,
 }
 
-fn qbatch_needs() -> Needs {
-    needs(Backend::Cuda, QSA_BATCH_SMEM, 256)
+fn qbatch_needs(k: &FastQsaBatch) -> Needs {
+    Needs {
+        bf16_tile: k.tc_bf16,
+        ..needs(Backend::Cuda, QSA_BATCH_SMEM, 256)
+    }
 }
 
 fn qbatch_emits(_: &FastQsaBatch, form: &dyn Stored) -> bool {
@@ -303,20 +307,31 @@ fn qbatch_load(k: &FastQsaBatch, _: usize) -> Option<Load> {
         });
     }
     let bx = k.max_blocks.div_ceil(64).max(1);
-    let by = k.rows.div_ceil(32).max(1);
+    let row_tile = if k.tc_bf16 { 16 } else { 32 };
+    let by = k.rows.div_ceil(row_tile).max(1);
     let q_elem = if k.q_bf16 { 2 } else { 4 };
     let bk_elem = if k.bk_bf16 { 2 } else { 4 };
     let q_bytes = (k.rows * k.heads * k.dim * q_elem) as f64;
-    let bk_bytes = (by * k.max_blocks * k.dim * bk_elem) as f64;
-    Some(Load {
-        threads: bx * by * 256,
+    let bk_bytes = (k.max_blocks * k.dim * bk_elem) as f64;
+    let k_step = if k.tc_bf16 { 32 } else { 16 };
+    let threads = bx * by * 256;
+    let trips = (k.dim.div_ceil(k_step) * k.heads.div_ceil(4)).max(1) as f64;
+    let ops = (k.rows * k.max_blocks * k.heads * k.dim * 2) as f64 / (threads as f64 * trips);
+    let mut load = Load {
+        threads,
         group: 256,
-        trips: (k.dim.div_ceil(16) * k.heads.div_ceil(4)).max(1) as f64,
+        trips,
         reads: vec![q_bytes, bk_bytes],
         written: (k.rows * k.picks * 4) as f64,
         flight: 1024.0,
         ..Load::default()
-    })
+    };
+    if k.tc_bf16 {
+        load.trip.bf16_flops = ops;
+    } else {
+        load.trip.float = ops * 0.5;
+    }
+    Some(load)
 }
 
 fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
@@ -377,6 +392,7 @@ fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
             },
         }];
     }
+    let row_tile = if k.tc_bf16 { 16 } else { 32 };
     let mut out = Vec::new();
     let mut m0 = 0usize;
     while m0 < k.rows {
@@ -385,7 +401,7 @@ fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
             args: mk_args(0, m0, nm),
             shape: Shape::Grid {
                 across: score_bx,
-                down: nm.div_ceil(32).max(1),
+                down: nm.div_ceil(row_tile).max(1),
                 threads: 256,
             },
         });
@@ -406,7 +422,10 @@ fn fits_u32(v: usize) -> bool {
     u32::try_from(v).is_ok()
 }
 /// Lowers `Op::Qsa` to CUDA key, score, and top-k kernels.
-fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_qsa_mode(tree: &Tree, at: T, tc_bf16: bool) -> Option<Result<Vec<Draft>, String>> {
+    if tc_bf16 && tree.compute_at(at) != Compute::Bf16 {
+        return None;
+    }
     let node = tree.node(at);
     let Term::Op(Op::Qsa(op)) = node.term else {
         return None;
@@ -428,6 +447,9 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return None;
     }
     let all_blocks = max_blocks <= block_topk;
+    if tc_bf16 && all_blocks {
+        return None;
+    }
     let direct_k = matches!(&tree.node(k).term, Term::Op(Op::Append(_)))
         && tree.node(k).args[1] == span.slots
         && tree.node(k).args[2] == span.positions
@@ -551,6 +573,7 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         q_bf16,
         bk_bf16,
         cached,
+        tc_bf16,
         score_off,
     };
     let spec = QsaKeySpec {
@@ -620,4 +643,13 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     Some(Ok(vec![d0, d1]))
 }
 
+fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_qsa_mode(tree, at, false)
+}
+
+fn check_qsa_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_qsa_mode(tree, at, true)
+}
+
 cuda_rule!("fast_qsa", check = check_qsa);
+cuda_rule!("fast_qsa_tc", check = check_qsa_tc);
