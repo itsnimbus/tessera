@@ -211,7 +211,7 @@ TESSERA_FN void cdl_stage(
 }
 
 // Unified coalesced decode and multi-chunk recurrence body with F32/BF16 I/O.
-template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS>
+template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS, bool PACKED>
 TESSERA_FN void cdl_run(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
@@ -220,7 +220,7 @@ TESSERA_FN void cdl_run(
     constexpr u32 TILE_W = VEC * 16u;
     __shared__ CdlSmem<DK, CHUNK> sm;
 
-    u32 io_flags = store_flags >> 8u;
+    u32 io_flags = PACKED ? (store_flags >> 8u) : 0u;
     u32 j_tiles = (width + TILE_W - 1u) / TILE_W;
     u32 j_tile = blockIdx.x % j_tiles;
     u32 sh = blockIdx.x / j_tiles;
@@ -297,7 +297,7 @@ TESSERA_FN void cdl_run(
         }
     }
 
-    if ((store_flags & 1u) != 0u && loaded && active) cdl_store<I_PER>(st, keep + tile_off, width);
+    if ((PACKED ? ((store_flags & 1u) != 0u) : (store_flags != 0u)) && loaded && active) cdl_store<I_PER>(st, keep + tile_off, width);
 }
 
 // Static shared layouts for 32-row chunkwise WY prefill (<=48 KB).
@@ -959,19 +959,22 @@ TESSERA_FN void dwy_run(
 
 }  // namespace
 
-#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC)                                                    \
+#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC, PK)                                                \
 extern "C" __global__ __launch_bounds__(CDL_THREADS, MG) void NAME(                             \
     const float* q, const float* k, const float* v, const float* decay, const float* rate,      \
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,        \
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {           \
-    cdl_run<DK, CH, VL, DEC>(                                                                   \
+    cdl_run<DK, CH, VL, DEC, PK>(                                                               \
         q, k, v, decay, rate, slots, positions, state, out, keep,                               \
         scale, seqs, heads, kv_heads, width, rows, store);                                      \
 }
 
-CDL_ENTRY(cuda_delta_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true)
-CDL_ENTRY(cuda_delta_128, CDL_C128_GROUPS, 128u, 8u, 2u, false)
-CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false)
+CDL_ENTRY(cuda_delta_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, false)
+CDL_ENTRY(cuda_delta_128, CDL_C128_GROUPS, 128u, 8u, 2u, false, false)
+CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false, false)
+CDL_ENTRY(cuda_delta_dec128_bf16, CDL_DEC_GROUPS, 128u, 16u, 4u, true, true)
+CDL_ENTRY(cuda_delta_128_bf16, CDL_C128_GROUPS, 128u, 8u, 2u, false, true)
+CDL_ENTRY(cuda_delta_64_bf16, CDL_C64_GROUPS, 64u, 8u, 2u, false, true)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define DWY_BODY(HILO) dwy_run<HILO>(q, k, v, decay, rate, slots, positions, state, out, keep, \
@@ -990,7 +993,7 @@ extern "C" __global__ __launch_bounds__(DWY_THREADS, MG) void NAME(             
     DWY_BODY(HILO);                                                                             \
 }
 
-DWY_ENTRY(cuda_delta_wy128, DWY_GROUPS, true)
+DWY_ENTRY(cuda_delta_wy128_reg32, DWY_GROUPS, true)
 DWY_ENTRY(cuda_delta_wy128_bf16, DWY_GROUPS, false)
 
 #endif  // defined(TESSERA_CUDA)
