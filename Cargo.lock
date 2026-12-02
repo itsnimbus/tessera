@@ -1999,6 +1999,7 @@ name = "tessera-cuda-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-device",
+ "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",

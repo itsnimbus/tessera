@@ -175,8 +175,11 @@ impl Pattern for Finished {
         if spans.iter().any(Option::is_some) {
             return None;
         }
-        // A product read elsewhere is stored on its own.
-        let lone = |r: &T| tree.site::<Matmul>(*r).filter(|_| !tree.root(*r));
+        // Unshared f32 products fold into an epilogue chain.
+        let lone = |r: &T| {
+            tree.site::<Matmul>(*r)
+                .filter(|_| !tree.root(*r) && tree.node(*r).form.name() == "f32")
+        };
         let sum = reads.iter().position(|r| lone(r).is_some())?;
         let others = reads.iter().filter(|r| **r != reads[sum]);
         Some(Self {

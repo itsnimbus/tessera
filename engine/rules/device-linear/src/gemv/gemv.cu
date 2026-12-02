@@ -100,23 +100,25 @@ static __device__ __forceinline__ void fg_stage_chunk(u32* x_h, const mma::x_t* 
     else __syncwarp();
 }
 
-static __device__ __forceinline__ float fg_dot8_step(float acc, const mma::x_t* x,
-                                                     const u16* wr, u32 i) {
-    uint4 h = fg_ld_nc4(wr + i);
-    float4 x0 = mma::load_x4(x + i), x1 = mma::load_x4(x + i + 4u);
-    acc = fmaf(__uint_as_float(h.x << 16), x0.x,
-               fmaf(__uint_as_float(h.x & 0xFFFF0000u), x0.y,
-                    fmaf(__uint_as_float(h.y << 16), x0.z,
-                         fmaf(__uint_as_float(h.y & 0xFFFF0000u), x0.w, acc))));
-    return fmaf(__uint_as_float(h.z << 16), x1.x,
-                fmaf(__uint_as_float(h.z & 0xFFFF0000u), x1.y,
-                     fmaf(__uint_as_float(h.w << 16), x1.z,
-                          fmaf(__uint_as_float(h.w & 0xFFFF0000u), x1.w, acc))));
+static __device__ __forceinline__ float fg_dot4_bf16(float acc, u32 h0, u32 h1, float4 xv) {
+    return fmaf(__uint_as_float(h0 << 16), xv.x,
+                fmaf(__uint_as_float(h0 & 0xFFFF0000u), xv.y,
+                     fmaf(__uint_as_float(h1 << 16), xv.z,
+                          fmaf(__uint_as_float(h1 & 0xFFFF0000u), xv.w, acc))));
 }
-
+static __device__ __forceinline__ float fg_dot8_step(float acc, const mma::x_t* x, const u16* wr, u32 i) {
+    uint4 h = fg_ld_nc4(wr + i);
+    return fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, mma::load_x4(x + i)), h.z, h.w, mma::load_x4(x + i + 4u));
+}
 static __device__ __forceinline__ float fg_dot8_bf16(const mma::x_t* x, const u16* wr, u32 k, u32 lane) {
     float acc = 0.0f;
-    for (u32 i = lane << 3; i < k; i += 256u) acc = fg_dot8_step(acc, x, wr, i);
+    u32 full = k & ~255u;
+    for (u32 i = lane << 3; i < full; i += 256u) acc = fg_dot8_step(acc, x, wr, i);
+    if ((k & 128u) != 0u) {
+        u32 i = full + (lane << 2);
+        uint2 h = fg_ld_nc2(wr + i);
+        acc = fg_dot4_bf16(acc, h.x, h.y, mma::load_x4(x + i));
+    }
     return fg_warp_sum(acc);
 }
 
