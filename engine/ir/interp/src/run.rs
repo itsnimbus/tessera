@@ -640,6 +640,7 @@ fn run_on(
                         outs[0].clone()
                     } else if let Op::Append(ki) = g.node(n.args[1]).op
                         && g.node(n.args[1]).args[1..3] == n.args[3..5]
+                        && matches!(g.node(n.args[2]).op, Op::Weight(_))
                         && let Some(k_arg) = store
                             .rank(r)
                             .kept

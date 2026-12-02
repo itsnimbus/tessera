@@ -4,7 +4,9 @@ use tessera_codegen::kept::{self, Dense, Layout};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Qsa};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
-use tessera_lower::{Arg, Draft, Extent, Kernel, Launch, Read, Shape, Source, Step, T, Term, Tree};
+use tessera_lower::{
+    Arg, Draft, Extent, Home, Kernel, Launch, Read, Shape, Source, Step, T, Term, Tree,
+};
 
 /// Sentinel index skipped by listed attention.
 const SKIP: u32 = 0xffff_ffffu32;
@@ -298,9 +300,11 @@ impl Sizes {
         let mut args = vec![step.read(0), step.read(1), step.read(2), step.read(3), out];
         args.extend(step.kept_for(lay, true));
         args.extend_from_slice(extra);
-        for v in lay.values(self.seqs, self.context) {
-            args.push(Arg::count(v as usize));
-        }
+        args.extend(
+            lay.values(self.seqs, self.context)
+                .into_iter()
+                .map(|v| Arg::count(v as usize)),
+        );
         vec![Launch {
             args,
             shape: Shape::Line(n),
@@ -331,25 +335,24 @@ fn keys_accepts(k: &QsaKeys, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn keys_source(k: &QsaKeys) -> Source {
-    let s = &k.0;
-    let [_, kf, nf, bf] = s.forms;
+    let (s, [_, kf, nf, bf]) = (&k.0, k.0.forms);
     let contig = s.kept.run(s.context) >= s.r();
     let body = kept::attach(qsa_keys_ir(s.cached, contig, kf, nf, bf), s.kept);
-    let m = match (s.cached, contig) {
-        (true, true) => "_inc_c",
-        (true, false) => "_inc_s",
-        (false, _) => "",
-    };
+    let m = ["", "_inc_s", "_inc_c"][if !s.cached {
+        0
+    } else {
+        1 + usize::from(contig)
+    }];
     let tag = crate::listed::Sizes::form_suffix(&[kf, nf, bf]);
     Source::named(body, format!("plan_qsa_keys{m}_{}{tag}", s.kept.name()))
 }
 
 fn keys_launches(k: &QsaKeys, step: &Step) -> Vec<Launch> {
     let s = &k.0;
+    let n = s.seqs * s.blocks();
     let (out, jobs, threads) = if s.cached {
         (step.read(4), Arg::size(s.rows_ext), s.rows)
     } else {
-        let n = s.seqs * s.blocks();
         (step.out(), Arg::count(n), n)
     };
     let extra = [
@@ -388,20 +391,21 @@ fn score_accepts(k: &QsaScore, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn score_source(k: &QsaScore) -> Source {
-    let s = &k.0;
-    let layout = if s.cached { s.kept } else { &Dense };
-    let [qf, _, _, bf] = s.forms;
-    let contig = s.kept.run(s.context) >= s.r();
+    let (s, [qf, _, _, bf]) = (&k.0, k.0.forms);
+    let (layout, contig) = (
+        if s.cached { s.kept } else { &Dense },
+        s.kept.run(s.context) >= s.r(),
+    );
     let body = kept::attach(qsa_score_ir(s.cached, contig, qf, bf), layout);
+    let suf = crate::listed::Sizes::form_suffix(&[qf, bf][..1 + usize::from(s.cached)]);
     let name = if s.cached {
-        let ct = ["s", "c"][usize::from(contig)];
         format!(
-            "plan_qsa_score_cached_{}_{ct}{}",
+            "plan_qsa_score_cached_{}_{}{suf}",
             layout.name(),
-            crate::listed::Sizes::form_suffix(&[qf, bf])
+            ["s", "c"][usize::from(contig)]
         )
     } else {
-        format!("plan_qsa_score{}", crate::listed::Sizes::form_suffix(&[qf]))
+        format!("plan_qsa_score{suf}")
     };
     Source::named(body, name)
 }
@@ -451,37 +455,26 @@ fn expand_accepts(k: &QsaExpand, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn expand_source(k: &QsaExpand) -> Source {
-    Source::named(
-        qsa_expand_ir(k.1),
-        if k.1 {
-            "plan_qsa_all"
-        } else {
-            "plan_qsa_expand"
-        },
-    )
+    let name = ["plan_qsa_expand", "plan_qsa_all"][usize::from(k.1)];
+    Source::named(qsa_expand_ir(k.1), name)
 }
 
 fn expand_launches(k: &QsaExpand, step: &Step) -> Vec<Launch> {
     let s = &k.0;
-    let tk = (s.op.budget / s.op.compress) as usize;
-    let c = [
-        s.rows,
-        s.queries,
+    let (pk, tk) = (
         s.op.picks() as usize,
-        tk,
-        s.r(),
-        s.op.ragged as usize,
-    ];
-    let (top, pos) = if k.1 {
-        (step.read(4), step.read(4))
-    } else {
-        (step.read(0), step.read(1))
-    };
+        (s.op.budget / s.op.compress) as usize,
+    );
+    let c = [s.rows, s.queries, pk, tk, s.r(), s.op.ragged as usize];
+    let (top, pos) = (
+        step.read(if k.1 { 4 } else { 0 }),
+        step.read(if k.1 { 4 } else { 1 }),
+    );
     let mut args = vec![top, pos, step.out()];
     args.extend(c.map(Arg::count));
     vec![Launch {
         args,
-        shape: Shape::Line(s.rows * s.op.picks() as usize),
+        shape: Shape::Line(s.rows * pk),
     }]
 }
 
@@ -523,10 +516,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let (_, l, c) = tree.kept_layout(*ki)?;
             (s.kept, s.context) = (l, c);
         }
-        s.rows = rows;
-        s.rows_ext = tree.node(q).extents[0];
-        s.heads = heads;
-        s.keys = tree.node(k).extents[1];
+        let qn = tree.node(q);
+        (s.rows, s.rows_ext, s.heads, s.keys) =
+            (rows, qn.extents[0], heads, tree.node(k).extents[1]);
         (node.args[3], node.args[4])
     } else {
         let &[_, queries, heads, _] = &tree.node(q).shape[..] else {
@@ -542,7 +534,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let direct_k = matches!(&tree.node(k).term, Term::Op(Op::Append(_)))
         && tree.node(k).args[1] == sl
-        && tree.node(k).args[2] == pos;
+        && tree.node(k).args[2] == pos
+        && matches!(&tree.node(kn).term, Term::Leaf(Home::Weight(_)));
     let cached_bk = op.block_cache.filter(|&bk| {
         let r = op.compress as usize;
         direct_k
