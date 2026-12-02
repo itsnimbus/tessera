@@ -478,6 +478,7 @@ fn lowrank_cuda_parity() {
         ),
         (2048, 320, 10240, Epi::HcDown, false, false, Family::Prepped),
         (64, 16, 256, Epi::Plain, true, false, Family::Direct),
+        (64, 256, 512, Epi::Plain, false, false, Family::Direct),
         (65, 48, 768, Epi::HcDown, true, true, Family::Direct),
         (
             130,

@@ -320,10 +320,12 @@ struct alignas(16) lr_dir_smem {
 
 TESSERA_FN u32 lr_unaligned_u32(const u32* sw, u32 byte_off) {
     u32 w = byte_off >> 2u;
+    u32 sh = (byte_off & 3u) << 3u;
+    if (sh == 0u) return sw[w];
     u32 out;
     asm("shf.r.clamp.b32 %0, %1, %2, %3;"
         : "=r"(out)
-        : "r"(sw[w]), "r"(sw[w + 1u]), "r"((byte_off & 3u) << 3u));
+        : "r"(sw[w]), "r"(sw[w + 1u]), "r"(sh));
     return out;
 }
 
