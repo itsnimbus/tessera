@@ -68,6 +68,7 @@ tessera-metal-linear = { path = "engine/rules/metal-linear" }
 tessera-rocm-kernels = { path = "engine/rules/rocm-kernels" }
 tessera-rocm-linear = { path = "engine/rules/rocm-linear" }
 tessera-attention = { path = "engine/rules/attention" }
+tessera-hca = { path = "engine/rules/hca" }
 tessera-rules = { path = "engine/rules/rules" }
 tessera-lower = { path = "engine/plan/lower" }
 tessera-mem = { path = "engine/ir/mem" }

@@ -583,6 +583,18 @@ fn run_on(
                             .state(idx, shape, |s| cpu::delta_rows(&num, d, a, seqs, s))?
                     }
                 }
+                Op::Hca(h) if h.state.is_some() => {
+                    if r > 0 && n.ty.placement == Placement::Replicated {
+                        outs[0].clone()
+                    } else {
+                        let idx = h.state.expect("checked") as usize;
+                        let shape = sizes.shape(&g.kept[idx].shape)?;
+                        let state_rows = shape[1];
+                        store.rank(r).state(idx, shape, |s| {
+                            crate::hca::hca_rows(*h, &args, state_rows, s)
+                        })?
+                    }
+                }
                 Op::GroupIndex(gi) if gi.raw_state.is_some() => {
                     if r > 0 && n.ty.placement == Placement::Replicated {
                         outs[0].clone()
@@ -832,6 +844,7 @@ impl Context<'_> {
                     args[0], args[1], args[2], args[3], args[4], args[5], args[6],
                 ],
             ),
+            Op::Hca(h) => crate::hca::hca(*h, args),
             Op::Qsa(q) if q.ragged => {
                 qsa::qsa_rows(q, [args[0], args[1], args[2]], [args[3], args[4]])
             }

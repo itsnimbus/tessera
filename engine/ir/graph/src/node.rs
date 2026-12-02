@@ -226,6 +226,25 @@ pub struct GroupIndex {
     pub group_cache: Option<u32>,
 }
 
+/// Hierarchical compressed attention: block compressor, sliding window, sinks.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Hca {
+    /// Tokens pooled into one compressed block key.
+    pub ratio: u32,
+    /// Sliding-window size (`max(0, p - (window - 1))..=p`).
+    pub window: u32,
+    /// Trailing rotary dimensions on each compressed block key.
+    pub rope: u32,
+    /// Attention logit scale.
+    pub scale: f32,
+    /// RMSNorm epsilon before block key rotation.
+    pub eps: f32,
+    /// Kept per-slot state in ragged mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<u32>,
+}
+
 /// Block-compressed sparse attention indexer.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]

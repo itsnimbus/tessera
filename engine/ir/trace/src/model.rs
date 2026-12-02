@@ -5,7 +5,7 @@ use crate::weights::{Embed, Linears};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_graph::{
-    Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Mask, Node,
+    Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Node,
     NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, TensorType,
     Weight, infer, verify,
 };
@@ -307,6 +307,31 @@ impl Model {
     ) -> Tensor {
         qsa.ragged = true;
         push(&self.g, Op::Qsa(qsa), &[q, k, k_norm, slots, positions])
+    }
+
+    /// Hierarchical compressed attention over whole sequences.
+    pub fn hca(&self, mut cfg: Hca, args: [&Tensor; 9]) -> Tensor {
+        cfg.state = None;
+        push(&self.g, Op::Hca(cfg), &args)
+    }
+
+    /// Ragged hierarchical compressed attention updating per-slot kept state.
+    pub fn hca_rows(
+        &self,
+        mut cfg: Hca,
+        args: [&Tensor; 9],
+        [slots, positions]: [&Tensor; 2],
+        state: &Kept,
+    ) -> Tensor {
+        cfg.state = Some(state.0);
+        push(
+            &self.g,
+            Op::Hca(cfg),
+            &[
+                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8],
+                slots, positions,
+            ],
+        )
     }
 
     /// Marks the nodes `body` traces as one composite region.

@@ -2239,6 +2239,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-hca"
+version = "0.1.0"
+dependencies = [
+ "tessera-codegen",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-hessians"
 version = "0.1.0"
 dependencies = [
@@ -2628,6 +2641,7 @@ dependencies = [
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",
  "tessera-device-linear",
+ "tessera-hca",
  "tessera-kernels",
  "tessera-linear",
  "tessera-metal-attention",

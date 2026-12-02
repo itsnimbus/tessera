@@ -7,6 +7,7 @@ mod fold;
 #[cfg(test)]
 mod fold_test;
 mod group_index;
+mod hca;
 #[cfg(test)]
 mod interp_test;
 mod qsa;

@@ -14,6 +14,17 @@ use tessera_graph::{
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
 /// Ring capacity and window size for sliding-window kept `index`.
+fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
+    match op {
+        Op::Attend(a) if a.ragged && !a.picked && matches!(pos, 1 | 2) => match a.mask {
+            Mask::Back(back) => Some(back as usize),
+            _ => None,
+        },
+        Op::Hca(h) if h.state.is_some() && pos == 1 => Some(h.window.saturating_sub(1) as usize),
+        _ => None,
+    }
+}
+
 fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
     let k = g.kept.get(index as usize)?;
     let DimExpr::Dim(axis) = k.shape.0.get(1)? else {
@@ -38,16 +49,7 @@ fn sliding_ring_window(g: &Graph, index: u32) -> Option<(usize, usize)> {
             .enumerate()
             .filter(|(_, a)| appends.contains(a));
         for (pos, _) in reads {
-            let Op::Attend(a) = &n.op else {
-                return None;
-            };
-            let Mask::Back(back) = a.mask else {
-                return None;
-            };
-            if !a.ragged || a.picked || (pos != 1 && pos != 2) {
-                return None;
-            }
-            let b = back as usize;
+            let b = ring_read_back(&n.op, pos)?;
             max_back = Some(max_back.map_or(b, |m| m.max(b)));
         }
     }
@@ -314,13 +316,7 @@ pub(crate) fn kept_flags(g: &Graph) -> (Vec<bool>, Vec<Option<usize>>) {
             if let Some(k) = append_of[a.0 as usize]
                 && (k as usize) < n_kept
             {
-                if let Op::Attend(att) = &n.op
-                    && let Mask::Back(back) = att.mask
-                    && att.ragged
-                    && !att.picked
-                    && (pos == 1 || pos == 2)
-                {
-                    let b = back as usize;
+                if let Some(b) = ring_read_back(&n.op, pos) {
                     ring_max[k as usize] = Some(ring_max[k as usize].map_or(b, |m| m.max(b)));
                 } else {
                     ring_bad[k as usize] = true;

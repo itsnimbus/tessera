@@ -12,7 +12,9 @@ use tessera_testkit::graphs::{
     mla_prep, neighbours, packed_attention, pair_rms, picked, residual_norm, rotation, routed,
     rows, table, turned,
 };
-use tessera_trace::{Dim, Graph, TensorType};
+use tessera_trace::{
+    Dim, DimExpr, EntryKind, Graph, Hca, Model, PathSeg, Port, Role, Size, TensorType,
+};
 
 /// A timed plan holds at most this many elements.
 const ROOM: usize = 750_000_000;
@@ -325,6 +327,12 @@ impl Grid {
                     cold: false,
                 });
             }
+            cases.push(Case {
+                g: hca_case(heads[0], heads[2]),
+                sizes: vec![vec![(Context, 8)]],
+                pins: Pins::default(),
+                cold: false,
+            });
         }
         cases
     }
@@ -357,4 +365,76 @@ impl Grid {
         }
         Ok(added)
     }
+}
+
+fn hca_case(heads: u64, dim: u64) -> Graph {
+    let (ratio, rope, max_ctx) = (4u64, dim / 2, 16u64);
+    let r_dim = DimName::named("CompRatio");
+    let rp_dim = DimName::named("RopePos");
+    let rh_dim = DimName::named("RopeHalf");
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 1),
+        Dim {
+            name: Context,
+            size: Size::Bounded(max_ctx),
+        },
+        Dim::fixed(Heads, heads),
+        Dim::fixed(HeadDim, dim),
+        Dim::fixed(r_dim, ratio),
+        Dim::fixed(rp_dim, max_ctx),
+        Dim::fixed(rh_dim, rope / 2),
+    ]);
+    let w = |name: &str, ty| m.weight(&[PathSeg::Field(name.into())], ty);
+    let ape = w(
+        "ape",
+        TensorType::new([r_dim, HeadDim], tessera_graph::DType::F32),
+    );
+    let norm = w(
+        "norm",
+        TensorType::new([HeadDim], tessera_graph::DType::F32),
+    );
+    let cos = w(
+        "cos",
+        TensorType::new([rp_dim, rh_dim], tessera_graph::DType::F32),
+    );
+    let sin = w(
+        "sin",
+        TensorType::new([rp_dim, rh_dim], tessera_graph::DType::F32),
+    );
+    let sinks = w("sinks", TensorType::new([Heads], tessera_graph::DType::F32));
+    let p = |s: Vec<DimExpr>| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(s, tessera_graph::DType::F32),
+    };
+    let [q, swa, c_kv, c_sc] = m.entry(
+        EntryKind::Forward,
+        [
+            p(vec![
+                Seqs.into(),
+                Context.into(),
+                Heads.into(),
+                HeadDim.into(),
+            ]),
+            p(vec![
+                Seqs.into(),
+                Context.into(),
+                1u64.into(),
+                HeadDim.into(),
+            ]),
+            p(vec![Seqs.into(), Context.into(), HeadDim.into()]),
+            p(vec![Seqs.into(), Context.into(), HeadDim.into()]),
+        ],
+    );
+    let out = m.hca(
+        Hca {
+            ratio: ratio as u32,
+            window: 4,
+            rope: rope as u32,
+            scale: (dim as f32).sqrt().recip(),
+            eps: 1e-5,
+            state: None,
+        },
+        [&q, &swa, &c_kv, &c_sc, &ape, &norm, &cos, &sin, &sinks],
+    );
+    m.finish([(Role::Tokens, &out)])
 }

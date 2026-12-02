@@ -33,6 +33,8 @@ const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 const DENSE_FFN: DimName = DimName::named("DenseFfn");
 const SHARED_FFN: DimName = DimName::named("SharedFfn");
 const ROUTED_HIDDEN: DimName = DimName::named("RoutedHidden");
+const COMP_RATIO: DimName = DimName::named("CompRatio");
+const HCA_STATE: DimName = DimName::named("HcaState");
 
 /// Token mixer kind per layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +68,7 @@ pub struct Config {
     pub o_groups: u64,
     pub o_rank: u64,
     pub vha_rank: u64,
+    pub compress_ratio: u64,
     pub sliding_window: u64,
     pub hca_rope_theta: f32,
     pub hca_yarn: Option<Yarn>,
@@ -107,6 +110,7 @@ impl Config {
             o_groups: 8,
             o_rank: 1024,
             vha_rank: 16,
+            compress_ratio: 128,
             sliding_window: 128,
             hca_rope_theta: 160_000.0,
             hca_yarn: Some(Yarn {
@@ -153,7 +157,8 @@ impl Config {
             o_groups: 2,
             o_rank: 32,
             vha_rank: 4,
-            sliding_window: 16,
+            compress_ratio: 4,
+            sliding_window: 4,
             mla_heads: 4,
             mla_q_latent: 32,
             mla_latent: 32,
@@ -174,6 +179,8 @@ impl Config {
     pub fn dims(&self) -> Vec<Dim> {
         let hc_map = 2 * self.hc_mult + self.hc_mult * self.hc_mult;
         let o_group_in = (self.stack.heads / self.o_groups) * self.stack.head_dim;
+        let ratio = self.compress_ratio.max(1);
+        let hca_state = self.stack.max_context / ratio + 2 * ratio;
         let mut own = vec![
             (HC, self.hc_mult),
             (HC_MAP, hc_map),
@@ -186,6 +193,8 @@ impl Config {
             (O_RANK, self.o_rank),
             (O_GROUP_IN, o_group_in),
             (VHA_RANK, self.vha_rank),
+            (COMP_RATIO, ratio),
+            (HCA_STATE, hca_state),
             (MLA_HEADS, self.mla_heads),
             (MLA_Q_LATENT, self.mla_q_latent),
             (MLA_LATENT, self.mla_latent),
@@ -209,46 +218,40 @@ impl Config {
     }
 }
 
-fn yarn_corr_dim(rotations: f64, dim: f64, base: f64, max_pos: f64) -> f64 {
-    (dim * (max_pos / (rotations * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * base.ln())
-}
-
 /// Precomputed `[max_context, rope / 2]` cos/sin tables for HCA RoPE.
 pub fn hca_rope_tables(c: &Config) -> [Vec<f32>; 2] {
-    let max_pos = c.stack.max_context as usize;
-    let dim = c.rope as usize;
-    let half = dim / 2;
-    let base = c.hca_rope_theta as f64;
+    let (max_pos, dim) = (c.stack.max_context as usize, c.rope as usize);
+    let (half, base) = (dim / 2, c.hca_rope_theta as f64);
+    let corr = |r: f64, mp: f64| {
+        (dim as f64 * (mp / (r * std::f64::consts::TAU)).ln()) / (2.0 * base.ln())
+    };
     let inv_freq: Vec<f64> = (0..half)
         .map(|i| {
-            let extrap = 1.0 / base.powf((2 * i) as f64 / dim as f64);
+            let extrap = base.powf(-((2 * i) as f64) / dim as f64);
             match c.hca_yarn {
                 Some(y) if y.factor > 1.0 => {
-                    let interp = extrap / y.factor as f64;
-                    let max_p = y.original_max_position as f64;
-                    let low = yarn_corr_dim(y.beta_fast as f64, dim as f64, base, max_p)
-                        .floor()
-                        .max(0.0);
-                    let mut high = yarn_corr_dim(y.beta_slow as f64, dim as f64, base, max_p)
-                        .ceil()
-                        .min((dim - 1) as f64);
+                    let mp = y.original_max_position as f64;
+                    let low = corr(y.beta_fast as f64, mp).floor().max(0.0);
+                    let mut high = corr(y.beta_slow as f64, mp).ceil().min((dim - 1) as f64);
                     if (high - low).abs() < f64::EPSILON {
                         high += 0.001;
                     }
-                    let mask = 1.0 - ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
-                    interp * (1.0 - mask) + extrap * mask
+                    let m = 1.0 - ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+                    (extrap / y.factor as f64) * (1.0 - m) + extrap * m
                 }
                 _ => extrap,
             }
         })
         .collect();
-    let mut cos = Vec::with_capacity(max_pos * half);
-    let mut sin = Vec::with_capacity(max_pos * half);
+    let (mut cos, mut sin) = (
+        Vec::with_capacity(max_pos * half),
+        Vec::with_capacity(max_pos * half),
+    );
     for p in 0..max_pos {
         for &f in &inv_freq {
-            let angle = p as f64 * f;
-            cos.push(angle.cos() as f32);
-            sin.push(angle.sin() as f32);
+            let (s, c) = (p as f64 * f).sin_cos();
+            cos.push(c as f32);
+            sin.push(s as f32);
         }
     }
     [cos, sin]
@@ -289,7 +292,7 @@ pub struct Multimax {
     pub ts: Vector,
 }
 
-/// Sliding-window HCA attention with VHA postmix and grouped output.
+/// Hierarchical compressed attention with VHA postmix and grouped output.
 #[derive(Weights)]
 pub struct Hca {
     #[shape(Hidden, HeadDim)]
@@ -298,6 +301,14 @@ pub struct Hca {
     pub kv_norm: Norm,
     #[shape(Heads)]
     pub sinks: Vector,
+    #[shape(Hidden, HeadDim)]
+    pub comp_kv: Linear,
+    #[shape(Hidden, HeadDim)]
+    pub comp_gate: Linear,
+    #[shape(COMP_RATIO, HeadDim)]
+    pub comp_ape: Embed,
+    #[shape(HeadDim)]
+    pub comp_norm: Vector,
     #[shape(Hidden, Q_LATENT)]
     pub q_down: Linear,
     #[shape(Q_LATENT)]
@@ -395,12 +406,8 @@ impl<R: Routed> Layer<R> {
             ),
         };
         let ffn = if (idx as u64) < c.dense_layers {
-            FfnBlock::Dense(Box::new(part(
-                m,
-                &mut path,
-                "dense",
-                &[Hidden.into(), DENSE_FFN.into()],
-            )))
+            let shape = [Hidden.into(), DENSE_FFN.into()];
+            FfnBlock::Dense(Box::new(part(m, &mut path, "dense", &shape)))
         } else {
             FfnBlock::Moe(Box::new(part(m, &mut path, "moe", &[])))
         };
@@ -453,7 +460,7 @@ impl<R: Routed> Ernie55<R> {
 
 /// Per-layer kept state for stepping.
 enum LayerCache {
-    Hca { kv: Kept },
+    Hca { kv: Kept, comp: Kept },
     Mla { kv: Kept, index: Option<Kept> },
 }
 
@@ -463,31 +470,26 @@ fn scale_by_one(x: &Tensor, s: &Vector, shape: Vec<DimExpr>) -> Tensor {
     x.reshape(with_one).mul_vector(s).reshape(shape)
 }
 
-fn apply_rope_table(
+fn rope_tail(
     x: &Tensor,
+    ax: u32,
     cos: &Tensor,
     sin: &Tensor,
-    prefix: &[DimExpr],
-    inverse: bool,
+    pre: &[DimExpr],
+    inv: bool,
 ) -> Tensor {
-    let last = prefix.len() as u32 + 1;
-    let pairs = x.reshape(cat(prefix, [ROPE_HALF.into(), 2u64.into()]));
-    let even = pairs.slice(last, 0u64, 1u64);
-    let odd = pairs.slice(last, 1u64, 1u64);
-    let c = cos.reshape(cat(prefix, [ROPE_HALF.into(), 1u64.into()]));
-    let s = sin.reshape(cat(prefix, [ROPE_HALF.into(), 1u64.into()]));
-    let (re, ro) = if inverse {
-        (
-            even.mul(&c).add(&odd.mul(&s)),
-            odd.mul(&c).add(&even.mul(&s).scale(-1.0)),
-        )
-    } else {
-        (
-            even.mul(&c).add(&odd.mul(&s).scale(-1.0)),
-            odd.mul(&c).add(&even.mul(&s)),
-        )
-    };
-    re.concat(&ro).reshape(cat(prefix, [ROPE.into()]))
+    let last = pre.len() as u32 + 1;
+    let pairs = x
+        .slice(ax, HCA_NOPE, ROPE)
+        .reshape(cat(pre, [ROPE_HALF.into(), 2u64.into()]));
+    let (even, odd) = (pairs.slice(last, 0u64, 1u64), pairs.slice(last, 1u64, 1u64));
+    let c = cos.reshape(cat(pre, [ROPE_HALF.into(), 1u64.into()]));
+    let s = sin.reshape(cat(pre, [ROPE_HALF.into(), 1u64.into()]));
+    let sign = if inv { 1.0 } else { -1.0 };
+    let re = even.mul(&c).add(&odd.mul(&s).scale(sign));
+    let ro = odd.mul(&c).add(&even.mul(&s).scale(-sign));
+    x.slice(ax, 0u64, HCA_NOPE)
+        .concat(&re.concat(&ro).reshape(cat(pre, [ROPE.into()])))
 }
 
 fn mhc_rms_proj(
@@ -530,16 +532,17 @@ fn apply_multimax(logits: &Tensor, mm: &Multimax, lead: &[DimExpr]) -> Tensor {
     let l4 = logits
         .reshape(cat(lead, [Vocab.into(), 1u64.into()]))
         .expand(last, 4u64);
-    let r_neg = Vector::of(mm.ranges.stored().scale(-1.0));
     let below = l4.scale(-1.0).add_vector(&mm.ranges).act(Act::Relu);
-    let above = l4.add_vector(&r_neg).act(Act::Relu);
-    let d0 = below.slice(last, 0u64, 1u64);
-    let d1 = above.slice(last, 1u64, 1u64);
-    let d2 = below.slice(last, 2u64, 1u64);
-    let d3 = above.slice(last, 3u64, 1u64);
-    let terms = d0.concat(&d1).concat(&d2.mul(&d2)).concat(&d3.mul(&d3));
-    let delta = terms.mul_vector(&mm.ts).mean(last).scale(4.0);
-    logits.add(&delta)
+    let above = l4
+        .add_vector(&Vector::of(mm.ranges.stored().scale(-1.0)))
+        .act(Act::Relu);
+    let (d2, d3) = (below.slice(last, 2u64, 1u64), above.slice(last, 3u64, 1u64));
+    let terms = below
+        .slice(last, 0u64, 1u64)
+        .concat(&above.slice(last, 1u64, 1u64))
+        .concat(&d2.mul(&d2))
+        .concat(&d3.mul(&d3));
+    logits.add(&terms.mul_vector(&mm.ts).mean(last).scale(4.0))
 }
 
 struct Pass<'a> {
@@ -597,8 +600,7 @@ impl Pass<'_> {
         let lead = self.lead([]);
         let axis = lead.len() as u32;
         let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-        let mixed = comb.matmul_rows(&state.permute(&swap));
-        hc_post(&mixed, y, post, &lead, HC)
+        hc_post(&comb.matmul_rows(&state.permute(&swap)), y, post, &lead, HC)
     }
 
     fn mhc_contract(&self, head: &MhcHead, norm: &Norm, state: &Tensor) -> Tensor {
@@ -633,8 +635,7 @@ impl Pass<'_> {
     fn hca(&self, l: usize, w: &Hca, [cos_e, sin_e]: [&Embed; 2], h: &Tensor) -> Tensor {
         let (m, c) = (self.m, self.c);
         let lead = self.lead([]);
-        let feat = lead.len() as u32;
-        let head_ax = feat + 1;
+        let (feat, head_ax) = (lead.len() as u32, lead.len() as u32 + 1);
         let prefix = cat(&lead, [Heads.into()]);
         let cos = m.embed(self.positions, cos_e);
         let sin = m.embed(self.positions, sin_e);
@@ -650,52 +651,53 @@ impl Pass<'_> {
             .matmul(&w.q_up)
             .reshape(cat(&lead, [Heads.into(), HeadDim.into()]))
             .rms(c.eps);
-        let q_nope = q_raw.slice(head_ax, 0u64, HCA_NOPE);
-        let q_rope = apply_rope_table(
-            &q_raw.slice(head_ax, HCA_NOPE, ROPE),
-            &h_cos,
-            &h_sin,
-            &prefix,
-            false,
-        );
-        let q = q_nope.concat(&q_rope);
+        let q = rope_tail(&q_raw, head_ax, &h_cos, &h_sin, &prefix, false);
         let kv_raw = h.matmul(&w.kv_proj).rms_norm(&w.kv_norm, c.eps);
-        let kv_nope = kv_raw.slice(feat, 0u64, HCA_NOPE);
-        let kv_rope = apply_rope_table(
-            &kv_raw.slice(feat, HCA_NOPE, ROPE),
-            &cos,
-            &sin,
-            &lead,
-            false,
-        );
-        let kv = kv_nope
-            .concat(&kv_rope)
+        let kv = rope_tail(&kv_raw, feat, &cos, &sin, &lead, false)
             .reshape(cat(&lead, [1u64.into(), HeadDim.into()]));
-        let mask = Mask::Back(c.sliding_window.saturating_sub(1));
-        let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
-        let sinks = w.sinks.stored();
+        let (c_kv, c_sc) = (h.matmul(&w.comp_kv), h.matmul(&w.comp_gate));
+        let cfg = tessera_trace::Hca {
+            ratio: c.compress_ratio as u32,
+            window: c.sliding_window as u32,
+            rope: c.rope as u32,
+            scale: 1.0 / (c.stack.head_dim as f32).sqrt(),
+            eps: c.eps,
+            state: None,
+        };
+        let tail = [
+            &c_kv,
+            &c_sc,
+            w.comp_ape.stored(),
+            w.comp_norm.stored(),
+            cos_e.stored(),
+            sin_e.stored(),
+            w.sinks.stored(),
+        ];
         let out = match &self.step {
-            None => m.attend_sinks(mask, scale, [&q, &kv, &kv], None, sinks),
+            None => m.hca(
+                cfg,
+                [
+                    &q, &kv, tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6],
+                ],
+            ),
             Some((slots, caches)) => {
-                let kept = match &caches[l] {
-                    LayerCache::Hca { kv } => kv,
-                    LayerCache::Mla { .. } => panic!("expected HCA cache at layer {l}"),
+                let LayerCache::Hca { kv: kept, comp } = &caches[l] else {
+                    panic!("expected HCA cache at layer {l}");
                 };
                 let by = [*slots, self.positions];
                 let k_all = kv.append(kept, by);
-                m.attend_rows_sinks(mask, scale, [&q, &k_all, &k_all], by, None, sinks)
+                m.hca_rows(
+                    cfg,
+                    [
+                        &q, &k_all, tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6],
+                    ],
+                    by,
+                    comp,
+                )
             }
         };
         let mixed = vha_mix(&out, &w.vha_u, &w.vha_v, &lead);
-        let o_nope = mixed.slice(head_ax, 0u64, HCA_NOPE);
-        let o_rope = apply_rope_table(
-            &mixed.slice(head_ax, HCA_NOPE, ROPE),
-            &h_cos,
-            &h_sin,
-            &prefix,
-            true,
-        );
-        let o = o_nope.concat(&o_rope);
+        let o = rope_tail(&mixed, head_ax, &h_cos, &h_sin, &prefix, true);
         self.group_out(&o, &w.o_group).mul(&gate).matmul(&w.o)
     }
 
@@ -906,13 +908,12 @@ impl Pass<'_> {
                 });
                 state = next;
             }
-            let final_h = self.mhc_contract(&w.hc_head, &w.norm, &state);
-            let raw = final_h.matmul(&w.head);
-            let out = match &w.multimax {
-                Some(mm) => apply_multimax(&raw, mm, &lead),
-                None => raw,
-            };
-            [out]
+            let raw = self
+                .mhc_contract(&w.hc_head, &w.norm, &state)
+                .matmul(&w.head);
+            [w.multimax
+                .as_ref()
+                .map_or(raw.clone(), |mm| apply_multimax(&raw, mm, &lead))]
         });
         logits
     }
@@ -920,6 +921,7 @@ impl Pass<'_> {
 
 fn make_caches(m: &Model, c: &Config) -> Vec<LayerCache> {
     let hca_ty = TensorType::new(rows([1u64.into(), HeadDim.into()]), DType::F32);
+    let comp_ty = TensorType::new([Seqs, HCA_STATE, HeadDim], DType::F32);
     let mla_ty = TensorType::new(rows([1u64.into(), MLA_LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
     c.layers
@@ -927,6 +929,7 @@ fn make_caches(m: &Model, c: &Config) -> Vec<LayerCache> {
         .map(|kind| match kind {
             Mixing::Hca => LayerCache::Hca {
                 kv: m.kept(hca_ty.clone()),
+                comp: m.kept(comp_ty.clone()),
             },
             Mixing::Mla => LayerCache::Mla {
                 kv: m.kept(mla_ty.clone()),
@@ -946,12 +949,11 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
     let m = Model::new(dims);
     let weights: Ernie55<R> = Ernie55::declare(&m, c);
     let ([tok, pos, slots], allowed) = step_ports(&m, c.stack.steps == Steps::Masked);
-    let caches = make_caches(&m, c);
     let logits = Pass {
         m: &m,
         c,
         positions: &pos,
-        step: Some((&slots, caches)),
+        step: Some((&slots, make_caches(&m, c))),
     }
     .logits(&weights, &tok);
     pick(&m, &logits, allowed.as_ref(), None)
@@ -962,25 +964,24 @@ pub fn program<R: Routed>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let weights: Ernie55<R> = Ernie55::declare(&m, c);
     let [tok, pos] = tokens(&m);
-    let logits = forward(&m, c, &weights, &tok, &pos);
-    m.finish([(Role::Logits, &logits)])
+    m.finish([(Role::Logits, &forward(&m, c, &weights, &tok, &pos))])
 }
 
 /// Forward pass: tokens and positions `[Seqs, Context]` to logits.
 pub fn forward<R: Routed>(
     m: &Model,
     c: &Config,
-    weights: &Ernie55<R>,
+    w: &Ernie55<R>,
     tok: &Tensor,
     pos: &Tensor,
 ) -> Tensor {
-    Pass {
+    let pass = Pass {
         m,
         c,
         positions: pos,
         step: None,
-    }
-    .logits(weights, tok)
+    };
+    pass.logits(w, tok)
 }
 
 crate::preset::traced!(

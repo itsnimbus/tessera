@@ -4,7 +4,7 @@ mod attend;
 mod rows;
 
 use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
-use crate::node::{Graph, GroupIndex, Op, Qsa, View};
+use crate::node::{Graph, GroupIndex, Hca, Op, Qsa, View};
 use crate::select;
 use crate::types::{DType, Outer, Placement, TensorType};
 use attend::{attend, heads_fit};
@@ -158,6 +158,7 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             }
         }
         Op::GroupIndex(gi) => group_index(g, *gi, args),
+        Op::Hca(h) => hca(g, *h, args),
         Op::Qsa(q) => qsa(&g.dims, q, args),
         Op::Row(r) => row(&g.dims, &r.0, args),
         Op::Mask(_) => select::mask(args[0]),
@@ -765,4 +766,139 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         dtype: DType::U32,
         placement: Placement::Replicated,
     })
+}
+
+fn hca(g: &Graph, h: Hca, a: &[&TensorType]) -> Result<TensorType, TypeError> {
+    finite(h.scale, "hca scale")?;
+    finite(h.eps, "hca norm eps")?;
+    let valid = h.ratio > 0 && h.window > 0 && h.rope.is_multiple_of(2);
+    need(valid, ErrorKind::Shape, || {
+        "hca requires positive ratio, window, and even rope".into()
+    })?;
+    let (q, swa, c_kv, c_sc, ape, norm, cos, sin, sinks) =
+        (a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+    let ragged = h.state.is_some();
+    let lead = if ragged { 1 } else { 2 };
+    let head_ax = lead;
+    let dim_ax = lead + 1;
+    let rope_half = DimExpr::Const((h.rope / 2) as u64);
+    let fits = q.rank() == lead + 2
+        && swa.rank() == 4
+        && c_kv.rank() == lead + 1
+        && c_sc.rank() == lead + 1
+        && ape.rank() == 2
+        && norm.rank() == 1
+        && cos.rank() == 2
+        && sin.rank() == 2
+        && sinks.rank() == 1
+        && same_shape(&g.dims, &front(&q.shape, lead), &front(&c_kv.shape, lead))?
+        && same_shape(&g.dims, &front(&q.shape, lead), &front(&c_sc.shape, lead))?
+        && same(&g.dims, &swa.shape.0[2], &DimExpr::Const(1))?
+        && same(&g.dims, &swa.shape.0[3], &q.shape.0[dim_ax])?
+        && same(&g.dims, &c_kv.shape.0[lead], &q.shape.0[dim_ax])?
+        && same(&g.dims, &c_sc.shape.0[lead], &q.shape.0[dim_ax])?
+        && same(&g.dims, &ape.shape.0[0], &DimExpr::Const(h.ratio as u64))?
+        && same(&g.dims, &ape.shape.0[1], &q.shape.0[dim_ax])?
+        && same(&g.dims, &norm.shape.0[0], &q.shape.0[dim_ax])?
+        && same_shape(&g.dims, &cos.shape, &sin.shape)?
+        && same(&g.dims, &cos.shape.0[1], &rope_half)?
+        && same(&g.dims, &sinks.shape.0[0], &q.shape.0[head_ax])?;
+    need(fits, ErrorKind::Shape, || {
+        format!(
+            "hca shapes mismatch: q={}, swa={}, c_kv={}, c_sc={}, ape={}, norm={}, sinks={}",
+            q.shape, swa.shape, c_kv.shape, c_sc.shape, ape.shape, norm.shape, sinks.shape
+        )
+    })?;
+    let head_dim = poly(&g.dims, &q.shape.0[dim_ax])?.as_const();
+    need(
+        head_dim.is_some_and(|d| u64::from(h.rope) <= d),
+        ErrorKind::Shape,
+        || format!("hca rope {} exceeds head_dim {}", h.rope, q.shape.0[dim_ax]),
+    )?;
+    if !ragged {
+        need(
+            same_shape(&g.dims, &front(&q.shape, 2), &front(&swa.shape, 2))?,
+            ErrorKind::Shape,
+            || format!("hca swa lead {} != q lead {}", swa.shape, q.shape),
+        )?;
+    }
+    let floats = [q, swa, c_kv, c_sc, ape, norm, cos, sin, sinks]
+        .iter()
+        .all(|t| t.dtype.is_float());
+    need(floats, ErrorKind::DType, || {
+        "hca requires float inputs".into()
+    })?;
+    let expected_sinks = match q.placement {
+        Placement::Replicated => Placement::Replicated,
+        Placement::Split { axis, groups } if axis == head_ax as u32 => {
+            Placement::Split { axis: 0, groups }
+        }
+        other => {
+            return Err(TypeError {
+                kind: ErrorKind::Placement,
+                message: format!("hca q placement {other:?} unsupported"),
+            });
+        }
+    };
+    let repl_ok = [swa, c_kv, c_sc, ape, norm, cos, sin]
+        .iter()
+        .all(|t| t.placement == Placement::Replicated);
+    need(
+        repl_ok && sinks.placement == expected_sinks,
+        ErrorKind::Placement,
+        || {
+            format!(
+                "hca placement mismatch: q={:?}, sinks={:?}",
+                q.placement, sinks.placement
+            )
+        },
+    )?;
+    let max_blocks = if let Some(idx) = h.state {
+        let st = g.kept.get(idx as usize).ok_or_else(|| TypeError {
+            kind: ErrorKind::Reference,
+            message: "hca kept state index out of range".into(),
+        })?;
+        let min_rows = 2 * u64::from(h.ratio);
+        need(st.rank() == 3, ErrorKind::Shape, || {
+            format!(
+                "hca kept state requires [Seqs, >={min_rows}, HeadDim], got {}",
+                st.shape
+            )
+        })?;
+        let st_rows = poly(&g.dims, &st.shape.0[1])?.as_const();
+        let state_ok = st.dtype == DType::F32
+            && st.placement == Placement::Replicated
+            && same(&g.dims, &st.shape.0[0], &swa.shape.0[0])?
+            && st_rows.is_some_and(|r| r >= min_rows)
+            && same(&g.dims, &st.shape.0[2], &q.shape.0[dim_ax])?;
+        need(state_ok, ErrorKind::Shape, || {
+            format!(
+                "hca kept state requires [Seqs, >={min_rows}, HeadDim], got {}",
+                st.shape
+            )
+        })?;
+        row_ids(&g.dims, &c_kv.shape, a[9], a[10])?;
+        st_rows.expect("checked") - min_rows
+    } else {
+        let max_ctx = q.shape.0[1]
+            .value(&g.dims, &|n| {
+                g.dims.iter().find(|d| d.name == n).map(|d| d.size.max())
+            })
+            .unwrap_or(0);
+        max_ctx / u64::from(h.ratio)
+    };
+    if h.rope > 0 && max_blocks > 0 {
+        let need_pos = (max_blocks - 1) * u64::from(h.ratio) + 1;
+        let cos_ok = poly(&g.dims, &cos.shape.0[0])?
+            .as_const()
+            .is_some_and(|n| n >= need_pos)
+            || (!ragged && same(&g.dims, &cos.shape.0[0], &q.shape.0[1])?);
+        need(cos_ok, ErrorKind::Shape, || {
+            format!(
+                "hca rope table {} needs at least {need_pos} rows",
+                cos.shape.0[0]
+            )
+        })?;
+    }
+    Ok(q.clone())
 }

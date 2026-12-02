@@ -194,7 +194,8 @@ fn rowwise(op: &Op, j: usize, arg: &TensorType) -> bool {
         | Op::Delta(_)
         | Op::Qsa(_)
         | Op::Conv(_)
-        | Op::GroupIndex(_) => false,
+        | Op::GroupIndex(_)
+        | Op::Hca(_) => false,
     }
 }
 
