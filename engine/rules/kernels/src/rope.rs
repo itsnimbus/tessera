@@ -71,6 +71,21 @@ fn rope<const ADJACENT: bool>(
     x[at + b as u64] = x0 * sn + x1 * c;
 }
 
+/// Cody-Waite phase mod 2pi for positions under 2^24.
+#[kernel]
+fn rope_phase(pos: u32, pair: u32, width: u32, theta: f32) -> f32 {
+    let turn = 1.0f32 / pow(theta, (2 * pair) as f32 / width as f32);
+    let pf = pos as f32;
+    let ph = f32::from_bits(pf.to_bits() & 0xffff_f000);
+    let th = f32::from_bits(turn.to_bits() & 0xffff_f000);
+    let p_hi = pf * turn;
+    let p_lo = (((ph * th - p_hi) + ph * (turn - th)) + (pf - ph) * th) + (pf - ph) * (turn - th);
+    let k = ((p_hi * 0.159_154_94_f32 + 0.5f32) as u32) as f32;
+    let kh = f32::from_bits(k.to_bits() & 0xffff_f000);
+    let r = (p_hi - kh * 6.283_203_125_f32) - (k - kh) * 6.283_203_125_f32 + p_lo;
+    (r + kh * 1.781_433_8e-5_f32) + (k - kh) * 1.781_433_8e-5_f32 + k * 3.482_206_5e-9_f32
+}
+
 /// One thread per position and pair: its cosine and sine.
 #[kernel]
 fn angles(
@@ -87,13 +102,8 @@ fn angles(
     if at >= count {
         return;
     }
-    let turn = pow(theta, -((2 * pair) as f32) / width as f32);
-    // Pairs past `turned` keep angle zero.
-    let angle = if pair < turned {
-        positions[at as u64] as f32 * turn
-    } else {
-        0.0
-    };
+    let phase = rope_phase(positions[at as u64], pair, width, theta);
+    let angle = if pair < turned { phase } else { 0.0 };
     out[(at * width + 2 * pair) as u64] = cos(angle);
     out[(at * width + 2 * pair + 1) as u64] = sin(angle);
 }
@@ -139,30 +149,24 @@ fn mrope_angles<const INTERLEAVED: bool>(
         let rem = pair % 3;
         if rem == 1 && pair < s1 * 3 {
             axis = 1;
-        } else {
-            if rem == 2 && pair < s2 * 3 {
-                axis = 2;
-            }
+        } else if rem == 2 && pair < s2 * 3 {
+            axis = 2;
         }
     } else {
         if pair < s0 {
-            axis = 0;
-            section_pair = pair;
             denom = 2 * s0;
+        } else if pair < s0 + s1 {
+            axis = 1;
+            section_pair = pair - s0;
+            denom = 2 * s1;
         } else {
-            if pair < s0 + s1 {
-                axis = 1;
-                section_pair = pair - s0;
-                denom = 2 * s1;
-            } else {
-                axis = 2;
-                section_pair = pair - s0 - s1;
-                denom = 2 * s2;
-            }
+            axis = 2;
+            section_pair = pair - s0 - s1;
+            denom = 2 * s2;
         }
     }
-    let pos = coords[(at * axes + axis) as u64] as f32;
-    let angle = pos * pow(theta, -((2 * section_pair) as f32) / denom as f32);
+    let pos = coords[(at * axes + axis) as u64];
+    let angle = rope_phase(pos, section_pair, denom, theta);
     out[(at * width + 2 * pair) as u64] = cos(angle);
     out[(at * width + 2 * pair + 1) as u64] = sin(angle);
 }
@@ -172,10 +176,7 @@ fn mrope_angles<const INTERLEAVED: bool>(
 #[launch(
     mrope_angles,
     variant = self.interleaved,
-    name = match self.interleaved {
-        true => "mrope_interleaved_angles",
-        false => "mrope_angles",
-    },
+    name = if self.interleaved { "mrope_interleaved_angles" } else { "mrope_angles" },
     threads = self.count * self.width / 2,
     shared,
 )]
@@ -195,10 +196,7 @@ pub(crate) struct MropeAngles {
 #[launch(
     rope(self.form),
     variant = self.adjacent,
-    name = match self.adjacent {
-        true => "rope_adjacent",
-        false => "rope",
-    },
+    name = if self.adjacent { "rope_adjacent" } else { "rope" },
     threads = line_or_grid(self.positions * self.heads * self.width / 2, self.threads),
     accepts = rope_accepts,
     emits = rope_emits,

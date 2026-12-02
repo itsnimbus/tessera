@@ -25,15 +25,21 @@ fn cache_trips(latent: usize, lanes: usize) -> u32 {
     }
 }
 
-/// Rotation angle for one rotary pair at `pos`.
+/// Cody-Waite phase mod 2pi for positions under 2^24.
 #[kernel]
 pub(crate) fn rope_angle(pos: u32, pair: u32, width: u32, turned: u32, theta: f32) -> f32 {
-    let turn = pow(theta, -((2 * pair) as f32) / width as f32);
-    if pair < turned {
-        pos as f32 * turn
-    } else {
-        0.0
-    }
+    let turn = 1.0f32 / pow(theta, (2 * pair) as f32 / width as f32);
+    let pf = pos as f32;
+    let ph = f32::from_bits(pf.to_bits() & 0xffff_f000);
+    let th = f32::from_bits(turn.to_bits() & 0xffff_f000);
+    let p_hi = pf * turn;
+    let p_lo = (((ph * th - p_hi) + ph * (turn - th)) + (pf - ph) * th) + (pf - ph) * (turn - th);
+    let k = ((p_hi * 0.159_154_94_f32 + 0.5f32) as u32) as f32;
+    let kh = f32::from_bits(k.to_bits() & 0xffff_f000);
+    let r = (p_hi - kh * 6.283_203_125_f32) - (k - kh) * 6.283_203_125_f32 + p_lo;
+    let phase =
+        (r + kh * 1.781_433_8e-5_f32) + (k - kh) * 1.781_433_8e-5_f32 + k * 3.482_206_5e-9_f32;
+    if pair < turned { phase } else { 0.0 }
 }
 
 /// RMS-norms `0..latent`, rotates `latent..latent+rope`, scatters into kept.

@@ -1,3 +1,4 @@
+// tessera:safe_math
 // Single-launch in-place and fused norm RoPE on Metal.
 
 #include <metal_stdlib>
@@ -85,15 +86,33 @@ static inline float4 rp_load4(const device uchar* p, uint fmt, ulong idx) {
     return rp_load4_t<2u>(p, idx);
 }
 
+// Cody-Waite phase mod 2pi for positions under 2^24.
+static inline float rp_phase(uint pos, float turn) {
+    float pf = float(pos);
+    float ph = as_type<float>(as_type<uint>(pf) & 0xfffff000u);
+    float pl = pf - ph;
+    float th = as_type<float>(as_type<uint>(turn) & 0xfffff000u);
+    float tl = turn - th;
+    float p_hi = pf * turn;
+    float p_lo = (((ph * th - p_hi) + ph * tl) + pl * th) + pl * tl;
+    float k = float(uint(p_hi * 0.15915494f + 0.5f));
+    float kh = as_type<float>(as_type<uint>(k) & 0xfffff000u);
+    float kl = k - kh;
+    float r = (p_hi - kh * 6.283203125f) - kl * 6.283203125f + p_lo;
+    return (r + kh * 1.7814338e-5f) + kl * 1.7814338e-5f + k * 3.4822065e-9f;
+}
+
 static inline void rp_cs(
-    float pos_f,
+    uint pos,
     uint pair,
+    uint width,
     uint turned,
-    float inv_step,
+    float theta,
     thread float& c,
     thread float& sn) {
     if (pair < turned) {
-        float angle = pos_f * precise::exp2(float(pair) * inv_step);
+        float turn = 1.0f / precise::pow(theta, float(2u * pair) / float(width));
+        float angle = rp_phase(pos, turn);
         sn = precise::sincos(angle, c);
     } else {
         c = 1.0f;
@@ -163,7 +182,7 @@ static inline void rope_body(
     }
     uint h_end = min(h0 + heads_per_tg, heads);
     uint pairs = width >> 1u;
-    float pos_f = float(pos_buf[p]);
+    uint pos = pos_buf[p];
 
     if (turned <= ROPE_GROUP) {
         uint shift = max(5u, 32u - clz(turned - 1u));
@@ -174,7 +193,8 @@ static inline void rope_body(
         }
         uint h_off = tid >> shift;
         uint h_step = ROPE_GROUP >> shift;
-        float angle = pos_f * precise::pow(theta, -float(2u * pair) / float(width));
+        float turn = 1.0f / precise::pow(theta, float(2u * pair) / float(width));
+        float angle = rp_phase(pos, turn);
         float c = 0.0f;
         float sn = precise::sincos(angle, c);
         ulong base = ulong(p * heads + h0 + h_off) * ulong(width);
@@ -191,7 +211,8 @@ static inline void rope_body(
     for (uint idx = tid; idx < total; idx += ROPE_GROUP) {
         uint lh = idx / turned;
         uint pair = idx - lh * turned;
-        float angle = pos_f * precise::pow(theta, -float(2u * pair) / float(width));
+        float turn = 1.0f / precise::pow(theta, float(2u * pair) / float(width));
+        float angle = rp_phase(pos, turn);
         float c = 0.0f;
         float sn = precise::sincos(angle, c);
         ulong base = ulong(p * heads + h0 + lh) * ulong(width);
@@ -211,8 +232,8 @@ struct NormCtx {
     uint out_fmt;
     bool weighted;
     float eps;
-    float pos_f;
-    float inv_step;
+    uint pos;
+    float theta;
     uint warp;
     uint nwarps;
     uint lane;
@@ -227,7 +248,7 @@ static inline void rp_fill_tg(
     uint stride = ctx.nwarps * 32u;
     for (uint pair = tid; pair < pairs; pair += stride) {
         float c, sn;
-        rp_cs(ctx.pos_f, pair, ctx.turned, ctx.inv_step, c, sn);
+        rp_cs(ctx.pos, pair, ctx.width, ctx.turned, ctx.theta, c, sn);
         tg_c[pair] = c;
         tg_s[pair] = sn;
     }
@@ -254,8 +275,8 @@ static inline void norm_rope_half128(
     } else {
         uint off = (ctx.lane < 16u) ? 0u : 2u;
         float ca, sa, cb, sb;
-        rp_cs(ctx.pos_f, p4 + off, ctx.turned, ctx.inv_step, ca, sa);
-        rp_cs(ctx.pos_f, p4 + off + 1u, ctx.turned, ctx.inv_step, cb, sb);
+        rp_cs(ctx.pos, p4 + off, ctx.width, ctx.turned, ctx.theta, ca, sa);
+        rp_cs(ctx.pos, p4 + off + 1u, ctx.width, ctx.turned, ctx.theta, cb, sb);
         float oca = simd_shuffle_xor(ca, ushort(16u));
         float osa = simd_shuffle_xor(sa, ushort(16u));
         float ocb = simd_shuffle_xor(cb, ushort(16u));
@@ -305,10 +326,10 @@ static inline void norm_rope_half256(
         }
     } else if (rot) {
         float c0, s0, c1, s1, c2, s2, c3, s3;
-        rp_cs(ctx.pos_f, col0 + 0u, ctx.turned, ctx.inv_step, c0, s0);
-        rp_cs(ctx.pos_f, col0 + 1u, ctx.turned, ctx.inv_step, c1, s1);
-        rp_cs(ctx.pos_f, col0 + 2u, ctx.turned, ctx.inv_step, c2, s2);
-        rp_cs(ctx.pos_f, col0 + 3u, ctx.turned, ctx.inv_step, c3, s3);
+        rp_cs(ctx.pos, col0 + 0u, ctx.width, ctx.turned, ctx.theta, c0, s0);
+        rp_cs(ctx.pos, col0 + 1u, ctx.width, ctx.turned, ctx.theta, c1, s1);
+        rp_cs(ctx.pos, col0 + 2u, ctx.width, ctx.turned, ctx.theta, c2, s2);
+        rp_cs(ctx.pos, col0 + 3u, ctx.width, ctx.turned, ctx.theta, c3, s3);
         cv = float4(c0, c1, c2, c3);
         sv = float4(s0, s1, s2, s3);
     }
@@ -350,7 +371,7 @@ static inline void norm_rope_general(
                 uint b = ADJACENT ? (a + 1u) : (pairs + pair);
                 g0[t] = ctx.weighted ? rp_load1(w, ctx.w_fmt, a) : 1.0f;
                 g1[t] = ctx.weighted ? rp_load1(w, ctx.w_fmt, b) : 1.0f;
-                rp_cs(ctx.pos_f, pair, ctx.turned, ctx.inv_step, cv[t], sv[t]);
+                rp_cs(ctx.pos, pair, ctx.width, ctx.turned, ctx.theta, cv[t], sv[t]);
             }
         }
         for (uint h = ctx.h0 + ctx.warp; h < ctx.h_end; h += ctx.nwarps) {
@@ -405,7 +426,7 @@ static inline void norm_rope_general(
                 y1 *= rp_load1(w, ctx.w_fmt, b);
             }
             float c, sn;
-            rp_cs(ctx.pos_f, pair, ctx.turned, ctx.inv_step, c, sn);
+            rp_cs(ctx.pos, pair, ctx.width, ctx.turned, ctx.theta, c, sn);
             rp_store1(out, ctx.out_fmt, base + a, y0 * c - y1 * sn);
             rp_store1(out, ctx.out_fmt, base + b, y0 * sn + y1 * c);
         }
@@ -445,8 +466,7 @@ static inline void norm_rope_general(
         NormCtx ctx = {                                                              \
             p, heads, h0, min(h0 + heads_per_tg, heads), width, turned,              \
             flags & 3u, (flags >> 2u) & 3u, (flags >> 4u) & 3u,                      \
-            ((flags >> 6u) & 1u) != 0u, eps, float(pos[p]),                          \
-            -2.0f * precise::log2(theta) / float(width), warp, nwarps, lane          \
+            ((flags >> 6u) & 1u) != 0u, eps, pos[p], theta, warp, nwarps, lane          \
         };                                                                           \
         BODY                                                                         \
     }

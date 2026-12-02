@@ -320,3 +320,18 @@ fn every_stage_runs() {
         assert!(fair && got != x.floats().unwrap(), "{s:?} gave {got:?}");
     }
 }
+
+/// High-position RoPE and MRoPE match FP64, QSA unchanged.
+#[test]
+fn high_pos_phase() {
+    let (sin, cos) = crate::cpu::rope_angle(1_000_001, 1, 128, 1e6).sin_cos();
+    assert!((sin - (-0.582_468)).abs() < 1e-6, "sin={sin}");
+    assert!((cos - 0.812_853_7).abs() < 1e-6, "cos={cos}");
+    let coords = [1_000_001, 1_000_007, 1_000_013];
+    let mr_i = crate::cpu::mrope_angle(&coords, 1, 128, 1e6, [24, 20, 20], true);
+    assert_eq!(mr_i, crate::cpu::rope_angle(1_000_007, 1, 128, 1e6));
+    let mr_s = crate::cpu::mrope_angle(&coords, 25, 128, 1e6, [24, 20, 20], false);
+    assert_eq!(mr_s, crate::cpu::rope_angle(1_000_007, 1, 40, 1e6));
+    let qsa = crate::cpu::angle(131_072, 1, 128, 1e6);
+    assert_eq!(qsa, 131_072.0f32 * 1e6f32.powf(-2.0 / 128.0));
+}

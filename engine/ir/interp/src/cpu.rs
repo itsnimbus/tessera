@@ -50,6 +50,13 @@ pub(crate) fn angle(pos: usize, j: usize, width: usize, theta: f32) -> f32 {
     pos as f32 * theta.powf(-((2 * j) as f32) / width as f32)
 }
 
+/// High-position rotary phase for `turn`, reduced in `f64` mod `2π`.
+pub(crate) fn rope_angle(pos: usize, j: usize, width: usize, theta: f32) -> f32 {
+    let inv = 1.0f32 / theta.powf((2 * j) as f32 / width as f32);
+    let turns = pos as f64 * f64::from(inv);
+    (turns % std::f64::consts::TAU) as f32
+}
+
 /// Rotates the first `turned` pairs of `row`.
 fn turn(row: &mut [f32], pos: usize, theta: f32, pairs: Pairs, turned: usize) {
     let half = row.len() / 2;
@@ -58,7 +65,7 @@ fn turn(row: &mut [f32], pos: usize, theta: f32, pairs: Pairs, turned: usize) {
             Pairs::Adjacent => (2 * j, 2 * j + 1),
             Pairs::Halves => (j, j + half),
         };
-        let (sin, cos) = angle(pos, j, row.len(), theta).sin_cos();
+        let (sin, cos) = rope_angle(pos, j, row.len(), theta).sin_cos();
         (row[a], row[b]) = (row[a] * cos - row[b] * sin, row[a] * sin + row[b] * cos);
     }
 }
@@ -93,7 +100,7 @@ pub(crate) fn mrope_angle(
     } else {
         (2, j - s0 - s1, 2 * s2)
     };
-    coords[axis] as f32 * theta.powf(-((2 * local) as f32) / denom as f32)
+    rope_angle(coords[axis], local, denom, theta)
 }
 
 /// Rotates halves of `row` using multi-axis coordinates.
