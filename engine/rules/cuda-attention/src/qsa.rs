@@ -439,9 +439,8 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     } else {
         most
     };
-    let cached_bk = op.block_cache.filter(|&bk| {
+    let can_cache = op.block_cache.filter(|&bk| {
         direct_k
-            && dim <= QSA_KEY_DIM_MAX
             && dim.is_multiple_of(compress)
             && tree
                 .kept_layout(bk)
@@ -450,9 +449,12 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
                 .kept
                 .page()
                 .is_none_or(|p| p >= compress && p.is_multiple_of(compress))
+    });
+    let cached_bk = can_cache.filter(|_| {
+        dim <= QSA_KEY_DIM_MAX
             && (span.kept.name() != "ring" || raw_context.is_multiple_of(compress))
     });
-    if all_blocks && cached_bk.is_none() {
+    if (all_blocks || can_cache.is_some()) && cached_bk.is_none() {
         return None;
     }
     if !all_blocks && block_topk > QSA_MAX_TOPK {

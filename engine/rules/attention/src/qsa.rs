@@ -542,12 +542,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && matches!(&tree.node(kn).term, Term::Leaf(Home::Weight(_)));
     let r = op.compress as usize;
     let cached_bk = op.block_cache.filter(|&bk| {
-        let ok = tree
-            .kept_layout(bk)
-            .is_some_and(|(_, l, c)| (l, c) == (s.kept, s.context));
         direct_k
             && dim.is_multiple_of(r)
-            && ok
+            && tree
+                .kept_layout(bk)
+                .is_some_and(|(_, l, c)| (l, c) == (s.kept, s.context))
             && s.kept.page().is_none_or(|p| p >= r && p.is_multiple_of(r))
     });
     if cached_bk.is_some() {
@@ -568,18 +567,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             vec![Rn(q), Rd(0), Rn(sl), Rn(pos)],
         ),
     };
+    let top = QsaTop {
+        rows: s.rows,
+        width: b,
+        k: tk,
+    };
     Some(vec![
         prep,
         Draft::new(QsaScore(s), sr, s.rows * b),
-        Draft::new(
-            QsaTop {
-                rows: s.rows,
-                width: b,
-                k: tk,
-            },
-            [Rd(1)],
-            s.rows * tk,
-        ),
+        Draft::new(top, [Rd(1)], s.rows * tk),
         Draft::new(QsaExpand(s, false), [Rd(2), Rn(pos)], out),
     ])
 }

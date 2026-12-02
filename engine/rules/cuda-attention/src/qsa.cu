@@ -220,6 +220,7 @@ extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys(
     __shared__ float s_pool[QSA_KEY_SMEM];
     for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
         qsa_pool_acc acc;
+#pragma unroll 1
         for (u32 o = 0u; o < compress; o++) {
             bool is_host = false;
             u64 row = kv_row_tier(page_table, s, b * compress + o, ctx_param, page_shift, is_host);

@@ -229,43 +229,30 @@ fn fast_qsa_ragged_parity() {
 
     let make_chunk = |pairs: &[(usize, usize)], zero_q: bool, noise: &mut Noise| -> Vec<Tensor> {
         let rows = pairs.len();
-        let mut qi_data = vec![0.0f32; rows * heads * dim];
-        if !zero_q {
-            let tmp = fill(
-                &g,
-                &TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
-                &[(Rows, rows as u64)],
-                noise,
-            )
-            .unwrap();
-            qi_data.copy_from_slice(tmp.floats().unwrap());
-        }
-        let kr_t = fill(
-            &g,
-            &TensorType::new([Rows, INDEX_DIM], DType::F32),
-            &[(Rows, rows as u64)],
-            noise,
-        )
-        .unwrap();
+        let qi = if zero_q {
+            Tensor::f32(vec![rows, heads, dim], vec![0.0f32; rows * heads * dim])
+        } else {
+            let ty = TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32);
+            fill(&g, &ty, &[(Rows, rows as u64)], noise).unwrap()
+        };
+        let kr_ty = TensorType::new([Rows, INDEX_DIM], DType::F32);
+        let kr = fill(&g, &kr_ty, &[(Rows, rows as u64)], noise).unwrap();
         let slots = Tensor::u32(vec![rows], pairs.iter().map(|p| p.0 as u32).collect());
         let pos = Tensor::u32(vec![rows], pairs.iter().map(|p| p.1 as u32).collect());
-        vec![
-            Tensor::f32(vec![rows, heads, dim], qi_data),
-            kr_t,
-            slots,
-            pos,
-        ]
+        vec![qi, kr, slots, pos]
     };
 
-    let feeds0 = make_chunk(&chunk0_pairs, false, &mut noise);
     // All-zero queries force 100% ties to verify index tie-breaking.
-    let feeds1 = make_chunk(&chunk1_pairs, true, &mut noise);
-    let feeds2 = make_chunk(&chunk2_pairs, false, &mut noise);
-
+    let chunks = [
+        make_chunk(&chunk0_pairs, false, &mut noise),
+        make_chunk(&chunk1_pairs, true, &mut noise),
+        make_chunk(&chunk2_pairs, false, &mut noise),
+    ];
     let mut store = Store::default();
-    let want0 = run_kept(&g, &w, &mut store, 0, &feeds0).unwrap();
-    let want1 = run_kept(&g, &w, &mut store, 0, &feeds1).unwrap();
-    let want2 = run_kept(&g, &w, &mut store, 0, &feeds2).unwrap();
+    let wants: Vec<_> = chunks
+        .iter()
+        .map(|f| run_kept(&g, &w, &mut store, 0, f).unwrap())
+        .collect();
 
     for settings in runs() {
         if settings.gpu() != Some(Backend::Cuda) {
@@ -277,37 +264,22 @@ fn fast_qsa_ragged_parity() {
                 dev.kept = &kept::PAGED16;
             }
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            let ns = plan_names(&plan);
             assert!(
-                names.contains(&"fast_qsa_keys") && names.contains(&"fast_qsa_batch"),
-                "paged={paged}: expected fast_qsa, got {names:?}"
+                ns.contains(&"fast_qsa_keys") && ns.contains(&"fast_qsa_batch"),
+                "{ns:?}"
             );
-            let mut runner = open(plan.clone(), &settings).unwrap();
+            let mut runner = open_loaded(plan.clone(), &settings, &w);
             upload_reversed_tables(runner.as_mut(), &plan);
-            for (i, t) in w.iter().enumerate() {
-                runner.load(i as u32, t.view()).unwrap();
+            for (ci, (feeds, want)) in chunks.iter().zip(&wants).enumerate() {
+                let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                let got = runner.run(&vs).unwrap();
+                assert_eq!(
+                    got[0].indices().unwrap(),
+                    want[0].indices().unwrap(),
+                    "paged={paged} chunk{ci} ids mismatch (picks={picks})"
+                );
             }
-            let v0: Vec<_> = feeds0.iter().map(Tensor::view).collect();
-            let v1: Vec<_> = feeds1.iter().map(Tensor::view).collect();
-            let v2: Vec<_> = feeds2.iter().map(Tensor::view).collect();
-            let got0 = runner.run(&v0).unwrap();
-            let got1 = runner.run(&v1).unwrap();
-            let got2 = runner.run(&v2).unwrap();
-            assert_eq!(
-                got0[0].indices().unwrap(),
-                want0[0].indices().unwrap(),
-                "paged={paged} chunk0 ids mismatch (picks={picks})"
-            );
-            assert_eq!(
-                got1[0].indices().unwrap(),
-                want1[0].indices().unwrap(),
-                "paged={paged} chunk1 all-zero tie ids mismatch"
-            );
-            assert_eq!(
-                got2[0].indices().unwrap(),
-                want2[0].indices().unwrap(),
-                "paged={paged} chunk2 multi-page ids mismatch"
-            );
         }
     }
 }
@@ -315,8 +287,7 @@ fn fast_qsa_ragged_parity() {
 #[test]
 fn fast_qsa_qwen38_parity() {
     // Qwen 3.8 Flash dimensions: heads=4, dim=128, compress=4, budget=2048.
-    let ctx = 2600u64;
-    let rows = 64u64;
+    let (ctx, rows) = (2600u64, 64u64);
     let cfg = qsa_cfg(4, 2048, 64);
     let g = ragged_qsa_graph(1, ctx, rows, 4, 128, cfg);
     let sizes = [(Seqs, 1), (Context, ctx), (Rows, rows)];
@@ -328,29 +299,21 @@ fn fast_qsa_qwen38_parity() {
         .collect();
 
     // Populate KV in 64-row chunks up to 640 complete blocks.
-    let mut chunks = Vec::new();
-    for base in (0..2560usize).step_by(rows as usize) {
-        let qi = fill(
-            &g,
-            &TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
-            &[(Rows, rows)],
-            &mut noise,
-        )
-        .unwrap();
-        let kr = fill(
-            &g,
-            &TensorType::new([Rows, INDEX_DIM], DType::F32),
-            &[(Rows, rows)],
-            &mut noise,
-        )
-        .unwrap();
-        let slots = Tensor::u32(vec![rows as usize], vec![0u32; rows as usize]);
-        let pos = Tensor::u32(
-            vec![rows as usize],
-            (base..base + rows as usize).map(|p| p as u32).collect(),
-        );
-        chunks.push(vec![qi, kr, slots, pos]);
-    }
+    let qi_ty = TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32);
+    let kr_ty = TensorType::new([Rows, INDEX_DIM], DType::F32);
+    let chunks: Vec<_> = (0..2560usize)
+        .step_by(rows as usize)
+        .map(|base| {
+            let qi = fill(&g, &qi_ty, &[(Rows, rows)], &mut noise).unwrap();
+            let kr = fill(&g, &kr_ty, &[(Rows, rows)], &mut noise).unwrap();
+            let slots = Tensor::u32(vec![rows as usize], vec![0u32; rows as usize]);
+            let pos = Tensor::u32(
+                vec![rows as usize],
+                (base..base + rows as usize).map(|p| p as u32).collect(),
+            );
+            vec![qi, kr, slots, pos]
+        })
+        .collect();
 
     for settings in runs() {
         if settings.gpu() != Some(Backend::Cuda) {
@@ -364,71 +327,41 @@ fn fast_qsa_qwen38_parity() {
             (Pins::all(BF16_FORM).kept(FP8_FORM), "bf16_io_fp8_kv"),
         ];
         for paged in [false, true] {
+            let lay: &'static dyn tessera_lower::kept::Layout =
+                if paged { &kept::PAGED16 } else { kept::DENSE };
             for (pins, label) in &pin_cases {
                 let mut dev_fast = Device::guess(&settings).pinned(pins.clone());
-                let mut dev_ref = Device::guess(&settings)
-                    .pinned(pins.clone())
-                    .without("fast_qsa_batch");
-                if paged {
-                    dev_fast.kept = &kept::PAGED16;
-                    dev_ref.kept = &kept::PAGED16;
-                } else {
-                    dev_fast.kept = kept::DENSE;
-                    dev_ref.kept = kept::DENSE;
-                }
+                let mut dev_ref = dev_fast.clone().without("fast_qsa_batch");
+                (dev_fast.kept, dev_ref.kept) = (lay, lay);
                 let plan_fast = lower(&g, 0, &sizes, &dev_fast).unwrap();
                 let plan_ref = lower(&g, 0, &sizes, &dev_ref).unwrap();
-                assert!(
-                    plan_fast
-                        .steps
-                        .iter()
-                        .any(|s| s.kernel.name() == "fast_qsa_batch")
-                );
-                assert!(
-                    plan_ref
-                        .steps
-                        .iter()
-                        .all(|s| s.kernel.name() != "fast_qsa_batch")
-                );
-                let mut r_fast = open(plan_fast.clone(), &settings).unwrap();
-                let mut r_ref = open(plan_ref.clone(), &settings).unwrap();
+                assert!(plan_names(&plan_fast).contains(&"fast_qsa_batch"));
+                assert!(!plan_names(&plan_ref).contains(&"fast_qsa_batch"));
+                let mut r_fast = open_loaded(plan_fast.clone(), &settings, &w);
+                let mut r_ref = open_loaded(plan_ref.clone(), &settings, &w);
                 upload_reversed_tables(r_fast.as_mut(), &plan_fast);
                 upload_reversed_tables(r_ref.as_mut(), &plan_ref);
-                for (i, t) in w.iter().enumerate() {
-                    r_fast.load(i as u32, t.view()).unwrap();
-                    r_ref.load(i as u32, t.view()).unwrap();
-                }
                 for (ci, feeds) in chunks.iter().enumerate() {
                     let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-                    let got = r_fast.run(&views).unwrap();
-                    let want = r_ref.run(&views).unwrap();
+                    let (got, want) = (r_fast.run(&views).unwrap(), r_ref.run(&views).unwrap());
                     if ci + 2 >= chunks.len() {
-                        let g_ids = got[0].indices().unwrap();
-                        let w_ids = want[0].indices().unwrap();
-                        let diffs = g_ids
-                            .iter()
-                            .zip(w_ids.iter())
-                            .filter(|(a, b)| a != b)
-                            .count();
+                        let (g_ids, w_ids) =
+                            (got[0].indices().unwrap(), want[0].indices().unwrap());
+                        let diffs = g_ids.iter().zip(&w_ids).filter(|(a, b)| a != b).count();
                         let picks = cfg.picks() as usize;
                         let mut set_mismatches = 0usize;
                         for r in 0..rows as usize {
-                            let mut gs: Vec<usize> = g_ids[r * picks..(r + 1) * picks].to_vec();
-                            let mut ws: Vec<usize> = w_ids[r * picks..(r + 1) * picks].to_vec();
+                            let mut gs = g_ids[r * picks..(r + 1) * picks].to_vec();
+                            let mut ws = w_ids[r * picks..(r + 1) * picks].to_vec();
                             gs.sort_unstable();
                             ws.sort_unstable();
-                            if gs != ws {
-                                set_mismatches += 1;
-                            }
+                            set_mismatches += usize::from(gs != ws);
                         }
-                        assert_eq!(
-                            set_mismatches, 0,
-                            "Qwen 3.8 scale paged={paged} {label} chunk {ci} set mismatch",
-                        );
+                        assert_eq!(set_mismatches, 0, "paged={paged} {label} chunk {ci}");
                         // Allow rare 1-ULP near-tie adjacent rank swaps.
                         assert!(
                             diffs <= 32,
-                            "Qwen 3.8 scale paged={paged} {label} chunk {ci}: {diffs} rank diffs",
+                            "paged={paged} {label} chunk {ci}: {diffs} diffs"
                         );
                     }
                 }
