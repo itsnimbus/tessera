@@ -166,6 +166,40 @@ static __device__ __forceinline__ void qsa_rms_scale(
     out_inv = rsqrtf(sq / float(dim) + eps);
 }
 
+struct qsa_pool_acc {
+    float h0, h1, l0, l1;
+    __device__ __forceinline__ qsa_pool_acc() : h0(0.0f), h1(0.0f), l0(0.0f), l1(0.0f) {}
+    __device__ __forceinline__ void add(float v) {
+        if (v > -1.0f && v < 1.0f) {
+            float x = __fmul_rn(v, __uint_as_float(0x5f800000u));
+            float t = __fadd_rn(l0, x);
+            float bb = __fsub_rn(t, l0);
+            float e = __fadd_rn(__fsub_rn(l0, __fsub_rn(t, bb)), __fsub_rn(x, bb));
+            l1 = __fadd_rn(l1, e);
+            l0 = t;
+        } else {
+            float x = __fmul_rn(v, __uint_as_float(0x1f800000u));
+            float t = __fadd_rn(h0, x);
+            if ((__float_as_uint(t) & 0x7f800000u) != 0x7f800000u) {
+                float bb = __fsub_rn(t, h0);
+                float e = __fadd_rn(__fsub_rn(h0, __fsub_rn(t, bb)), __fsub_rn(x, bb));
+                h1 = __fadd_rn(h1, e);
+            }
+            h0 = t;
+        }
+    }
+    __device__ __forceinline__ float finish(u32 r) const {
+        float rf = float(r);
+        float hi = __fmul_rn(
+            __fadd_rn(__fdiv_rn(h0, rf), __fdiv_rn(h1, rf)),
+            __uint_as_float(0x5f800000u));
+        float lo = __fmul_rn(
+            __fadd_rn(__fdiv_rn(l0, rf), __fdiv_rn(l1, rf)),
+            __uint_as_float(0x1f800000u));
+        return __fadd_rn(hi, lo);
+    }
+};
+
 extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys(
     const void* k_ptr, const void* kn_ptr, float* out, const u32* page_table,
     const void* k_host, float theta, float eps, u32 seqs, u32 max_blocks,
@@ -185,13 +219,13 @@ extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys(
     __shared__ float s_inv;
     __shared__ float s_pool[QSA_KEY_SMEM];
     for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
-        double sum = 0.0;
+        qsa_pool_acc acc;
         for (u32 o = 0u; o < compress; o++) {
             bool is_host = false;
             u64 row = kv_row_tier(page_table, s, b * compress + o, ctx_param, page_shift, is_host);
-            sum += double(qsa_load_k(is_host ? k_host : k_ptr, row * u64(dim) + d, k_fmt));
+            acc.add(qsa_load_k(is_host ? k_host : k_ptr, row * u64(dim) + d, k_fmt));
         }
-        float m = float(sum / double(compress));
+        float m = acc.finish(compress);
         if (dim <= QSA_KEY_SMEM) s_pool[d] = m;
         else out[dst + d] = m;
     }
@@ -253,11 +287,14 @@ extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys_i
     const void* k_src = is_host ? k_host : k_ptr;
     void* bk_dst = is_host ? bk_host : bk_ptr;
     for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
-        double sum = 0.0;
+        qsa_pool_acc acc;
+        u64 idx = row0 * u64(dim) + u64(d);
+#pragma unroll 1
         for (u32 o = 0u; o < compress; o++) {
-            sum += double(qsa_load_k(k_src, (row0 + u64(o)) * u64(dim) + u64(d), k_fmt));
+            acc.add(qsa_load_k(k_src, idx, k_fmt));
+            idx += u64(dim);
         }
-        s_pool[d] = float(sum / double(compress));
+        s_pool[d] = acc.finish(compress);
     }
     prim::block_sync();
     if (tid == 0u) {

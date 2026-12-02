@@ -856,23 +856,30 @@ fn fast_qsa_cached_parity() {
 #[test]
 fn fast_qsa_cached_range() {
     // Extreme finite keys and cancellation stay bit-consistent across all paths.
-    let mx = f32::MAX;
+    let (mx, tiny, empty) = (f32::MAX, f32::from_bits(1), &[][..]);
     let cancel_f32 = [16777216.0f32, 1.0, -16777216.0, 0.0];
     let cancel_ovf = [mx, mx, -mx, -mx, 1e-12, 0.0, 0.0, 0.0];
-    let cases: [(usize, f32, &[f32], f32, &str); 7] = [
-        (4, 1e20, &[], 1e-6, "1e20"),
-        (4, 1e38, &[], 1e-6, "1e38"),
-        (4, 1e-20, &[], 0.0, "1e-20"),
-        (4, f32::from_bits(1), &[], 0.0, "tiny"),
-        (10, f32::MAX, &[], 1e-6, "max"),
-        (4, 1.0, &cancel_f32, 1e-6, "cancel-f32"),
-        (8, 1.0, &cancel_ovf, 1e-6, "cancel-ovf"),
+    let cancel_f64_4 = [2.0f32.powi(-60), -2.0f32.powi(30), 2.0f32.powi(30), 0.0];
+    let cancel_f64_8 = [1e-30f32, 1e30, -1e30, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let neg_zero = [0.0f32, -tiny];
+    let cases = [
+        (4, 1e20, empty, 1e-6, 1, "1e20"),
+        (4, 1e38, empty, 1e-6, 1, "1e38"),
+        (4, 1e-20, empty, 0.0, 1, "1e-20"),
+        (4, tiny, empty, 0.0, 1, "tiny"),
+        (10, mx, empty, 1e-6, 1, "max"),
+        (4, 1.0, &cancel_f32[..], 1e-6, 1, "cancel-f32"),
+        (8, 1.0, &cancel_ovf[..], 1e-6, 1, "cancel-ovf"),
+        (4, 1.0, &cancel_f64_4[..], 1e-6, 1, "cancel-f64-4"),
+        (4, 1.0, &cancel_f64_4[..], 0.0, 1, "cancel-f64-4-0"),
+        (8, 1.0, &cancel_f64_8[..], 0.0, 1, "cancel-f64-8"),
+        (2, 1.0, &neg_zero[..], 1e-6, 0, "neg-zero"),
     ];
-    for (r, scale, b1, eps, lbl) in cases {
+    for (r, scale, b1, eps, wb, lbl) in cases {
         let (rows, dim) = (4 * r, 4 * r);
         let sz = [(Seqs, 1), (Context, rows as u64), (Rows, rows as u64)];
         let norm = [Tensor::f32(vec![dim], vec![0.0f32; dim])];
-        let want: Vec<usize> = (r..2 * r).collect();
+        let want: Vec<usize> = (wb * r..(wb + 1) * r).collect();
         let cfg = Qsa {
             eps,
             ..qsa_cfg(r as u32, r as u32, 0)
@@ -899,13 +906,12 @@ fn fast_qsa_cached_range() {
             (true, "cached", "fast_qsa_keys_inc"),
             (false, "uncached", "fast_qsa_keys"),
         ] {
+            let chk = |got: Vec<usize>, tag| {
+                assert_eq!(&got[base..base + r], &want[..], "{lbl} {mode} {tag}");
+            };
             let g = build_ragged_qsa([1, rows as u64, rows as u64, 1, dim as u64], cfg, cached, 0);
             let w = run_kept(&g, &norm, &mut Store::default(), 0, &feeds).unwrap();
-            assert_eq!(
-                &w[0].indices().unwrap()[base..base + r],
-                &want[..],
-                "{lbl} {mode} i"
-            );
+            chk(w[0].indices().unwrap(), "i");
             for st in runs() {
                 let dp = Device::guess(&st)
                     .pinned(Pins::all(F32_FORM))
@@ -919,11 +925,7 @@ fn fast_qsa_cached_range() {
                         .all(|n| !n.starts_with("fast_qsa"))
                 );
                 let gp = open_loaded(plan_p, &st, &norm).run(&vs).unwrap();
-                assert_eq!(
-                    &gp[0].indices().unwrap()[base..base + r],
-                    &want[..],
-                    "{lbl} {mode} p"
-                );
+                chk(gp[0].indices().unwrap(), "p");
                 if st.gpu() != Some(Backend::Cuda) {
                     continue;
                 }
@@ -931,11 +933,7 @@ fn fast_qsa_cached_range() {
                     lower(&g, 0, &sz, &Device::guess(&st).pinned(Pins::all(F32_FORM))).unwrap();
                 assert!(plan_names(&plan).contains(&want_k), "{lbl} {mode} {want_k}");
                 let gc = open_loaded(plan, &st, &norm).run(&vs).unwrap();
-                assert_eq!(
-                    &gc[0].indices().unwrap()[base..base + r],
-                    &want[..],
-                    "{lbl} {mode} c"
-                );
+                chk(gc[0].indices().unwrap(), "c");
             }
         }
     }

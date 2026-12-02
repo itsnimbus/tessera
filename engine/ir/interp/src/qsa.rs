@@ -6,6 +6,33 @@ use std::cmp::Ordering;
 use tessera_graph::Qsa;
 use tessera_mem::Tensor;
 
+/// Pools one dimension across `r` rows via 2-band scaled TwoSum.
+fn pool_dim(k: &[f32], row0: usize, dim: usize, r: usize, d: usize) -> f32 {
+    let up = f32::from_bits(0x5f80_0000);
+    let dn = f32::from_bits(0x1f80_0000);
+    let (mut h0, mut h1, mut l0, mut l1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for o in 0..r {
+        let v = k[(row0 + o) * dim + d];
+        if v > -1.0 && v < 1.0 {
+            let x = v * up;
+            let t = l0 + x;
+            let bb = t - l0;
+            l1 += (l0 - (t - bb)) + (x - bb);
+            l0 = t;
+        } else {
+            let x = v * dn;
+            let t = h0 + x;
+            if (t.to_bits() & 0x7f80_0000) != 0x7f80_0000 {
+                let bb = t - h0;
+                h1 += (h0 - (t - bb)) + (x - bb);
+            }
+            h0 = t;
+        }
+    }
+    let rf = r as f32;
+    (h0 / rf + h1 / rf) * up + (l0 / rf + l1 / rf) * dn
+}
+
 /// Pools, normalizes and rotates one block key into `dst`.
 fn one_block_key(
     op: &Qsa,
@@ -18,12 +45,9 @@ fn one_block_key(
     let r = op.compress as usize;
     let rotary = op.rotary as usize;
     let half = rotary / 2;
-    for d in 0..dim {
-        let mut sum = 0.0f64;
-        for o in 0..r {
-            sum += k[(s * keys + b * r + o) * dim + d] as f64;
-        }
-        dst[d] = (sum / r as f64) as f32;
+    let row0 = s * keys + b * r;
+    for (d, cell) in dst.iter_mut().enumerate().take(dim) {
+        *cell = pool_dim(k, row0, dim, r, d);
     }
     let mut max_abs = 0.0f32;
     for &v in dst.iter() {
