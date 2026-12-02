@@ -611,4 +611,113 @@ fn attn_prep_guards() {
             .any(|s| s.kernel.name() == "cuda_norm_rope"),
         "non-power-of-two half rope_w=48 must not select cuda_norm_rope"
     );
+    // Small theta (< 1.0) must decline fusion to avoid Cody-Waite overflow.
+    let m = Model::new(vec![Dim::bounded(Rows, 1)]);
+    let [x, pos] = m.entry(
+        EntryKind::Forward,
+        [
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new(
+                    vec![DimExpr::from(Rows), 1u64.into(), 32u64.into()],
+                    DType::F32,
+                ),
+            },
+            Port {
+                role: Role::Positions,
+                ty: TensorType::new([Rows], DType::U32),
+            },
+        ],
+    );
+    let w = m.weight(
+        &[PathSeg::Field("norm_w".into())],
+        TensorType::new(vec![32u64.into()], DType::F32),
+    );
+    let out = x.rms(1e-6).mul(&w).rope(&pos, 1e-20, Pairs::Adjacent);
+    let g_small = m.finish([(Role::Logits, &out)]);
+    let plan = lower(&g_small, 0, &[(Rows, 1)], &dev).expect("lower small theta");
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_norm_rope"),
+        "theta=1e-20 must not select cuda_norm_rope"
+    );
+}
+
+#[test]
+fn bf16_fp8_scatter_round() {
+    let g = k_scatter_graph(1, 1, 4, 1, 32, 32, false);
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
+    let mut offline_dev = Device::guess(&Settings::default())
+        .on(cuda_platform())
+        .pinned(pins.clone());
+    offline_dev.kept = kept::DENSE;
+    let sizes = [(Seqs, 1), (Rows, 1), (Context, 4)];
+    let plan = lower(&g, 0, &sizes, &offline_dev).expect("lower");
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_norm_rope_scatter"),
+        "expected cuda_norm_rope_scatter for bf16->fp8 scatter"
+    );
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let x_t = Tensor::f32(vec![1, 1, 32], vec![1.0f32; 32]);
+    let w_t = Tensor::f32(vec![32], vec![1.1875f32; 32]);
+    let slots_t = Tensor::u32(vec![1], vec![0]);
+    let pos_t = Tensor::u32(vec![1], vec![0]);
+    let mut dev = Device::guess(&settings).pinned(pins);
+    dev.kept = kept::DENSE;
+    let plan = lower(&g, 0, &sizes, &dev).expect("lower cuda");
+    let mut runner = open(plan, &settings).expect("open");
+    runner.load(0, w_t.view()).expect("load weight");
+    let got = runner
+        .run(&[x_t.view(), slots_t.view(), pos_t.view()])
+        .expect("run")
+        .remove(0);
+    // BF16(1.1875 / sqrt(1 + 1e-6)) = 1.1875 -> FP8 E4M3 rounds ties-to-even to 1.25.
+    for (i, &v) in got.floats().unwrap().iter().take(32).enumerate() {
+        assert_eq!(v, 1.25, "elem {i}: expected FP8(BF16)=1.25, got {v}");
+    }
+    // Also verify large-position (> 131072) f64 reduction branch parity.
+    let g_big = q_prep_graph(1, 2, 64, 32, false, Pairs::Adjacent, true, 0);
+    let x_big = Tensor::f32(
+        vec![1, 2, 64],
+        (0..128).map(|i| ((i % 11) as f32 - 5.0) * 0.2).collect(),
+    );
+    let w_big = Tensor::f32(vec![64], vec![0.75f32; 64]);
+    let p_big = Tensor::u32(vec![1], vec![500_000]);
+    let want = run(
+        &g_big,
+        std::slice::from_ref(&w_big),
+        0,
+        &[x_big.clone(), p_big.clone()],
+    )
+    .unwrap();
+    let dev_big = Device::guess(&settings).pinned(Pins::all(F32_FORM));
+    let plan_big = lower(&g_big, 0, &[(Rows, 1)], &dev_big).expect("lower big pos");
+    assert!(
+        plan_big
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_norm_rope")
+    );
+    let mut r_big = open(plan_big, &settings).expect("open big");
+    r_big.load(0, w_big.view()).expect("load w");
+    let got_big = r_big
+        .run(&[x_big.view(), p_big.view()])
+        .expect("run big")
+        .remove(0);
+    check_close(
+        "large_pos_500k",
+        got_big.floats().unwrap(),
+        want[0].floats().unwrap(),
+        1e-4,
+        0.999999,
+    );
 }

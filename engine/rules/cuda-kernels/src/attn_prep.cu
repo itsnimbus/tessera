@@ -75,10 +75,37 @@ TESSERA_FN float4 ap_norm_chunk(float4 v, float4 g, float inv, bool plus_one) {
     return make_float4(r0 * g.x, r1 * g.y, r2 * g.z, r3 * g.w);
 }
 
-// Cody-Waite 2*pi reduction + SFU avoids sm_90+ trig stacks.
-TESSERA_FN void ap_sincos_f32(float ang, float& sn, float& cs) {
-    float k = rintf(ang * 0.15915494309189535f);
-    float r = fmaf(k, 1.7484555314695172e-7f, fmaf(-k, 6.2831854820251465f, ang));
+TESSERA_FN float4 ap_bf16_round4(float4 v) {
+    u32 lo = prim::to_bf16x2(v.x, v.y);
+    u32 hi = prim::to_bf16x2(v.z, v.w);
+    return make_float4(
+        __uint_as_float(lo << 16u),
+        __uint_as_float(lo & 0xffff0000u),
+        __uint_as_float(hi << 16u),
+        __uint_as_float(hi & 0xffff0000u));
+}
+
+// Fast f32 Cody-Waite for pos <= 131072, f64 above.
+TESSERA_FN void ap_rope_sincos(
+    float pos_f,
+    u32 pair,
+    u32 rope_w,
+    float log_step,
+    float theta,
+    float& sn,
+    float& cs) {
+    float r;
+    if (pos_f <= 131072.0f) {
+        float ang = pos_f * expf(float(pair) * log_step);
+        float k = rintf(ang * 0.15915494309189535f);
+        r = fmaf(k, 1.7484555314695172e-7f, fmaf(-k, 6.2831854820251465f, ang));
+    } else {
+        double step_d = -2.0 * log(static_cast<double>(theta)) / static_cast<double>(rope_w);
+        float ang = pos_f * static_cast<float>(exp(static_cast<double>(pair) * step_d));
+        double d = static_cast<double>(ang);
+        double k = rint(d * 0.15915494309189533577);
+        r = static_cast<float>(fma(-k, 6.28318530717958647692, d));
+    }
     sn = __sinf(r);
     cs = __cosf(r);
 }
@@ -87,14 +114,15 @@ TESSERA_FN float ap_rot_half_elem(
     float cur,
     float partner,
     u32 pair,
+    u32 rope_w,
     u32 turned,
     bool is_hi,
     float pos_f,
-    float log_step) {
+    float log_step,
+    float theta) {
     if (pair >= turned) return cur;
-    float ang = pos_f * expf(float(pair) * log_step);
     float sn, cs;
-    ap_sincos_f32(ang, sn, cs);
+    ap_rope_sincos(pos_f, pair, rope_w, log_step, theta, sn, cs);
     return is_hi ? fmaf(partner, sn, cur * cs) : fmaf(-partner, sn, cur * cs);
 }
 
@@ -106,7 +134,8 @@ TESSERA_FN void ap_rope_halves_chunk(
     u32 rope_w,
     u32 turned,
     float pos_f,
-    float log_step) {
+    float log_step,
+    float theta) {
     u32 pairs = rope_w >> 1u;
     u32 xor_mask = pairs >> 2u;
     // All 32 lanes must execute warp shuffles unconditionally.
@@ -119,10 +148,10 @@ TESSERA_FN void ap_rope_halves_chunk(
         u32 rel = col - rot_off;
         bool is_hi = rel >= pairs;
         u32 p0 = is_hi ? (rel - pairs) : rel;
-        v.x = ap_rot_half_elem(v.x, px, p0, turned, is_hi, pos_f, log_step);
-        v.y = ap_rot_half_elem(v.y, py, p0 + 1u, turned, is_hi, pos_f, log_step);
-        v.z = ap_rot_half_elem(v.z, pz, p0 + 2u, turned, is_hi, pos_f, log_step);
-        v.w = ap_rot_half_elem(v.w, pw, p0 + 3u, turned, is_hi, pos_f, log_step);
+        v.x = ap_rot_half_elem(v.x, px, p0, rope_w, turned, is_hi, pos_f, log_step, theta);
+        v.y = ap_rot_half_elem(v.y, py, p0 + 1u, rope_w, turned, is_hi, pos_f, log_step, theta);
+        v.z = ap_rot_half_elem(v.z, pz, p0 + 2u, rope_w, turned, is_hi, pos_f, log_step, theta);
+        v.w = ap_rot_half_elem(v.w, pw, p0 + 3u, rope_w, turned, is_hi, pos_f, log_step, theta);
     }
 }
 
@@ -134,14 +163,14 @@ TESSERA_FN void ap_rope_adj_chunk(
     u32 rope_w,
     u32 turned,
     float pos_f,
-    float log_step) {
+    float log_step,
+    float theta) {
     u32 col = chunk_base + (lane << 2u);
     if (col >= rot_off && col < rot_off + rope_w) {
         u32 p0 = (col - rot_off) >> 1u;
         if (p0 < turned) {
-            float ang = pos_f * expf(float(p0) * log_step);
             float sn, cs;
-            ap_sincos_f32(ang, sn, cs);
+            ap_rope_sincos(pos_f, p0, rope_w, log_step, theta, sn, cs);
             float a = v.x;
             float b = v.y;
             v.x = fmaf(-b, sn, a * cs);
@@ -149,9 +178,8 @@ TESSERA_FN void ap_rope_adj_chunk(
         }
         u32 p1 = p0 + 1u;
         if (p1 < turned) {
-            float ang = pos_f * expf(float(p1) * log_step);
             float sn, cs;
-            ap_sincos_f32(ang, sn, cs);
+            ap_rope_sincos(pos_f, p1, rope_w, log_step, theta, sn, cs);
             float a = v.z;
             float b = v.w;
             v.z = fmaf(-b, sn, a * cs);
@@ -166,13 +194,13 @@ TESSERA_FN void ap_rope_full256_halves(
     u32 lane,
     u32 turned,
     float pos_f,
-    float log_step) {
+    float log_step,
+    float theta) {
     u32 p0 = lane << 2u;
     auto rot_pair = [&](float& a, float& b, u32 p) {
         if (p >= turned) return;
-        float ang = pos_f * expf(float(p) * log_step);
         float sn, cs;
-        ap_sincos_f32(ang, sn, cs);
+        ap_rope_sincos(pos_f, p, 256u, log_step, theta, sn, cs);
         float x0 = a;
         float x1 = b;
         a = fmaf(-x1, sn, x0 * cs);
@@ -204,7 +232,7 @@ TESSERA_FN void ap_norm_rope_body(
     u32 turned,
     u32 flags,
     float eps,
-    float log_step,
+    float theta,
     u32 kept_mode,
     u32 kept_param,
     u32 kept_shift,
@@ -234,43 +262,50 @@ TESSERA_FN void ap_norm_rope_body(
     float inv = rsqrtf(ap_warp_sum(ss) / float(head_dim) + eps);
     bool plus_one = (flags & 1u) != 0u;
     bool adjacent = (flags & 2u) != 0u;
+    bool norm_bf16 = (flags & 4u) != 0u;
+    bool rope_bf16 = (flags & 8u) != 0u;
     if (c0 < head_dim) {
         v0 = ap_norm_chunk(v0, ap_load4<W_FMT>(w, u64(c0)), inv, plus_one);
+        if (norm_bf16) v0 = ap_bf16_round4(v0);
     }
     if constexpr (CHUNKS == 2u) {
         u32 c1 = 128u + c0;
         if (c1 < head_dim) {
             v1 = ap_norm_chunk(v1, ap_load4<W_FMT>(w, u64(c1)), inv, plus_one);
+            if (norm_bf16) v1 = ap_bf16_round4(v1);
         }
     }
     u32 p_val = pos[tok];
     float pos_f = float(p_val);
+    float log_step = -2.0f * logf(theta) / float(rope_w);
     if (adjacent) {
-        ap_rope_adj_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step);
+        ap_rope_adj_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
         if constexpr (CHUNKS == 2u) {
-            ap_rope_adj_chunk(v1, 128u, lane, rot_off, rope_w, turned, pos_f, log_step);
+            ap_rope_adj_chunk(v1, 128u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
         }
     } else if constexpr (CHUNKS == 2u) {
         if (rope_w == 256u) {
-            ap_rope_full256_halves(v0, v1, lane, turned, pos_f, log_step);
+            ap_rope_full256_halves(v0, v1, lane, turned, pos_f, log_step, theta);
         } else if (rot_off < 128u) {
-            ap_rope_halves_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step);
+            ap_rope_halves_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
         } else {
-            ap_rope_halves_chunk(v1, 128u, lane, rot_off, rope_w, turned, pos_f, log_step);
+            ap_rope_halves_chunk(v1, 128u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
         }
     } else {
-        ap_rope_halves_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step);
+        ap_rope_halves_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
     }
     u64 dst_row = SCATTER
         ? ap_kept_row(kept_mode, kept_param, kept_shift, kept_mask, table, slots[tok], p_val)
         : u64(tok);
     u64 out_base = (dst_row * u64(heads) + u64(head)) * u64(head_dim);
     if (c0 < head_dim) {
+        if (rope_bf16) v0 = ap_bf16_round4(v0);
         ap_store4<OUT_FMT>(out, out_base + u64(c0), v0);
     }
     if constexpr (CHUNKS == 2u) {
         u32 c1 = 128u + c0;
         if (c1 < head_dim) {
+            if (rope_bf16) v1 = ap_bf16_round4(v1);
             ap_store4<OUT_FMT>(out, out_base + u64(c1), v1);
         }
     }
@@ -340,22 +375,21 @@ TESSERA_FN void ap_strided_gate_mul_body(
     extern "C" __global__ __launch_bounds__(128, 4) void NAME(                                    \
         const u8* x, const u8* w, const u32* pos, u8* out, u32 rows, u32 heads, u32 head_dim,     \
         u32 in_row_stride, u32 in_head_stride, u32 in_off, u32 rot_off, u32 rope_w, u32 turned,   \
-        u32 flags, float eps, float log_step) {                                                   \
+        u32 flags, float eps, float theta) {                                                      \
         ap_norm_rope_body<CHUNKS, XF, WF, OF, false>(                                             \
             x, w, pos, nullptr, nullptr, out, rows, heads, head_dim, in_row_stride,               \
-            in_head_stride, in_off, rot_off, rope_w, turned, flags, eps, log_step, 0u, 0u, 0u,    \
-            0u);                                                                                  \
+            in_head_stride, in_off, rot_off, rope_w, turned, flags, eps, theta, 0u, 0u, 0u, 0u);  \
     }
 
 #define AP_NORM_ROPE_SCAT_DEF(NAME, CHUNKS, XF, WF, OF)                                           \
     extern "C" __global__ __launch_bounds__(128, 4) void NAME(                                    \
         const u8* x, const u8* w, const u32* pos, const u32* slots, const u32* table, u8* out,    \
         u32 rows, u32 heads, u32 head_dim, u32 in_row_stride, u32 in_head_stride, u32 in_off,     \
-        u32 rot_off, u32 rope_w, u32 turned, u32 flags, float eps, float log_step,                \
-        u32 kept_mode, u32 kept_param, u32 kept_shift, u32 kept_mask) {                           \
+        u32 rot_off, u32 rope_w, u32 turned, u32 flags, float eps, float theta, u32 kept_mode,    \
+        u32 kept_param, u32 kept_shift, u32 kept_mask) {                                          \
         ap_norm_rope_body<CHUNKS, XF, WF, OF, true>(                                              \
             x, w, pos, slots, table, out, rows, heads, head_dim, in_row_stride, in_head_stride,   \
-            in_off, rot_off, rope_w, turned, flags, eps, log_step, kept_mode, kept_param,         \
+            in_off, rot_off, rope_w, turned, flags, eps, theta, kept_mode, kept_param,            \
             kept_shift, kept_mask);                                                               \
     }
 

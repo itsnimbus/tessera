@@ -26,60 +26,22 @@ const NORM_ROPE_ENTRIES: [[&str; 2]; 8] = [
     ["cuda_norm_rope_c2_bb_f32", "cuda_norm_rope_c2_bb_bf16"],
 ];
 
+#[rustfmt::skip]
 const NORM_ROPE_SCAT_ENTRIES: [[&str; 3]; 8] = [
-    [
-        "cuda_norm_rope_scat_c1_ff_f32",
-        "cuda_norm_rope_scat_c1_ff_bf16",
-        "cuda_norm_rope_scat_c1_ff_fp8",
-    ],
-    [
-        "cuda_norm_rope_scat_c1_fb_f32",
-        "cuda_norm_rope_scat_c1_fb_bf16",
-        "cuda_norm_rope_scat_c1_fb_fp8",
-    ],
-    [
-        "cuda_norm_rope_scat_c1_bf_f32",
-        "cuda_norm_rope_scat_c1_bf_bf16",
-        "cuda_norm_rope_scat_c1_bf_fp8",
-    ],
-    [
-        "cuda_norm_rope_scat_c1_bb_f32",
-        "cuda_norm_rope_scat_c1_bb_bf16",
-        "cuda_norm_rope_scat_c1_bb_fp8",
-    ],
-    [
-        "cuda_norm_rope_scat_c2_ff_f32",
-        "cuda_norm_rope_scat_c2_ff_bf16",
-        "cuda_norm_rope_scat_c2_ff_fp8",
-    ],
-    [
-        "cuda_norm_rope_scat_c2_fb_f32",
-        "cuda_norm_rope_scat_c2_fb_bf16",
-        "cuda_norm_rope_scat_c2_fb_fp8",
-    ],
-    [
-        "cuda_norm_rope_scat_c2_bf_f32",
-        "cuda_norm_rope_scat_c2_bf_bf16",
-        "cuda_norm_rope_scat_c2_bf_fp8",
-    ],
-    [
-        "cuda_norm_rope_scat_c2_bb_f32",
-        "cuda_norm_rope_scat_c2_bb_bf16",
-        "cuda_norm_rope_scat_c2_bb_fp8",
-    ],
+    ["cuda_norm_rope_scat_c1_ff_f32", "cuda_norm_rope_scat_c1_ff_bf16", "cuda_norm_rope_scat_c1_ff_fp8"],
+    ["cuda_norm_rope_scat_c1_fb_f32", "cuda_norm_rope_scat_c1_fb_bf16", "cuda_norm_rope_scat_c1_fb_fp8"],
+    ["cuda_norm_rope_scat_c1_bf_f32", "cuda_norm_rope_scat_c1_bf_bf16", "cuda_norm_rope_scat_c1_bf_fp8"],
+    ["cuda_norm_rope_scat_c1_bb_f32", "cuda_norm_rope_scat_c1_bb_bf16", "cuda_norm_rope_scat_c1_bb_fp8"],
+    ["cuda_norm_rope_scat_c2_ff_f32", "cuda_norm_rope_scat_c2_ff_bf16", "cuda_norm_rope_scat_c2_ff_fp8"],
+    ["cuda_norm_rope_scat_c2_fb_f32", "cuda_norm_rope_scat_c2_fb_bf16", "cuda_norm_rope_scat_c2_fb_fp8"],
+    ["cuda_norm_rope_scat_c2_bf_f32", "cuda_norm_rope_scat_c2_bf_bf16", "cuda_norm_rope_scat_c2_bf_fp8"],
+    ["cuda_norm_rope_scat_c2_bb_f32", "cuda_norm_rope_scat_c2_bb_bf16", "cuda_norm_rope_scat_c2_bb_fp8"],
 ];
 
+#[rustfmt::skip]
 const SLICE_SCAT_ENTRIES: [[&str; 3]; 2] = [
-    [
-        "cuda_slice_scat_f32_f32",
-        "cuda_slice_scat_f32_bf16",
-        "cuda_slice_scat_f32_fp8",
-    ],
-    [
-        "cuda_slice_scat_bf16_f32",
-        "cuda_slice_scat_bf16_bf16",
-        "cuda_slice_scat_bf16_fp8",
-    ],
+    ["cuda_slice_scat_f32_f32", "cuda_slice_scat_f32_bf16", "cuda_slice_scat_f32_fp8"],
+    ["cuda_slice_scat_bf16_f32", "cuda_slice_scat_bf16_bf16", "cuda_slice_scat_bf16_fp8"],
 ];
 
 const GATE_MUL_ENTRIES: [&str; 8] = [
@@ -329,7 +291,6 @@ impl NrSpec {
     }
 
     fn scalar_args(self) -> [Arg; 12] {
-        let log_step = (-2.0 * (self.theta as f64).ln() / self.rope_w as f64) as f32;
         [
             Arg::count(self.rows),
             Arg::count(self.heads),
@@ -342,7 +303,7 @@ impl NrSpec {
             Arg::count(self.turned),
             Arg::count(self.flags as usize),
             Arg::value(&self.eps),
-            Arg::value(&log_step),
+            Arg::value(&self.theta),
         ]
     }
 
@@ -436,6 +397,18 @@ fn match_norm_rope(tree: &Tree, at: T, out_fmt: u8) -> Option<(NrSpec, [T; 3])> 
     if tree.node(pos).form.dtype() != DType::U32 {
         return None;
     }
+    if !theta.is_finite() || theta < 1.0 {
+        return None;
+    }
+    let rot_fmt = fmt_code(node.form, false)?;
+    let norm_fmt = fmt_code(tree.node(normed).form, false)?;
+    if let Term::Op(Op::View(View::Concat)) = &node.term {
+        for &arg in &node.args {
+            if fmt_code(tree.node(arg).form, false) != Some(rot_fmt) {
+                return None;
+            }
+        }
+    }
     let head_dim = *node.shape.last()?;
     if !(32..=256).contains(&head_dim) || !head_dim.is_multiple_of(4) {
         return None;
@@ -489,6 +462,13 @@ fn match_norm_rope(tree: &Tree, at: T, out_fmt: u8) -> Option<(NrSpec, [T; 3])> 
     u32::try_from(in_off).ok()?;
     u32::try_from(turned).ok()?;
 
+    let norm_bf16 = norm_fmt == 1;
+    let rope_bf16 = rot_fmt == 1 && out_fmt != 1;
+    let flags = u32::from(plus_one)
+        | (u32::from(adjacent) << 1)
+        | (u32::from(norm_bf16) << 2)
+        | (u32::from(rope_bf16) << 3);
+
     let spec = NrSpec {
         rows,
         heads,
@@ -499,7 +479,7 @@ fn match_norm_rope(tree: &Tree, at: T, out_fmt: u8) -> Option<(NrSpec, [T; 3])> 
         rot_off,
         rope_w,
         turned,
-        flags: u32::from(plus_one) | (u32::from(adjacent) << 1),
+        flags,
         eps,
         theta,
         x_fmt,
@@ -630,7 +610,7 @@ fn propose_norm_rope_scatter(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let out_fmt = fmt_code(node.form, true)?;
     let rot_root = peel_reshapes(tree, raw_src);
-    if tree.root(rot_root) {
+    if tree.root(rot_root) || tree.node(raw_src).form.name() != tree.node(rot_root).form.name() {
         return None;
     }
     let (spec, [x_src, gain, pos]) = match_norm_rope(tree, rot_root, out_fmt)?;
