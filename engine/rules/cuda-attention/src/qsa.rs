@@ -50,36 +50,23 @@ fn fp8_scratch(
     let n_sc = dim_pad / 32;
     let sc_stride = max_blocks.checked_next_multiple_of(8)?;
     let btiles = if dim_pad <= 128 && heads <= 4 {
-        if max_blocks >= 16_384 {
-            8
-        } else if max_blocks >= 8_192 {
-            4
-        } else if max_blocks >= 4_096 {
-            2
-        } else {
-            1
+        match max_blocks {
+            16_384.. => 8,
+            8_192.. => 4,
+            4_096.. => 2,
+            _ => 1,
         }
     } else {
         1
     };
-    let off_q8 = batch
-        .checked_mul(sc_stride)?
-        .checked_mul(2)?
-        .checked_next_multiple_of(16)?;
+    let align = |n: usize| n.checked_next_multiple_of(16);
+    let off_q8 = align(batch.checked_mul(sc_stride)?.checked_mul(2)?)?;
     let q_rows = rows.checked_mul(heads)?;
-    let off_qs = off_q8
-        .checked_add(q_rows.checked_mul(dim_pad)?)?
-        .checked_next_multiple_of(16)?;
-    let off_k8 = off_qs
-        .checked_add(q_rows.checked_mul(n_sc)?)?
-        .checked_next_multiple_of(16)?;
+    let off_qs = align(off_q8.checked_add(q_rows.checked_mul(dim_pad)?)?)?;
+    let off_k8 = align(off_qs.checked_add(q_rows.checked_mul(n_sc)?)?)?;
     let k_rows = seqs.checked_mul(max_blocks)?;
-    let off_ks = off_k8
-        .checked_add(k_rows.checked_mul(dim_pad)?)?
-        .checked_next_multiple_of(16)?;
-    let total_bytes = off_ks
-        .checked_add(k_rows.checked_mul(n_sc)?)?
-        .checked_next_multiple_of(16)?;
+    let off_ks = align(off_k8.checked_add(k_rows.checked_mul(dim_pad)?)?)?;
+    let total_bytes = align(off_ks.checked_add(k_rows.checked_mul(n_sc)?)?)?;
     Some(Fp8Scratch {
         dim_pad,
         sc_stride,
@@ -95,6 +82,7 @@ fn fp8_scratch(
 tessera_lower::knob_table! {
     kernel "fast_qsa";
     score_batch = SCORE_BATCH, knob 1..=1024;
+    fp8_score = 0, knob 0..=1;
 }
 
 tessera_device::device_module!(qsa_text = Cuda("qsa.cu", KERNEL_QSA, QSA_LOCAL));
@@ -410,8 +398,11 @@ fn qbatch_load(k: &FastQsaBatch, _: usize) -> Option<Load> {
         QsaScoreMode::F32 | QsaScoreMode::Fp8Tc => 32,
     };
     let by = k.rows.div_ceil(row_tile).max(1);
-    let q_elem = if k.q_bf16 { 2 } else { 4 };
-    let bk_elem = if k.bk_bf16 { 2 } else { 4 };
+    let (q_elem, bk_elem) = if k.mode == QsaScoreMode::Fp8Tc {
+        (1, 1)
+    } else {
+        (if k.q_bf16 { 2 } else { 4 }, if k.bk_bf16 { 2 } else { 4 })
+    };
     let q_bytes = (k.rows * k.heads * k.dim * q_elem) as f64;
     let bk_bytes = (k.max_blocks * k.dim * bk_elem) as f64;
     let k_step = match k.mode {
@@ -492,14 +483,15 @@ fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
         ];
         args.extend(counts.into_iter().map(Arg::count));
         args.push(Arg::value(&(k.score_off as u64)));
-        if let Some(lay) = fp8_lay {
-            args.push(Arg::count(lay.dim_pad));
-            args.push(Arg::count(lay.sc_stride));
-            args.push(Arg::count(lay.btiles));
-            args.push(Arg::value(&(lay.off_q8 as u64)));
-            args.push(Arg::value(&(lay.off_qs as u64)));
-            args.push(Arg::value(&(lay.off_k8 as u64)));
-            args.push(Arg::value(&(lay.off_ks as u64)));
+        if let Some(l) = fp8_lay {
+            args.extend(
+                [l.dim_pad, l.sc_stride, l.btiles]
+                    .into_iter()
+                    .map(Arg::count),
+            );
+            for off in [l.off_q8, l.off_qs, l.off_k8, l.off_ks] {
+                args.push(Arg::value(&(off as u64)));
+            }
         }
         args
     };
@@ -578,6 +570,14 @@ fn check_qsa_mode(tree: &Tree, at: T, mode: QsaScoreMode) -> Option<Result<Vec<D
         return None;
     };
     let span = parse_span(tree, op.ragged, &node.args, seqs, most, None, false)?;
+    let target = tessera_lower::module::Target {
+        rows: span.rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = Tune::at(&tree.knobs, target);
+    if mode == QsaScoreMode::Fp8Tc && tune.fp8_score() == 0 {
+        return None;
+    }
     let compress = op.compress as usize;
     let budget = op.budget as usize;
     let rotary = op.rotary as usize;
@@ -658,14 +658,8 @@ fn check_qsa_mode(tree: &Tree, at: T, mode: QsaScoreMode) -> Option<Result<Vec<D
         )));
     }
     let picks = budget.checked_add(compress)?.checked_sub(1)?;
-    let target = tessera_lower::module::Target {
-        rows: span.rows as u64,
-        chip: &tree.chip,
-    };
-    let batch = span
-        .rows
-        .clamp(1, Tune::at(&tree.knobs, target).score_batch());
-    if ![
+    let batch = span.rows.clamp(1, tune.score_batch());
+    let u32_dims = [
         seqs,
         span.rows,
         span.queries,
@@ -678,9 +672,8 @@ fn check_qsa_mode(tree: &Tree, at: T, mode: QsaScoreMode) -> Option<Result<Vec<D
         picks,
         block_topk,
         batch,
-    ]
-    .into_iter()
-    .all(fits_u32)
+    ];
+    if !u32_dims.into_iter().all(fits_u32)
         || !max_blocks.checked_mul(compress).is_some_and(fits_u32)
     {
         return None;
@@ -693,7 +686,15 @@ fn check_qsa_mode(tree: &Tree, at: T, mode: QsaScoreMode) -> Option<Result<Vec<D
             return None;
         }
         let lay = fp8_scratch(batch, span.rows, seqs, max_blocks, span.heads, dim)?;
-        if !fits_u32(lay.dim_pad) || !fits_u32(lay.sc_stride) {
+        let n_sc = lay.dim_pad / 32;
+        let qg = span
+            .rows
+            .checked_mul(span.heads)?
+            .checked_mul(n_sc)?
+            .div_ceil(64);
+        let kg = max_blocks.checked_mul(n_sc)?.div_ceil(64);
+        let max_g = i32::MAX as usize;
+        if !fits_u32(lay.dim_pad) || !fits_u32(lay.sc_stride) || qg > max_g || kg > max_g {
             return None;
         }
         Some(lay)

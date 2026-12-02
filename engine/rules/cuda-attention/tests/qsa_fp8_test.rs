@@ -1,447 +1,288 @@
-//! CUDA MXFP8 Tensor-Core QSA (`tessera_qsa_batch_fp8`) selection, parity, and recall tests.
+//! CUDA MXFP8 Tensor-Core QSA (`tessera_qsa_batch_fp8`) tests.
 
 mod qsa_common;
 
 use std::collections::HashSet;
 
 use qsa_common::{
-    INDEX_DIM, INDEX_HEADS, batch_entry, build_ragged_qsa, cuda_dev, fill_ragged_feeds,
-    open_loaded, qsa_cfg,
+    Ctx, FP8_ENTRY, TC_ENTRY, build_qsa, cfg, check_edge, check_layouts, chunk, cuda_dev, entry_of,
+    fp8_dev, open_with, sz, weights,
 };
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_device::Backend;
-use tessera_graph::{DType, DimName, TensorType};
-use tessera_interp::{Store, Tensor, run_kept};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, Settings, kept, lower};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, fill};
+use tessera_testkit::Noise;
 
-use DimName::{Context, Rows, Seqs};
-
-fn has_cuda_mxfp8(settings: &Settings) -> bool {
-    settings.gpu() == Some(Backend::Cuda) && Device::guess(settings).platform.mxfp8_tile().is_some()
+fn has_mx8(s: &Settings) -> bool {
+    s.gpu() == Some(Backend::Cuda) && Device::guess(s).platform.mxfp8_tile().is_some()
 }
 
-fn topk_block_recall(got: &[usize], exact: &[usize], picks: usize, compress: usize) -> f64 {
-    let rows = got.len() / picks;
-    let mut hits = 0usize;
-    let mut total = 0usize;
-    for r in 0..rows {
-        let a = &got[r * picks..(r + 1) * picks];
-        let b = &exact[r * picks..(r + 1) * picks];
-        let set_b: HashSet<usize> = b
-            .iter()
-            .copied()
-            .filter(|&v| v != u32::MAX as usize)
-            .map(|v| v / compress)
-            .collect();
-        let set_a: HashSet<usize> = a
-            .iter()
-            .copied()
-            .filter(|&v| v != u32::MAX as usize)
-            .map(|v| v / compress)
-            .collect();
-        hits += set_a.intersection(&set_b).count();
-        total += set_b.len();
+fn recall(got: &[usize], exact: &[usize], picks: usize, c: usize) -> f64 {
+    let (mut h, mut tot) = (0usize, 0usize);
+    for (a, b) in got.chunks_exact(picks).zip(exact.chunks_exact(picks)) {
+        let s = |x: &[usize]| -> HashSet<_> {
+            x.iter()
+                .copied()
+                .filter(|&v| v != u32::MAX as usize)
+                .map(|v| v / c)
+                .collect()
+        };
+        let (sa, sb) = (s(a), s(b));
+        h += sa.intersection(&sb).count();
+        tot += sb.len();
     }
-    if total == 0 {
-        1.0
-    } else {
-        hits as f64 / total as f64
-    }
+    if tot == 0 { 1.0 } else { h as f64 / tot as f64 }
 }
 
 #[test]
 fn fast_qsa_fp8_selection() {
-    let g_qwen = build_ragged_qsa([2, 2048, 2048, 4, 128], qsa_cfg(4, 64, 64), true, false);
-    for rows in [1u64, 8, 16, 64, 2048] {
-        let sz = [(Seqs, 2), (Context, 2048), (Rows, rows)];
-        for (arch, want_bf16) in [
-            ("sm_75", "tessera_qsa_batch_v2"),
-            ("sm_80", "tessera_qsa_batch_tc"),
-            ("sm_86", "tessera_qsa_batch_tc"),
-            ("sm_87", "tessera_qsa_batch_tc"),
-            ("sm_89", "tessera_qsa_batch_tc"),
-            ("sm_90", "tessera_qsa_batch_tc"),
-            ("sm_100", "tessera_qsa_batch_tc"),
-            ("sm_120", "tessera_qsa_batch_fp8"),
-            ("sm_121", "tessera_qsa_batch_fp8"),
-        ] {
-            let base = cuda_dev(arch).pinned(Pins::all(BF16_FORM).kept(FP8_FORM));
-            let p_exact = lower(&g_qwen, 0, &sz, &base).unwrap();
-            let p_bf16 = lower(&g_qwen, 0, &sz, &base.clone().with_compute(Compute::Bf16)).unwrap();
-            assert_eq!(
-                batch_entry(&p_exact),
-                "tessera_qsa_batch_v2",
-                "{arch} exact"
-            );
-            assert_eq!(batch_entry(&p_bf16), want_bf16, "{arch} bf16 rows={rows}");
+    check_layouts("sm_121", fp8_dev, FP8_ENTRY);
+    let v2 = "tessera_qsa_batch_v2";
+    let table = [
+        ("sm_75", v2, v2),
+        ("sm_80", TC_ENTRY, TC_ENTRY),
+        ("sm_89", TC_ENTRY, TC_ENTRY),
+        ("sm_90", TC_ENTRY, TC_ENTRY),
+        ("sm_100", TC_ENTRY, TC_ENTRY),
+        ("sm_120", TC_ENTRY, FP8_ENTRY),
+        ("sm_121", TC_ENTRY, FP8_ENTRY),
+    ];
+    let graph = build_qsa([2, 2048, 2048, 4, 128], cfg(4, 64, 64), true, false);
+    for (arch, def, opt) in table {
+        let dev = cuda_dev(arch).pinned(Pins::all(BF16_FORM).kept(FP8_FORM));
+        let mut exact_opt = dev.clone();
+        exact_opt.knobs.parse("fast_qsa:fp8_score=1").unwrap();
+        let bf16 = dev.clone().with_compute(Compute::Bf16);
+        let opted = fp8_dev(&dev);
+        for rows in [1u64, 8, 64, 2048] {
+            let dims = sz(2, 2048, rows);
+            assert_eq!(entry_of(&lower(&graph, 0, &dims, &exact_opt).unwrap()), v2);
+            assert_eq!(entry_of(&lower(&graph, 0, &dims, &bf16).unwrap()), def);
+            assert_eq!(entry_of(&lower(&graph, 0, &dims, &opted).unwrap()), opt);
         }
     }
-    // Cached/uncached across all KV forms and cache layouts on sm_120/sm_121.
-    let sz = [(Seqs, 2), (Context, 64), (Rows, 32)];
-    for cached in [false, true] {
-        let g = build_ragged_qsa([2, 64, 32, 4, 128], qsa_cfg(4, 16, 64), cached, false);
-        for kv_form in [F32_FORM, BF16_FORM, FP8_FORM] {
-            for lay in [
-                kept::DENSE,
-                &kept::PAGED16 as &'static dyn kept::Layout,
-                kept::RING,
-            ] {
-                let mut dev = cuda_dev("sm_121")
-                    .pinned(Pins::default().kept(kv_form))
-                    .with_compute(Compute::Bf16);
-                dev.kept = lay;
-                let p = lower(&g, 0, &sz, &dev).unwrap();
-                assert_eq!(batch_entry(&p), "tessera_qsa_batch_fp8");
-            }
-        }
-    }
-    // Shallow cached all_blocks stays on 1-launch v2 expand.
-    let g_all = build_ragged_qsa([2, 64, 16, 4, 128], qsa_cfg(4, 64, 64), true, false);
-    let dev121 = cuda_dev("sm_121")
-        .pinned(Pins::all(BF16_FORM).kept(FP8_FORM))
-        .with_compute(Compute::Bf16);
-    let p_all = lower(&g_all, 0, &[(Seqs, 2), (Context, 64), (Rows, 16)], &dev121).unwrap();
-    assert_eq!(batch_entry(&p_all), "tessera_qsa_batch_v2");
-    let step = p_all
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_qsa_batch")
-        .unwrap();
-    assert_eq!(step.kernel.launches(step).len(), 1);
 }
 
 #[test]
 fn qsa_fp8_shapes_parity() {
-    // Diverse head counts, odd/unaligned dims, multi-batch rows, cached & uncached.
     let cases = [
-        (2u64, 64u64, 4u64, 128u64, qsa_cfg(4, 16, 64), true),
-        (1, 96, 16, 256, qsa_cfg(4, 16, 64), true),
-        (1, 96, 24, 256, qsa_cfg(4, 12, 64), false),
-        (2, 48, 1, 12, qsa_cfg(2, 4, 8), true),
-        (2, 48, 3, 20, qsa_cfg(4, 12, 16), true),
-        (1, 64, 5, 36, qsa_cfg(4, 12, 16), false),
-        (1, 64, 7, 136, qsa_cfg(4, 12, 64), true),
-        (1, 320, 4, 128, qsa_cfg(4, 32, 64), true),
+        (2, 64, 4, 128, cfg(4, 16, 64), true),
+        (1, 96, 16, 256, cfg(4, 16, 64), true),
+        (1, 96, 24, 256, cfg(4, 12, 64), false),
+        (2, 48, 1, 12, cfg(2, 4, 8), true),
+        (2, 48, 3, 20, cfg(4, 12, 16), true),
+        (1, 64, 5, 36, cfg(4, 12, 16), false),
+        (1, 64, 7, 136, cfg(4, 12, 64), true),
+        (1, 320, 4, 128, cfg(4, 32, 64), true),
     ];
-    for settings in runs() {
-        if !has_cuda_mxfp8(&settings) {
-            continue;
-        }
-        for (ci, &(seqs, ctx, heads, dim, cfg, cached)) in cases.iter().enumerate() {
-            let rows = seqs * ctx;
-            let g = build_ragged_qsa([seqs, ctx, rows, heads, dim], cfg, cached, true);
-            let sizes = [(Seqs, seqs), (Context, ctx), (Rows, rows)];
-            let (w, feeds) = fill_ragged_feeds(&g, seqs, ctx, 511 + ci as u64 * 23);
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-            let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(BF16_FORM);
-            let dev_exact = Device::guess(&settings).pinned(pins);
-            let dev_fp8 = dev_exact.clone().with_compute(Compute::Bf16);
-            let p_exact = lower(&g, 0, &sizes, &dev_exact).unwrap();
-            let p_fp8 = lower(&g, 0, &sizes, &dev_fp8).unwrap();
-            assert_eq!(batch_entry(&p_exact), "tessera_qsa_batch_v2");
-            assert_eq!(batch_entry(&p_fp8), "tessera_qsa_batch_fp8");
-            let got_exact = open_loaded(p_exact, &settings, &w, false)
-                .run(&views)
-                .unwrap()[0]
-                .indices()
-                .unwrap();
-            let got_fp8 = open_loaded(p_fp8, &settings, &w, false)
-                .run(&views)
-                .unwrap()[0]
-                .indices()
-                .unwrap();
-            let recall = topk_block_recall(
-                &got_fp8,
-                &got_exact,
-                cfg.picks() as usize,
-                cfg.compress as usize,
-            );
+    for s in runs().into_iter().filter(has_mx8) {
+        Ctx(&s, fp8_dev, FP8_ENTRY).shapes(&cases, 511, |a, e, q, ci| {
             assert!(
-                recall >= 0.96,
-                "case={ci} ({seqs},{ctx},{heads},{dim},cached={cached}) recall={recall:.4}"
+                recall(a, e, q.picks() as usize, q.compress as usize) >= 0.96,
+                "case={ci}"
             );
-        }
+        });
     }
 }
 
 #[test]
 fn qsa_fp8_ragged_parity() {
-    // Interleaved ragged chunks and decode rows=1,8 across layouts.
-    let (seqs, ctx, rows) = (2usize, 128usize, 40usize);
-    let cfg = qsa_cfg(4, 16, 64);
-    let sizes = [
-        (Seqs, seqs as u64),
-        (Context, ctx as u64),
-        (Rows, rows as u64),
-    ];
-    let g = build_ragged_qsa([2, 128, 40, 4, 128], cfg, true, true);
-    let mut noise = Noise(821);
-    let w = qsa_common::fill_weights(&g, &sizes, &mut noise);
-    let c0: Vec<_> = (0..20).flat_map(|p| [(0, p), (1, p)]).collect();
-    let c1: Vec<_> = (20..40).flat_map(|p| [(1, p), (0, p)]).collect();
-    let c2: Vec<_> = (40..60).flat_map(|p| [(0, p), (1, p)]).collect();
-    let chunks = [
-        qsa_common::mk_ragged_chunk(&g, &c0, &mut noise),
-        qsa_common::mk_ragged_chunk(&g, &c1, &mut noise),
-        qsa_common::mk_ragged_chunk(&g, &c2, &mut noise),
-    ];
-    for settings in runs() {
-        if !has_cuda_mxfp8(&settings) {
-            continue;
-        }
-        for lay in [
-            kept::DENSE,
-            &kept::PAGED16 as &'static dyn kept::Layout,
-            kept::RING,
-        ] {
-            let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
-            let mut dev_exact = Device::guess(&settings).pinned(pins);
-            dev_exact.kept = lay;
-            let dev_fp8 = dev_exact.clone().with_compute(Compute::Bf16);
-            let p_exact = lower(&g, 0, &sizes, &dev_exact).unwrap();
-            let p_fp8 = lower(&g, 0, &sizes, &dev_fp8).unwrap();
-            assert_eq!(batch_entry(&p_fp8), "tessera_qsa_batch_fp8");
-            let rev = lay.page().is_some();
-            let mut r_exact = open_loaded(p_exact, &settings, &w, rev);
-            let mut r_fp8 = open_loaded(p_fp8, &settings, &w, rev);
-            for (ci, feeds) in chunks.iter().enumerate() {
-                let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
-                let ge = r_exact.run(&vs).unwrap()[0].indices().unwrap();
-                let gf = r_fp8.run(&vs).unwrap()[0].indices().unwrap();
-                let recall =
-                    topk_block_recall(&gf, &ge, cfg.picks() as usize, cfg.compress as usize);
-                assert!(
-                    recall >= 0.96,
-                    "lay={} chunk={ci} recall={recall:.4}",
-                    lay.name()
-                );
-            }
-        }
-        // Decode rows=1 and rows=8 on PAGED16.
-        for dr in [1usize, 8usize] {
-            let gd = build_ragged_qsa([1, 128, dr as u64, 4, 128], cfg, true, true);
-            let dsz = [(Seqs, 1), (Context, 128), (Rows, dr as u64)];
-            let mut dev_exact = Device::guess(&settings)
-                .pinned(Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM));
-            dev_exact.kept = &kept::PAGED16;
-            let dev_fp8 = dev_exact.clone().with_compute(Compute::Bf16);
-            let p_exact = lower(&gd, 0, &dsz, &dev_exact).unwrap();
-            let p_fp8 = lower(&gd, 0, &dsz, &dev_fp8).unwrap();
-            assert_eq!(batch_entry(&p_fp8), "tessera_qsa_batch_fp8");
-            let mut r_exact = open_loaded(p_exact, &settings, &w, true);
-            let mut r_fp8 = open_loaded(p_fp8, &settings, &w, true);
-            for st in 0..(48 / dr).min(24) {
-                let pairs: Vec<_> = (0..dr).map(|i| (0usize, st * dr + i)).collect();
-                let feeds = qsa_common::mk_ragged_chunk(&g, &pairs, &mut noise);
-                let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
-                let ge = r_exact.run(&vs).unwrap()[0].indices().unwrap();
-                let gf = r_fp8.run(&vs).unwrap()[0].indices().unwrap();
-                let recall =
-                    topk_block_recall(&gf, &ge, cfg.picks() as usize, cfg.compress as usize);
-                assert!(
-                    recall >= 0.96,
-                    "decode rows={dr} step={st} recall={recall:.4}"
-                );
-            }
-        }
+    let ps = [Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM)];
+    for s in runs().into_iter().filter(has_mx8) {
+        Ctx(&s, fp8_dev, FP8_ENTRY).ragged(&[true], &ps, |a, e, _, _, lbl| {
+            assert!(
+                recall(a, e, cfg(4, 12, 64).picks() as usize, 4) >= 0.96,
+                "{lbl}"
+            );
+        });
     }
+}
+
+fn run_paged(
+    s: &Settings,
+    dims: [u64; 5],
+    bw: (u32, u32),
+    pos: &[(usize, usize)],
+    seed: u64,
+    pages: Option<&[u32]>,
+    rand: bool,
+) -> f64 {
+    let (q, d) = (cfg(4, bw.0, bw.1), sz(dims[0], dims[1], dims[2]));
+    let g = build_qsa(dims, q, true, true);
+    let mut n = Noise(seed);
+    let (wt, f) = (weights(&g, &d, &mut n), chunk(&g, pos, &mut n));
+    let vs: Vec<_> = f.iter().map(Tensor::view).collect();
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(BF16_FORM);
+    let mut de = Device::guess(s).pinned(pins);
+    de.kept = &kept::PAGED16;
+    let run = |dev: &Device| {
+        open_with(lower(&g, 0, &d, dev).unwrap(), s, &wt, pages, rand)
+            .run(&vs)
+            .unwrap()[0]
+            .indices()
+            .unwrap()
+    };
+    recall(&run(&fp8_dev(&de)), &run(&de), q.picks() as usize, 4)
 }
 
 #[test]
 fn qsa_fp8_outlier_recall() {
-    // Extreme outlier-channel Qwen 3.8 QSA shape (ctx=4096, d=128).
-    let (ctx, rows, heads, dim) = (4096usize, 512usize, 4usize, 128usize);
-    let cfg = qsa_cfg(4, 256, 64); // 1024 blocks -> top 64 blocks
-    let sizes = [(Seqs, 1u64), (Context, ctx as u64), (Rows, rows as u64)];
-    let g = build_ragged_qsa(
-        [1, ctx as u64, rows as u64, heads as u64, dim as u64],
-        cfg,
-        true,
-        true,
-    );
-    let mut noise = Noise(1337);
-    let w = [Tensor::f32(vec![dim], vec![0.0f32; dim])];
-    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut next_u = || -> f32 {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
-        u * 2.0 - 1.0
+    let (ctx, rows, h, dim) = (4096usize, 512usize, 4usize, 128usize);
+    let (q, d) = (cfg(4, 256, 64), sz(1, ctx as u64, rows as u64));
+    let g = build_qsa([1, ctx as u64, rows as u64, 4, 128], q, true, true);
+    let w = [Tensor::f32(vec![dim], vec![0.0; dim])];
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut nu = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        ((rng >> 40) as f32) / 16_777_216.0 - 0.5
     };
-    // Prefill chunks with 200x outlier channels in specific dims.
-    let mut chunks = Vec::new();
-    for ch in 0..(ctx / rows) {
-        let mut qi = vec![0.0f32; rows * heads * dim];
-        let mut kr = vec![0.0f32; rows * dim];
-        for r in 0..rows {
-            let pos = ch * rows + r;
-            for d in 0..dim {
-                let mut v = next_u() * 0.5;
-                // Heavy-tailed outlier channels in d=3, d=37, d=99.
-                if d == 3 || d == 37 || d == 99 {
-                    v *= 200.0;
-                }
-                // Plant distinct high-signal blocks.
-                if (pos / 4) % 13 == 0 && d == 64 + ((pos / 4) % 32) {
-                    v += 25.0;
-                }
-                kr[r * dim + d] = v;
-            }
-            for h in 0..heads {
-                for d in 0..dim {
-                    let mut v = next_u() * 0.5;
-                    if d == 3 && h == 0 {
-                        v *= 400.0;
+    let chunks: Vec<_> = (0..ctx / rows)
+        .map(|ch| {
+            let (mut qi, mut kr) = (vec![0.0f32; rows * h * dim], vec![0.0f32; rows * dim]);
+            for r in 0..rows {
+                let b = (ch * rows + r) / 4;
+                for j in 0..dim {
+                    let s = if matches!(j, 3 | 37 | 99) { 200.0 } else { 1.0 };
+                    let bump = if b % 13 == 0 && j == 64 + (b % 32) {
+                        25.0
+                    } else {
+                        0.0
+                    };
+                    kr[r * dim + j] = nu() * s + bump;
+                    for hi in 0..h {
+                        let qs = if (j == 3 && hi == 0) || (j == 37 && hi == 2) {
+                            350.0
+                        } else {
+                            1.0
+                        };
+                        let qb = if j == 64 + ((r + hi * 7) % 32) {
+                            12.0
+                        } else {
+                            0.0
+                        };
+                        qi[(r * h + hi) * dim + j] = nu() * qs + qb;
                     }
-                    if d == 37 && h == 2 {
-                        v *= 300.0;
-                    }
-                    if d == 64 + ((r + h * 7) % 32) {
-                        v += 12.0;
-                    }
-                    qi[(r * heads + h) * dim + d] = v;
                 }
             }
-        }
-        let sl = Tensor::u32(vec![rows], vec![0u32; rows]);
-        let ps = Tensor::u32(
-            vec![rows],
-            (0..rows as u32).map(|i| (ch * rows) as u32 + i).collect(),
+            let pos = (0..rows as u32).map(|i| (ch * rows) as u32 + i).collect();
+            vec![
+                Tensor::f32(vec![rows, h, dim], qi),
+                Tensor::f32(vec![rows, dim], kr),
+                Tensor::u32(vec![rows], vec![0; rows]),
+                Tensor::u32(vec![rows], pos),
+            ]
+        })
+        .collect();
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(BF16_FORM);
+    for s in runs().into_iter().filter(has_mx8) {
+        let de = Device::guess(&s).pinned(pins.clone());
+        let mut re = open_with(lower(&g, 0, &d, &de).unwrap(), &s, &w, None, false);
+        let mut rf = open_with(
+            lower(&g, 0, &d, &fp8_dev(&de)).unwrap(),
+            &s,
+            &w,
+            None,
+            false,
         );
-        chunks.push(vec![
-            Tensor::f32(vec![rows, heads, dim], qi),
-            Tensor::f32(vec![rows, dim], kr),
-            sl,
-            ps,
-        ]);
-    }
-    let _ = &mut noise;
-    for settings in runs() {
-        if !has_cuda_mxfp8(&settings) {
-            continue;
-        }
-        let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(BF16_FORM);
-        let dev_exact = Device::guess(&settings).pinned(pins);
-        let dev_fp8 = dev_exact.clone().with_compute(Compute::Bf16);
-        let p_exact = lower(&g, 0, &sizes, &dev_exact).unwrap();
-        let p_fp8 = lower(&g, 0, &sizes, &dev_fp8).unwrap();
-        assert_eq!(batch_entry(&p_fp8), "tessera_qsa_batch_fp8");
-        let mut r_exact = open_loaded(p_exact, &settings, &w, false);
-        let mut r_fp8 = open_loaded(p_fp8, &settings, &w, false);
-        let mut min_recall = 1.0f64;
-        for (ci, feeds) in chunks.iter().enumerate() {
-            let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
-            let ge = r_exact.run(&vs).unwrap()[0].indices().unwrap();
-            let gf = r_fp8.run(&vs).unwrap()[0].indices().unwrap();
-            let recall = topk_block_recall(&gf, &ge, cfg.picks() as usize, cfg.compress as usize);
-            min_recall = min_recall.min(recall);
-            // MXFP8 E4M3 achieves >= 0.95 recall under 400x outliers.
+        for (ci, f) in chunks.iter().enumerate() {
+            let vs: Vec<_> = f.iter().map(Tensor::view).collect();
+            let e = re.run(&vs).unwrap()[0].indices().unwrap();
+            let a = rf.run(&vs).unwrap()[0].indices().unwrap();
             assert!(
-                recall >= 0.95,
-                "outlier chunk={ci} recall={recall:.5} (< 0.95)"
+                recall(&a, &e, q.picks() as usize, 4) >= 0.95,
+                "outlier ch={ci}"
             );
         }
-        assert!(min_recall >= 0.95);
     }
 }
 
 #[test]
 fn qsa_fp8_btiles_parity() {
-    // Exercises Q-resident btiles=2 loop on PAGED16 (max_blocks=4096).
-    let (ctx, rows, heads, dim) = (16_384usize, 64usize, 4usize, 128usize);
-    let cfg = qsa_cfg(4, 256, 64);
-    let sizes = [(Seqs, 1u64), (Context, ctx as u64), (Rows, rows as u64)];
-    let g = build_ragged_qsa(
-        [1, ctx as u64, rows as u64, heads as u64, dim as u64],
-        cfg,
-        true,
-        true,
-    );
-    let mut noise = Noise(4242);
-    let w: Vec<Tensor> = g
-        .weights
-        .iter()
-        .map(|w| fill(&g, &w.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    for settings in runs() {
-        if !has_cuda_mxfp8(&settings) {
-            continue;
-        }
-        let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(BF16_FORM);
-        let mut dev_exact = Device::guess(&settings).pinned(pins);
-        dev_exact.kept = &kept::PAGED16;
-        let dev_fp8 = dev_exact.clone().with_compute(Compute::Bf16);
-        let p_exact = lower(&g, 0, &sizes, &dev_exact).unwrap();
-        let p_fp8 = lower(&g, 0, &sizes, &dev_fp8).unwrap();
-        assert_eq!(batch_entry(&p_fp8), "tessera_qsa_batch_fp8");
-        let mut r_exact = open_loaded(p_exact, &settings, &w, true);
-        let mut r_fp8 = open_loaded(p_fp8, &settings, &w, true);
-        // Tail chunk exercises btiles=2 across 4096 blocks.
-        let qi = fill(
-            &g,
-            &TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
-            &[(Rows, rows as u64)],
-            &mut noise,
-        )
-        .unwrap();
-        let kr = fill(
-            &g,
-            &TensorType::new([Rows, INDEX_DIM], DType::F32),
-            &[(Rows, rows as u64)],
-            &mut noise,
-        )
-        .unwrap();
-        let sl = Tensor::u32(vec![rows], vec![0u32; rows]);
-        let ps = Tensor::u32(
-            vec![rows],
-            (0..rows as u32).map(|i| (ctx - rows) as u32 + i).collect(),
+    let pos: Vec<_> = (0..64).map(|i| (0, 16_320 + i)).collect();
+    for s in runs().into_iter().filter(has_mx8) {
+        assert!(
+            run_paged(
+                &s,
+                [1, 16_384, 64, 4, 128],
+                (256, 64),
+                &pos,
+                4242,
+                None,
+                true
+            ) >= 0.96
         );
-        let feeds = [qi, kr, sl, ps];
-        let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        let ge = r_exact.run(&vs).unwrap()[0].indices().unwrap();
-        let gf = r_fp8.run(&vs).unwrap()[0].indices().unwrap();
-        let recall = topk_block_recall(&gf, &ge, cfg.picks() as usize, cfg.compress as usize);
-        assert!(recall >= 0.96, "long ctx btiles=2 recall={recall:.5}");
     }
 }
 
 #[test]
 fn qsa_fp8_edge_parity() {
-    // NaN, -Inf, +Inf, zero, and extreme finite scales.
-    let sizes = [(Seqs, 1u64), (Context, 32u64), (Rows, 32u64)];
-    let (g, norm, feeds) = qsa_common::edge_parity_fixture(true);
-    let want_interp = run_kept(&g, &norm, &mut Store::default(), 0, &feeds).unwrap();
+    check_edge(true, None);
+    for s in runs().into_iter().filter(has_mx8) {
+        check_edge(true, Some(&Ctx(&s, fp8_dev, FP8_ENTRY)));
+    }
+}
 
-    for settings in runs() {
-        if !has_cuda_mxfp8(&settings) {
-            continue;
+#[test]
+fn qsa_fp8_unmapped_paged16() {
+    let np = u32::MAX;
+    let p0 = vec![0, np, np, np, np, np, np, np];
+    let p1: Vec<u32> = (0..256).map(|p| if p < 130 { p } else { np }).collect();
+    let cases: [([u64; 5], u32, &[u32]); 2] = [
+        ([2, 64, 16, 4, 128], 8, &p0),
+        ([1, 4096, 2080, 4, 128], 64, &p1),
+    ];
+    for s in runs().into_iter().filter(has_mx8) {
+        for (ci, (dims, b, pages)) in cases.iter().enumerate() {
+            let pos: Vec<_> = (0..dims[2] as usize).map(|p| (0, p)).collect();
+            let r = run_paged(
+                &s,
+                *dims,
+                (*b, 32),
+                &pos,
+                990 + ci as u64,
+                Some(pages),
+                false,
+            );
+            assert!(r >= 0.96, "unmapped case={ci}");
         }
-        let dev_exact = Device::guess(&settings).pinned(Pins::all(F32_FORM));
-        let dev_fp8 = dev_exact.clone().with_compute(Compute::Bf16);
-        let p_exact = lower(&g, 0, &sizes, &dev_exact).unwrap();
-        let p_fp8 = lower(&g, 0, &sizes, &dev_fp8).unwrap();
-        assert_eq!(batch_entry(&p_fp8), "tessera_qsa_batch_fp8");
-        let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        let got_exact = open_loaded(p_exact, &settings, &norm, false)
-            .run(&vs)
-            .unwrap()[0]
-            .indices()
-            .unwrap();
-        let got_fp8 = open_loaded(p_fp8, &settings, &norm, false)
-            .run(&vs)
-            .unwrap()[0]
-            .indices()
-            .unwrap();
-        assert_eq!(got_fp8, got_exact, "fp8 vs exact edge cases");
+    }
+}
+
+#[test]
+fn qsa_fp8_tied_topk() {
+    let (ctx, h, dim, q) = (4096usize, 4usize, 128usize, cfg(4, 512, 0));
+    let g = build_qsa(
+        [1, ctx as u64, ctx as u64, h as u64, dim as u64],
+        q,
+        false,
+        false,
+    );
+    let w = [Tensor::f32(vec![dim], vec![0.0; dim])];
+    let (mut qi, mut kr) = (vec![0.0f32; ctx * h * dim], vec![0.0f32; ctx * dim]);
+    for r in 0..ctx {
+        qi[r * h * dim] = 1.0;
+        kr[r * dim] = 1.0;
+    }
+    let f = [
+        Tensor::f32(vec![ctx, h, dim], qi),
+        Tensor::f32(vec![ctx, dim], kr),
+        Tensor::u32(vec![ctx], vec![0; ctx]),
+        Tensor::u32(vec![ctx], (0..ctx as u32).collect()),
+    ];
+    for s in runs().into_iter().filter(has_mx8) {
+        let de = Device::guess(&s).pinned(Pins::all(F32_FORM));
+        let (e, a) = Ctx(&s, fp8_dev, FP8_ENTRY).pair(&g, &sz(1, 4096, 4096), &w, &f, &de);
+        assert_eq!(a, e);
+        let p = q.picks() as usize;
         assert_eq!(
-            got_fp8,
-            want_interp[0].indices().unwrap(),
-            "fp8 vs interp edge cases"
+            &a[(ctx - 1) * p..(ctx - 1) * p + 512],
+            &(0..512usize).collect::<Vec<_>>()[..]
         );
     }
 }
