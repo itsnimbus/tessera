@@ -5,6 +5,9 @@ mod attn_res;
 mod bounds_test;
 mod gate_down;
 mod gate_mm;
+#[cfg(test)]
+mod gdn_bounds_test;
+mod gdn_gates;
 mod norm_gate;
 mod route;
 mod shared_mlp;
