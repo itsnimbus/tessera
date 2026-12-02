@@ -2002,6 +2002,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kv",
  "tessera-lower",
  "tessera-run",
  "tessera-run-device",

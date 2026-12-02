@@ -21,13 +21,23 @@ const GRP_MAX_ROWS: usize = 33;
 const LONG_VERIFY_SEEN: usize = 512;
 const TC_BK: usize = 32;
 const TC_VERIFY_SMEM: usize = 24_704;
+const TC_THREADS_256: usize = 384;
+const TC_VERIFY_SMEM_256: usize = 45_312;
 
 fn tc_verify_ok(m: &RaggedMeta) -> bool {
-    m.width == 128 && m.kv_form.name() == "fp8" && m.heads / m.kv_heads <= 32
+    !m.x_bf16
+        && !m.y_bf16
+        && matches!(m.width, 128 | 256)
+        && m.kv_form.name() == "fp8"
+        && m.heads / m.kv_heads <= 32
 }
 
-fn tc_row_step(gqa: usize) -> usize {
-    (32 / gqa.next_power_of_two()).clamp(1, 8)
+fn tc_row_step(width: usize, gqa: usize) -> usize {
+    if width == 256 {
+        (96 / gqa.max(1)).clamp(1, 16)
+    } else {
+        (32 / gqa.next_power_of_two()).clamp(1, 8)
+    }
 }
 
 /// Key rows per ROCm WMMA tile at head `width`.
@@ -63,7 +73,7 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
 
 tessera_lower::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
-    splits, knob 1..=32, dynamic;
+    splits, knob 1..=64, dynamic;
 }
 
 tessera_lower::knob_table! {
@@ -121,9 +131,15 @@ pub(crate) fn kept_mode(
     }
 }
 
-fn pick_splits(rows: usize, kv_heads: usize, seen: usize, cuda: bool) -> usize {
+fn pick_splits(rows: usize, kv_heads: usize, seen: usize, cuda: bool, tc256: bool) -> usize {
     if seen < 256 {
         return 1;
+    }
+    if tc256 {
+        let groups = (rows * kv_heads).max(1);
+        let goal = if seen >= 4096 { 96usize } else { 48usize };
+        let cap = (seen / 128).clamp(1, 48);
+        return goal.div_ceil(groups).clamp(1, cap);
     }
     let goal = match (cuda, seen >= 2048) {
         (true, true) => 192usize,
@@ -150,6 +166,7 @@ pub(crate) struct RaggedMeta {
     pub rel_win: usize,
     pub rel_mode: u32,
     pub kept: &'static dyn Layout,
+    pub sparse: bool,
     pub kv_form: &'static dyn Stored,
     pub x_bf16: bool,
     pub y_bf16: bool,
@@ -191,9 +208,7 @@ impl RaggedMeta {
     /// Buffer arguments `0..10` including optional page table and output.
     pub(crate) fn buffer_args(&self, step: &Step) -> Vec<Arg> {
         let page_table = step
-            .kept(self.kept)
-            .into_iter()
-            .next()
+            .kept_for(self.kept, !self.sparse)
             .unwrap_or_else(|| step.read(3));
         vec![
             step.read(0),
@@ -278,7 +293,7 @@ pub(crate) fn parse_ragged_io(
     if k_form.name() != v_form.name() {
         return Some(Err("mismatched k/v forms".into()));
     }
-    let (kept, context): (&'static dyn Layout, usize) =
+    let (kept, context, sparse): (&'static dyn Layout, usize, bool) =
         match (&tree.node(k).term, &tree.node(v).term) {
             (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
                 let Some((_, layout, ctx)) = tree.kept_layout(*ki) else {
@@ -290,12 +305,16 @@ pub(crate) fn parse_ragged_io(
                 if vlayout != layout || vctx != ctx {
                     return Some(Err("mismatched k/v kept layout".into()));
                 }
-                (layout, ctx)
+                let ks = tree.is_sparse_kept(*ki);
+                if ks != tree.is_sparse_kept(*vi) {
+                    return Some(Err("mismatched k/v sparse pool".into()));
+                }
+                (layout, ctx, ks)
             }
             (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => {
                 return Some(Err("mixed kept and plain k/v".into()));
             }
-            _ => (&Dense, most),
+            _ => (&Dense, most, false),
         };
     if kept_mode(kept, context).is_none() {
         return Some(Err(format!("unsupported kept layout {}", kept.name())));
@@ -327,6 +346,7 @@ pub(crate) fn parse_ragged_io(
         rel_win,
         rel_mode,
         kept,
+        sparse,
         kv_form: k_form,
         x_bf16,
         y_bf16,
@@ -358,15 +378,17 @@ impl DecodeSpec {
             Path::Single => rows,
             Path::Verify => rows.div_ceil(WARPS),
             Path::Grouped => rows.div_ceil(GRP_BR),
-            Path::VerifyTc => rows.div_ceil(tc_row_step(self.m.heads / self.m.kv_heads)),
+            Path::VerifyTc => {
+                rows.div_ceil(tc_row_step(self.m.width, self.m.heads / self.m.kv_heads))
+            }
         }
     }
 
     fn threads(&self) -> usize {
-        if self.path == Path::Grouped {
-            GRP_THREADS
-        } else {
-            THREADS
+        match self.path {
+            Path::Grouped => GRP_THREADS,
+            Path::VerifyTc if self.m.width == 256 => TC_THREADS_256,
+            _ => THREADS,
         }
     }
 
@@ -380,6 +402,7 @@ impl DecodeSpec {
                 let stage = (2 * bk * (w + 8)).max(2 * w * bk).max(2 * 16 * bk * 4);
                 2 * GRP_BQ * (w + 8) + stage
             }
+            Path::VerifyTc if w == 256 => TC_VERIFY_SMEM_256,
             Path::VerifyTc => TC_VERIFY_SMEM,
         }
     }
@@ -495,13 +518,19 @@ fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
         Path::Single | Path::Verify => WARPS,
     };
     let q_bytes = (4 * rows * m.heads * m.width) as f64;
-    let kv_bytes = (2 * m.kv_form.bytes(rblocks * seen * m.kv_heads * m.width)) as f64;
+    let gqa = m.heads / m.kv_heads;
+    let kv_passes = match s.path {
+        Path::Single | Path::Verify => gqa.div_ceil(if m.width == 256 { 2 } else { 4 }),
+        Path::Grouped | Path::VerifyTc => 1,
+    };
+    let kv_bytes = (2 * m
+        .kv_form
+        .bytes(rblocks * kv_passes * seen * m.kv_heads * m.width)) as f64;
     let out_stride = if s.splits == 1 {
         m.width
     } else {
         s.splits * (m.width + 2)
     };
-    let gqa = m.heads / m.kv_heads;
     let per_group_rows = rows.div_ceil(rblocks);
     let qk_pv_ops = (4 * per_group_rows * gqa * m.width * span) as f64 / s.threads() as f64;
     let mut load = Load {
@@ -571,7 +600,11 @@ fn sunk_launches(k: &DecodeSunk, step: &Step) -> Vec<Launch> {
     let s = &k.0;
     let m = &s.m;
     let sink = if s.splits > 1 { 0 } else { m.sink_mode };
-    let args = sunk_args(m, step, Some(s.splits), sink);
+    let mut args = sunk_args(m, step, Some(s.splits), sink);
+    if s.path == Path::VerifyTc {
+        args.push(Arg::KeptHost(step.reads[1]));
+        args.push(Arg::KeptHost(step.reads[2]));
+    }
     let shape = Shape::Grid {
         across: s.row_groups(m.rows.most()) * m.kv_heads * s.splits,
         down: 1,
@@ -618,7 +651,8 @@ fn build_decode_drafts(
         path,
     };
     let rblocks = spec.row_groups(rows_n);
-    let fallback = || pick_splits(rblocks, m.kv_heads, m.seen(), cuda);
+    let tc256 = cuda && path == Path::VerifyTc && m.width == 256;
+    let fallback = || pick_splits(rblocks, m.kv_heads, m.seen(), cuda, tc256);
     spec.splits = if cuda {
         CudaTune::of(&tree.knobs).splits(fallback)
     } else {
@@ -688,20 +722,26 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
     }
     let rows_n = m.rows.most();
     let max_rows = decode_row_cap(&m, true, true);
-    if rows_n <= 1 || rows_n >= max_rows {
-        return Some(Err(format!("rows {rows_n} outside 2..{max_rows}")));
+    let min_rows = if m.width == 256 { 1 } else { 2 };
+    if rows_n < min_rows || rows_n >= max_rows {
+        return Some(Err(format!("rows {rows_n} outside {min_rows}..{max_rows}")));
     }
     if !tc_verify_ok(&m) {
-        return Some(Err("requires D=128 fp8 with gqa <= 32".into()));
+        return Some(Err("requires D=128 or D=256 fp8 with gqa <= 32".into()));
     }
     if uses_fast_gqa(&m) {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
+    let entry = if m.width == 256 {
+        "cuda_dec_verify_tc_256_fp8"
+    } else {
+        "cuda_dec_verify_tc_128_fp8_v2"
+    };
     Some(Ok(build_decode_drafts(
         tree,
         m,
         reads,
-        "cuda_dec_verify_tc_128_fp8",
+        entry,
         true,
         Path::VerifyTc,
     )))

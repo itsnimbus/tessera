@@ -1,4 +1,4 @@
-// CUDA tensor-core split-K verify attention for D=128 FP8.
+// CUDA tensor-core split-K verify attention for D=128/256 FP8.
 
 #include <tessera/1/core>
 #include "decode.cuh"
@@ -52,28 +52,149 @@ struct alignas(16) DecTcSmem {
     u32 to[8u];
 };
 
-TESSERA_FN void dec_tc_stage_tile(
-    DecTcSmem& sm, u32 buf, const DecArgs& a, u32 slot, u32 kvh, u32 t_base, u32 k_end, u32 tid) {
-    u32 col16 = tid & 7u;
-    u32 base_r = tid >> 3u;
-    u32 leader = (tid & 31u) & ~7u;
+struct alignas(16) DecTc256Smem {
+    u8 k[2u][32u][256u];
+    u8 v[2u][32u][256u];
+    float s[6u][16u][32u];
+    u32 slot[16u];
+    u32 pos[16u];
+    u32 from[16u];
+    u32 to[16u];
+};
+
+template <u32 D>
+struct DecTcCfg;
+
+template <>
+struct DecTcCfg<128u> {
+    using Smem = DecTcSmem;
+    static constexpr u32 KK = 4u;
+    static constexpr u32 DN = 8u;
+    static constexpr u32 MAX_R = 8u;
+    static constexpr u32 HALF_D = 64u;
+    static constexpr u32 COL_MASK = 7u;
+    static constexpr u32 COL_SHIFT = 3u;
+    static constexpr u32 ROW_STEP = 16u;
+    TESSERA_FN static u32 block_rows(u32 gqa) {
+        return (gqa <= 4u) ? 8u : (gqa <= 8u) ? 4u : (gqa <= 16u) ? 2u : 1u;
+    }
+};
+
+template <>
+struct DecTcCfg<256u> {
+    using Smem = DecTc256Smem;
+    static constexpr u32 KK = 8u;
+    static constexpr u32 DN = 16u;
+    static constexpr u32 MAX_R = 16u;
+    static constexpr u32 HALF_D = 128u;
+    static constexpr u32 COL_MASK = 15u;
+    static constexpr u32 COL_SHIFT = 4u;
+    static constexpr u32 ROW_STEP = 24u;
+    TESSERA_FN static u32 block_rows(u32 gqa) {
+        u32 r = 96u / gqa;
+        if (r < 1u) r = 1u;
+        if (r > 16u) r = 16u;
+        return r;
+    }
+};
+
+template <u32 D, typename Cfg>
+TESSERA_FN void dec_tc_stage(
+    typename Cfg::Smem& sm, u32 buf, const DecArgs& a, const u8* k_host, const u8* v_host,
+    u32 slot, u32 kvh, u32 t_base, u32 k_end, u32 tid) {
+    u32 col16 = tid & Cfg::COL_MASK;
+    u32 r0 = tid >> Cfg::COL_SHIFT;
+    u32 leader = (tid & 31u) & ~Cfg::COL_MASK;
     #pragma unroll
-    for (u32 st = 0u; st < 2u; st++) {
-        u32 kr = base_r + st * 16u;
+    for (u32 kr = r0; kr < 32u; kr += Cfg::ROW_STEP) {
         u32 tk = t_base + kr;
         bool valid = (tk < k_end);
         u32 kv_row = 0u;
+        u32 host_flag = 0u;
         if (col16 == 0u && valid) {
-            kv_row = dec_kept_row(
-                slot, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table);
+            bool is_host = false;
+            kv_row = dec_kept_row_tier(
+                slot, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table,
+                is_host);
+            host_flag = is_host ? 1u : 0u;
         }
         kv_row = __shfl_sync(0xffffffffu, kv_row, leader);
+        host_flag = __shfl_sync(0xffffffffu, host_flag, leader);
         u32 sc = (col16 ^ (kr & 7u)) << 4u;
-        u64 off = (u64(kv_row) * a.kv_heads + kvh) * 128ull + u64(col16 << 4u);
-        dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
-        dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
+        u64 off = (u64(kv_row) * a.kv_heads + kvh) * u64(D) + u64(col16 << 4u);
+        if (host_flag != 0u) {
+            *reinterpret_cast<uint4*>(&sm.k[buf][kr][sc]) =
+                *reinterpret_cast<const uint4*>(k_host + off);
+            *reinterpret_cast<uint4*>(&sm.v[buf][kr][sc]) =
+                *reinterpret_cast<const uint4*>(v_host + off);
+        } else {
+            dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
+            dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
+        }
     }
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+TESSERA_FN void dec_tc_store_s(float dst[16u][32u], u32 g, u32 t, const float sd[4][4]) {
+    #pragma unroll
+    for (u32 nt = 0u; nt < 4u; nt++) {
+        u32 col = nt * 8u + 2u * t;
+        dst[g][col] = sd[nt][0];
+        dst[g][col + 1u] = sd[nt][1];
+        dst[g + 8u][col] = sd[nt][2];
+        dst[g + 8u][col + 1u] = sd[nt][3];
+    }
+}
+
+TESSERA_FN void dec_tc_read_s(
+    const float src[16u][32u], u32 g, u32 t, float sd[4][4], bool accumulate) {
+    #pragma unroll
+    for (u32 nt = 0u; nt < 4u; nt++) {
+        u32 col = nt * 8u + 2u * t;
+        float a0 = src[g][col], a1 = src[g][col + 1u];
+        float a2 = src[g + 8u][col], a3 = src[g + 8u][col + 1u];
+        sd[nt][0] = accumulate ? (sd[nt][0] + a0) : a0;
+        sd[nt][1] = accumulate ? (sd[nt][1] + a1) : a1;
+        sd[nt][2] = accumulate ? (sd[nt][2] + a2) : a2;
+        sd[nt][3] = accumulate ? (sd[nt][3] + a3) : a3;
+    }
+}
+
+TESSERA_FN void dec_tc_reduce_scores(
+    DecTcSmem& sm, bool wm_live, u32 w_m, u32 w_d, u32 g, u32 t, float sd[4][4]) {
+    if (wm_live) dec_tc_store_s(sm.s[w_m][w_d], g, t, sd);
+    prim::block_sync();
+    if (wm_live) {
+        dec_tc_read_s(sm.s[w_m][0], g, t, sd, false);
+        dec_tc_read_s(sm.s[w_m][1], g, t, sd, true);
+    }
+}
+
+TESSERA_FN void dec_tc_reduce_scores(
+    DecTc256Smem& sm, bool wm_live, u32 w_m, u32 w_d, u32 g, u32 t, float sd[4][4]) {
+    if (wm_live && w_d == 1u) dec_tc_store_s(sm.s[w_m], g, t, sd);
+    prim::block_sync();
+    if (wm_live && w_d == 0u) {
+        dec_tc_read_s(sm.s[w_m], g, t, sd, true);
+        dec_tc_store_s(sm.s[w_m], g, t, sd);
+    }
+    prim::block_sync();
+    if (wm_live && w_d == 1u) dec_tc_read_s(sm.s[w_m], g, t, sd, false);
+}
+
+template <u32 D>
+TESSERA_FN void dec_tc_qk_mma(
+    const u8 (&k_tile)[32u][D], u32 d_base, u32 kk, u32 g, u32 t, const u32 qk[4], float sd[4][4]) {
+    u32 c16 = (d_base >> 4u) + kk;
+    #pragma unroll
+    for (u32 nt = 0u; nt < 4u; nt++) {
+        u32 kr = nt * 8u + g;
+        u32 sw = (c16 ^ (kr & 7u)) << 4u;
+        u16 k0 = *reinterpret_cast<const u16*>(&k_tile[kr][sw + 2u * t]);
+        u16 k1 = *reinterpret_cast<const u16*>(&k_tile[kr][sw + 2u * t + 8u]);
+        u32 kb[2] = { dec_e4m3x2_bf16x2(k0), dec_e4m3x2_bf16x2(k1) };
+        dec_mma_bf16(sd[nt], qk, kb);
+    }
 }
 
 TESSERA_FN float dec_tc_rel_bias(const DecArgs& a, u64 list, u32 pos, u32 tk) {
@@ -102,9 +223,10 @@ TESSERA_FN float dec_tc_rel_bias(const DecArgs& a, u64 list, u32 pos, u32 tk) {
     return dot * DEC_LOG2E;
 }
 
+template <u32 D, u32 DN>
 TESSERA_FN void dec_tc_write_row(
     const DecArgs& a, u32 row, u32 qh, u32 sp, u32 w_d, u32 t, u32 d_base,
-    float mv, float lv, const float acc[8][4], u32 q_pair) {
+    float mv, float lv, const float acc[DN][4], u32 q_pair) {
     u64 list = u64(row) * a.heads + qh;
     bool seen = dec_live(lv);
     if (a.splits == 1u) {
@@ -122,33 +244,34 @@ TESSERA_FN void dec_tc_write_row(
             }
         }
         float sc = (seen && dec_live(denom)) ? (corr / denom) : 0.0f;
-        u64 ob = list * 128ull + u64(d_base) + u64(2u * t);
+        u64 ob = list * u64(D) + u64(d_base) + u64(2u * t);
         #pragma unroll
-        for (u32 dn = 0u; dn < 8u; dn++) {
+        for (u32 dn = 0u; dn < DN; dn++) {
             a.out[ob + u64(dn * 8u)] = acc[dn][q_pair * 2u] * sc;
             a.out[ob + u64(dn * 8u + 1u)] = acc[dn][q_pair * 2u + 1u] * sc;
         }
     } else {
-        u64 pbase = (list * a.splits + sp) * 130ull;
+        u64 pbase = (list * a.splits + sp) * u64(D + 2u);
         if (w_d == 0u && t == 0u) {
             a.out[pbase] = seen ? mv : dec_neg_inf();
             a.out[pbase + 1u] = lv;
         }
         u64 ob = pbase + 2ull + u64(d_base) + u64(2u * t);
         #pragma unroll
-        for (u32 dn = 0u; dn < 8u; dn++) {
+        for (u32 dn = 0u; dn < DN; dn++) {
             a.out[ob + u64(dn * 8u)] = acc[dn][q_pair * 2u];
             a.out[ob + u64(dn * 8u + 1u)] = acc[dn][q_pair * 2u + 1u];
         }
     }
 }
 
-// Tensor-core shared-KV split-K verify attention for D=128 FP8.
+// Tensor-core shared-KV split-K verify attention for D=128/256 FP8.
 template <u32 D, u32 KV_FMT>
-TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
-    __shared__ DecTcSmem sm;
+TESSERA_FN void dec_verify_tc_body(const DecArgs& a, const u8* k_host, const u8* v_host) {
+    using Cfg = DecTcCfg<D>;
+    __shared__ typename Cfg::Smem sm;
     u32 gqa = a.heads / a.kv_heads;
-    u32 row_step = (gqa <= 4u) ? 8u : (gqa <= 8u) ? 4u : (gqa <= 16u) ? 2u : 1u;
+    u32 row_step = Cfg::block_rows(gqa);
     u32 sp = blockIdx.x % a.splits;
     u32 rk = blockIdx.x / a.splits;
     u32 kvh = rk % a.kv_heads;
@@ -158,7 +281,7 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
     u32 rn = (a.rows - row_base < row_step) ? (a.rows - row_base) : row_step;
     u32 nq = rn * gqa;
     u32 tid = threadIdx.x;
-    if (tid < 8u) {
+    if (tid < Cfg::MAX_R) {
         bool live_r = (tid < rn);
         u32 sl = live_r ? a.slots[row_base + tid] : 0xffffffffu;
         u32 ps = live_r ? a.positions[row_base + tid] : 0u;
@@ -177,26 +300,28 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
     u32 w_d = warp & 1u;
     u32 g = lane >> 2u;
     u32 t = lane & 3u;
-    u32 d_base = w_d * 64u;
+    u32 d_base = w_d * Cfg::HALF_D;
     u32 q0 = w_m * 16u + g;
     u32 q1 = q0 + 8u;
     u32 r0 = (q0 < nq) ? (q0 / gqa) : 0u;
     u32 r1 = (q1 < nq) ? (q1 / gqa) : 0u;
-    u32 qr[4][4];
     const float* qp0 = (q0 < nq)
-        ? (a.q + (u64(row_base + r0) * a.heads + u64(kvh * gqa + q0 % gqa)) * 128ull + d_base)
+        ? (a.q + (u64(row_base + r0) * a.heads + u64(kvh * gqa + q0 % gqa)) * u64(D) + d_base)
         : nullptr;
     const float* qp1 = (q1 < nq)
-        ? (a.q + (u64(row_base + r1) * a.heads + u64(kvh * gqa + q1 % gqa)) * 128ull + d_base)
+        ? (a.q + (u64(row_base + r1) * a.heads + u64(kvh * gqa + q1 % gqa)) * u64(D) + d_base)
         : nullptr;
-    #pragma unroll
-    for (u32 kk = 0u; kk < 4u; kk++) {
-        u32 c0 = kk * 16u + 2u * t;
-        u32 c1 = c0 + 8u;
-        qr[kk][0] = qp0 ? dec_pack_bf16x2(qp0[c0], qp0[c0 + 1u]) : 0u;
-        qr[kk][1] = qp1 ? dec_pack_bf16x2(qp1[c0], qp1[c0 + 1u]) : 0u;
-        qr[kk][2] = qp0 ? dec_pack_bf16x2(qp0[c1], qp0[c1 + 1u]) : 0u;
-        qr[kk][3] = qp1 ? dec_pack_bf16x2(qp1[c1], qp1[c1 + 1u]) : 0u;
+    u32 qr[(D == 128u) ? 4u : 1u][4];
+    if constexpr (D == 128u) {
+        #pragma unroll
+        for (u32 kk = 0u; kk < 4u; kk++) {
+            u32 c0 = kk * 16u + 2u * t;
+            u32 c1 = c0 + 8u;
+            qr[kk][0] = qp0 ? dec_pack_bf16x2(qp0[c0], qp0[c0 + 1u]) : 0u;
+            qr[kk][1] = qp1 ? dec_pack_bf16x2(qp1[c0], qp1[c0 + 1u]) : 0u;
+            qr[kk][2] = qp0 ? dec_pack_bf16x2(qp0[c1], qp0[c1 + 1u]) : 0u;
+            qr[kk][3] = qp1 ? dec_pack_bf16x2(qp1[c1], qp1[c1 + 1u]) : 0u;
+        }
     }
 
     float qscale = a.scale * DEC_LOG2E;
@@ -227,71 +352,62 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
 
         bool mine0 = (q0 < nq) && (sm.slot[r0] == cur_slot);
         bool mine1 = (q1 < nq) && (sm.slot[r1] == cur_slot);
-        u32 f0 = mine0 ? sm.from[r0] : 0u;
-        u32 e0 = mine0 ? sm.to[r0] : 0u;
-        u32 f1 = mine1 ? sm.from[r1] : 0u;
-        u32 e1 = mine1 ? sm.to[r1] : 0u;
-        u32 p0 = mine0 ? sm.pos[r0] : 0u;
-        u32 p1 = mine1 ? sm.pos[r1] : 0u;
 
-        float acc[8][4];
+        float acc[Cfg::DN][4];
         #pragma unroll
-        for (u32 dn = 0u; dn < 8u; dn++) {
+        for (u32 dn = 0u; dn < Cfg::DN; dn++) {
             acc[dn][0] = 0.0f; acc[dn][1] = 0.0f; acc[dn][2] = 0.0f; acc[dn][3] = 0.0f;
         }
-        float m0 = dec_neg_inf(), l0 = 0.0f;
-        float m1 = dec_neg_inf(), l1 = 0.0f;
+        float m0 = dec_neg_inf(), l0 = 0.0f, m1 = dec_neg_inf(), l1 = 0.0f;
 
         if (k_start < k_end) {
             u32 buf = 0u;
-            dec_tc_stage_tile(sm, 0u, a, cur_slot, kvh, k_start, k_end, tid);
+            dec_tc_stage<D, Cfg>(sm, 0u, a, k_host, v_host, cur_slot, kvh, k_start, k_end, tid);
             for (u32 t0 = k_start; t0 < k_end; t0 += 32u) {
                 if (t0 + 32u < k_end) {
-                    dec_tc_stage_tile(sm, buf ^ 1u, a, cur_slot, kvh, t0 + 32u, k_end, tid);
+                    dec_tc_stage<D, Cfg>(
+                        sm, buf ^ 1u, a, k_host, v_host, cur_slot, kvh, t0 + 32u, k_end, tid);
                     asm volatile("cp.async.wait_group 1;\n" ::: "memory");
                 } else {
                     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
                 }
                 prim::block_sync();
 
+                float sd[4][4];
                 if (wm_live) {
-                    float sd[4][4];
                     #pragma unroll
                     for (u32 nt = 0u; nt < 4u; nt++) {
                         sd[nt][0] = 0.0f; sd[nt][1] = 0.0f; sd[nt][2] = 0.0f; sd[nt][3] = 0.0f;
                     }
-                    #pragma unroll
-                    for (u32 kk = 0u; kk < 4u; kk++) {
-                        u32 c16 = (d_base >> 4u) + kk;
+                    if constexpr (D == 128u) {
                         #pragma unroll
-                        for (u32 nt = 0u; nt < 4u; nt++) {
-                            u32 kr = nt * 8u + g;
-                            u32 sw = (c16 ^ (kr & 7u)) << 4u;
-                            u16 k0 = *reinterpret_cast<const u16*>(&sm.k[buf][kr][sw + 2u * t]);
-                            u16 k1 = *reinterpret_cast<const u16*>(&sm.k[buf][kr][sw + 2u * t + 8u]);
-                            u32 kb[2] = { dec_e4m3x2_bf16x2(k0), dec_e4m3x2_bf16x2(k1) };
-                            dec_mma_bf16(sd[nt], qr[kk], kb);
+                        for (u32 kk = 0u; kk < 4u; kk++) {
+                            dec_tc_qk_mma<D>(sm.k[buf], d_base, kk, g, t, qr[kk], sd);
+                        }
+                    } else {
+                        #pragma unroll 1
+                        for (u32 kk = 0u; kk < 8u; kk++) {
+                            u32 c0 = kk * 16u + 2u * t;
+                            u32 c1 = c0 + 8u;
+                            u32 qk[4] = {
+                                qp0 ? dec_pack_bf16x2(__ldg(qp0 + c0), __ldg(qp0 + c0 + 1u)) : 0u,
+                                qp1 ? dec_pack_bf16x2(__ldg(qp1 + c0), __ldg(qp1 + c0 + 1u)) : 0u,
+                                qp0 ? dec_pack_bf16x2(__ldg(qp0 + c1), __ldg(qp0 + c1 + 1u)) : 0u,
+                                qp1 ? dec_pack_bf16x2(__ldg(qp1 + c1), __ldg(qp1 + c1 + 1u)) : 0u,
+                            };
+                            dec_tc_qk_mma<D>(sm.k[buf], d_base, kk, g, t, qk, sd);
                         }
                     }
-                    #pragma unroll
-                    for (u32 nt = 0u; nt < 4u; nt++) {
-                        u32 col = nt * 8u + 2u * t;
-                        sm.s[w_m][w_d][g][col] = sd[nt][0];
-                        sm.s[w_m][w_d][g][col + 1u] = sd[nt][1];
-                        sm.s[w_m][w_d][g + 8u][col] = sd[nt][2];
-                        sm.s[w_m][w_d][g + 8u][col + 1u] = sd[nt][3];
-                    }
                 }
-                prim::block_sync();
+                dec_tc_reduce_scores(sm, wm_live, w_m, w_d, g, t, sd);
 
                 if (wm_live) {
-                    float s_v[4][4];
+                    u32 f0 = mine0 ? sm.from[r0] : 0u, e0 = mine0 ? sm.to[r0] : 0u;
+                    u32 f1 = mine1 ? sm.from[r1] : 0u, e1 = mine1 ? sm.to[r1] : 0u;
                     float bmax0 = dec_neg_inf();
                     float bmax1 = dec_neg_inf();
                     bool tile_has_rel = (a.rel_win > 0u) && (t0 <= max_pos)
                         && (u64(t0) + 31ull + u64(a.rel_win) > u64(min_pos));
-                    u64 list0 = u64(row_base + r0) * a.heads + u64(kvh * gqa + q0 % gqa);
-                    u64 list1 = u64(row_base + r1) * a.heads + u64(kvh * gqa + q1 % gqa);
                     #pragma unroll
                     for (u32 nt = 0u; nt < 4u; nt++) {
                         u32 col = nt * 8u + 2u * t;
@@ -301,17 +417,20 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
                         bool v01 = (tk1 < k_end) && (tk1 >= f0) && (tk1 < e0);
                         bool v10 = (tk0 < k_end) && (tk0 >= f1) && (tk0 < e1);
                         bool v11 = (tk1 < k_end) && (tk1 >= f1) && (tk1 < e1);
-                        float x00 = v00 ? (sm.s[w_m][0][g][col] + sm.s[w_m][1][g][col]) * qscale : dec_neg_inf();
-                        float x01 = v01 ? (sm.s[w_m][0][g][col + 1u] + sm.s[w_m][1][g][col + 1u]) * qscale : dec_neg_inf();
-                        float x10 = v10 ? (sm.s[w_m][0][g + 8u][col] + sm.s[w_m][1][g + 8u][col]) * qscale : dec_neg_inf();
-                        float x11 = v11 ? (sm.s[w_m][0][g + 8u][col + 1u] + sm.s[w_m][1][g + 8u][col + 1u]) * qscale : dec_neg_inf();
+                        float x00 = v00 ? sd[nt][0] * qscale : dec_neg_inf();
+                        float x01 = v01 ? sd[nt][1] * qscale : dec_neg_inf();
+                        float x10 = v10 ? sd[nt][2] * qscale : dec_neg_inf();
+                        float x11 = v11 ? sd[nt][3] * qscale : dec_neg_inf();
                         if (tile_has_rel) {
+                            u32 p0 = mine0 ? sm.pos[r0] : 0u, p1 = mine1 ? sm.pos[r1] : 0u;
+                            u64 list0 = u64(row_base + r0) * a.heads + u64(kvh * gqa + q0 % gqa);
+                            u64 list1 = u64(row_base + r1) * a.heads + u64(kvh * gqa + q1 % gqa);
                             if (v00) x00 += dec_tc_rel_bias(a, list0, p0, tk0);
                             if (v01) x01 += dec_tc_rel_bias(a, list0, p0, tk1);
                             if (v10) x10 += dec_tc_rel_bias(a, list1, p1, tk0);
                             if (v11) x11 += dec_tc_rel_bias(a, list1, p1, tk1);
                         }
-                        s_v[nt][0] = x00; s_v[nt][1] = x01; s_v[nt][2] = x10; s_v[nt][3] = x11;
+                        sd[nt][0] = x00; sd[nt][1] = x01; sd[nt][2] = x10; sd[nt][3] = x11;
                         bmax0 = fmaxf(bmax0, fmaxf(x00, x01));
                         bmax1 = fmaxf(bmax1, fmaxf(x10, x11));
                     }
@@ -330,7 +449,7 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
                     m1 = next1;
 
                     #pragma unroll
-                    for (u32 dn = 0u; dn < 8u; dn++) {
+                    for (u32 dn = 0u; dn < Cfg::DN; dn++) {
                         acc[dn][0] *= corr0; acc[dn][1] *= corr0;
                         acc[dn][2] *= corr1; acc[dn][3] *= corr1;
                     }
@@ -339,10 +458,10 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
                     float ls0 = 0.0f, ls1 = 0.0f;
                     #pragma unroll
                     for (u32 nt = 0u; nt < 4u; nt++) {
-                        float p00 = (!dec_neg_inf_bits(s_v[nt][0])) ? dec_exp2(s_v[nt][0] - next0) : 0.0f;
-                        float p01 = (!dec_neg_inf_bits(s_v[nt][1])) ? dec_exp2(s_v[nt][1] - next0) : 0.0f;
-                        float p10 = (!dec_neg_inf_bits(s_v[nt][2])) ? dec_exp2(s_v[nt][2] - next1) : 0.0f;
-                        float p11 = (!dec_neg_inf_bits(s_v[nt][3])) ? dec_exp2(s_v[nt][3] - next1) : 0.0f;
+                        float p00 = (!dec_neg_inf_bits(sd[nt][0])) ? dec_exp2(sd[nt][0] - next0) : 0.0f;
+                        float p01 = (!dec_neg_inf_bits(sd[nt][1])) ? dec_exp2(sd[nt][1] - next0) : 0.0f;
+                        float p10 = (!dec_neg_inf_bits(sd[nt][2])) ? dec_exp2(sd[nt][2] - next1) : 0.0f;
+                        float p11 = (!dec_neg_inf_bits(sd[nt][3])) ? dec_exp2(sd[nt][3] - next1) : 0.0f;
                         ls0 += p00 + p01;
                         ls1 += p10 + p11;
                         u32 kk = nt >> 1u;
@@ -364,7 +483,7 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
                         u32 r_lo0 = r_lo & 7u, r_lo1 = (r_lo + 1u) & 7u;
                         u32 r_hi0 = r_hi & 7u, r_hi1 = (r_hi + 1u) & 7u;
                         #pragma unroll
-                        for (u32 dn = 0u; dn < 8u; dn++) {
+                        for (u32 dn = 0u; dn < Cfg::DN; dn++) {
                             u32 d = d_base + dn * 8u + g;
                             u32 c16 = d >> 4u;
                             u32 b16 = d & 15u;
@@ -386,11 +505,11 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
         }
 
         if (mine0) {
-            dec_tc_write_row(
+            dec_tc_write_row<D, Cfg::DN>(
                 a, row_base + r0, kvh * gqa + q0 % gqa, sp, w_d, t, d_base, m0, l0, acc, 0u);
         }
         if (mine1) {
-            dec_tc_write_row(
+            dec_tc_write_row<D, Cfg::DN>(
                 a, row_base + r1, kvh * gqa + q1 % gqa, sp, w_d, t, d_base, m1, l1, acc, 1u);
         }
         if (si + 1u < rn) prim::block_sync();

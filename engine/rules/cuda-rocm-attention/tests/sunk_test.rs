@@ -605,11 +605,59 @@ fn cuda_sunk_selection() {
 
     // Decode rows=1 must stay off flash_sunk_cuda.
     let dev_dec = Device::guess(&Settings::default())
-        .on(gb10)
+        .on(gb10.clone())
         .with_compute(Compute::Bf16)
         .pinned(Pins::default().kept(FP8_FORM));
     let plan_dec = lower(&g256, 0, &[(Context, 128), (Rows, 1)], &dev_dec).unwrap();
     assert!(plan_dec.steps.iter().all(|s| s.rule != r_cu));
+
+    // BF16 Q/output keep flash_sunk_cuda at rows 16..=32.
+    let g256_long = common::kept_sunk_q(Mask::Causal, 8192, 64, 256, true, false);
+    let g256_long_q = common::kept_sunk_q(Mask::Causal, 8192, 64, 256, true, true);
+    for (act_bf16, out_bf16, want_mid) in [
+        (true, false, "cuda_flash_sunk_256_fp8_xbf16"),
+        (false, true, "cuda_flash_sunk_256_fp8_ybf16"),
+        (true, true, "cuda_flash_sunk_256_fp8_xbf16_ybf16"),
+    ] {
+        let mut pins = Pins::default().kept(FP8_FORM);
+        if act_bf16 {
+            pins = pins.activations(BF16_FORM);
+        }
+        if out_bf16 {
+            pins = pins.site(Site::Attention, BF16_FORM).outputs(BF16_FORM);
+        }
+        let dev_bf16 = Device::guess(&Settings::default())
+            .on(gb10.clone())
+            .with_compute(Compute::Bf16)
+            .pinned(pins);
+        let g_cur = if act_bf16 { &g256_long_q } else { &g256_long };
+        for rows in [16u64, 24, 32, 33] {
+            let plan = lower(g_cur, 0, &[(Context, 8192), (Rows, rows)], &dev_bf16).unwrap();
+            let step = plan
+                .steps
+                .iter()
+                .find(|s| s.rule == r_cu)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "act={act_bf16} out={out_bf16} rows={rows}: expected {r_cu}, got {:?}",
+                        plan.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(&*step.kernel.entry(), want_mid);
+        }
+    }
+    for rows in [1u64, 16, 24, 32] {
+        let plan = lower(&g256_long, 0, &[(Context, 8192), (Rows, rows)], &dev_dec).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| &*s.kernel.entry() == "cuda_dec_verify_tc_256_fp8"),
+            "f32 io rows={rows}: expected cuda_dec_verify_tc_256_fp8"
+        );
+    }
+    let plan33 = lower(&g256_long, 0, &[(Context, 8192), (Rows, 33)], &dev_dec).unwrap();
+    let step33 = plan33.steps.iter().find(|s| s.rule == r_cu).unwrap();
+    assert_eq!(&*step33.kernel.entry(), "cuda_flash_sunk_256_fp8");
 }
 
 #[test]

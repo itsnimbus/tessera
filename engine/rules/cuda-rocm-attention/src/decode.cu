@@ -764,8 +764,38 @@ ROCM_DEC_ENTRY_AT(rocm_dec_grp_256_bf16, dec_grp_body, 256u, 1u, __launch_bounds
 #endif
 
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-ROCM_DEC_ENTRY_AT(
-    cuda_dec_verify_tc_128_fp8, dec_verify_tc_body, 128u, 2u, __launch_bounds__(128, 4))
+#define DEC_TC_128_THREADS 128
+#define DEC_TC_128_MIN_BLOCKS 4
+#define DEC_TC_256_THREADS 384
+#define DEC_TC_256_MIN_BLOCKS 1
+#define CUDA_DEC_TC_ENTRY(NAME, BODY, DIM, FMT, BOUNDS)                                      \
+extern "C" __global__ BOUNDS void NAME(                                                      \
+    const float* q, const u8* k_buf, const u8* v_buf,                                        \
+    const u32* slots, const u32* positions, const float* sinks,                              \
+    const float* rel_a, const u8* rel_b, const u32* page_table, float* out,                  \
+    float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads, u32 splits,                    \
+    u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                         \
+    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask,                            \
+    const u8* k_host, const u8* v_host) {                                                    \
+    DecArgs args{                                                                            \
+        q, k_buf, v_buf, slots, positions, sinks, rel_a, rel_b, page_table, out,             \
+        scale, rows, keys, heads, kv_heads, splits, before, after, sink_mode,                \
+        rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask};                    \
+    BODY<DIM, FMT>(args, k_host, v_host);                                                    \
+}
+
+CUDA_DEC_TC_ENTRY(
+    cuda_dec_verify_tc_128_fp8_v2,
+    dec_verify_tc_body,
+    128u,
+    2u,
+    __launch_bounds__(DEC_TC_128_THREADS, DEC_TC_128_MIN_BLOCKS))
+CUDA_DEC_TC_ENTRY(
+    cuda_dec_verify_tc_256_fp8,
+    dec_verify_tc_body,
+    256u,
+    2u,
+    __launch_bounds__(DEC_TC_256_THREADS, DEC_TC_256_MIN_BLOCKS))
 #endif
 
 // Merges split-K partials and folds optional sinks.

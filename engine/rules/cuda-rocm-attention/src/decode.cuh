@@ -42,6 +42,21 @@ TESSERA_FN u32 dec_kept_row(u32 slot, u32 pos, u32 mode, u32 param,
     return (table[u64(slot) * param + (pos >> pshift)] << pshift) | (pos & pmask);
 }
 
+TESSERA_FN u32 dec_kept_row_tier(u32 slot, u32 pos, u32 mode, u32 param,
+                                 u32 pshift, u32 pmask, const u32* table, bool& is_host) {
+    if (mode == 0u) {
+        is_host = false;
+        return slot * param + pos;
+    }
+    if (mode == 1u) {
+        is_host = false;
+        return slot * param + (pos % param);
+    }
+    u32 entry = table[u64(slot) * param + (pos >> pshift)];
+    is_host = (entry >> 30u) == 1u;
+    return ((entry & 0x3fffffffu) << pshift) | (pos & pmask);
+}
+
 struct DecArgs {
     const float* q;
     const u8* k_buf;

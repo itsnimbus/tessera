@@ -3,14 +3,15 @@
 use tessera_attention as _;
 
 mod common;
+use common::test_platform;
 use tessera_cuda_rocm_attention::{cuda_decode_source, rocm_decode_source};
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::FP8_FORM;
-use tessera_lower::{Compute, Device, Limits, Pins, Settings, Source, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -30,23 +31,6 @@ struct Case {
     sink_mode: u8,
     rel_win: u64,
     fused_rel: bool,
-}
-
-fn test_platform(backend: &'static str, arch: &str, group_bytes: usize) -> Platform {
-    Platform::new(Asked {
-        backend,
-        arch: arch.into(),
-        name: arch.into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes,
-            ..Limits::assumed()
-        },
-        units: if backend == "cuda" { 188 } else { 40 },
-        bandwidth: if backend == "cuda" { 1792e9 } else { 256e9 },
-        integrated: backend != "cuda",
-        memory: 64 << 30,
-    })
 }
 
 fn draw_f32(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
@@ -289,7 +273,7 @@ fn check_selection(platform: Platform, prefix: &str) {
                 &dev_fp8_bf16,
                 8,
                 if cuda {
-                    "cuda_dec_verify_tc_128_fp8"
+                    "cuda_dec_verify_tc_128_fp8_v2"
                 } else {
                     "rocm_dec_verify_128_fp8"
                 },
@@ -325,8 +309,12 @@ fn cuda_decode_entries() {
         assert!(src.contains(entry), "missing {entry}");
     }
     assert!(
-        src.contains("cuda_dec_verify_tc_128_fp8"),
-        "missing cuda_dec_verify_tc_128_fp8"
+        src.contains("cuda_dec_verify_tc_128_fp8_v2"),
+        "missing cuda_dec_verify_tc_128_fp8_v2"
+    );
+    assert!(
+        src.contains("cuda_dec_verify_tc_256_fp8"),
+        "missing cuda_dec_verify_tc_256_fp8"
     );
 }
 
@@ -592,27 +580,27 @@ fn cuda_verify_tc_parity() {
         Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
     };
 
-    for (bf16_w, mixed, rows, ctx, heads, kv_heads, mask, sink_mode, rel_win, fused_rel) in [
+    let (c, b1023, b255) = (Mask::Causal, Mask::Back(1023), Mask::Back(255));
+    let cases = [
         (
-            true,
-            false,
-            8usize,
-            128u64,
-            24u64,
-            8u64,
-            Mask::Causal,
-            2u8,
-            1024u64,
-            true,
+            true, false, 8usize, 128u64, 24u64, 8u64, 128u64, c, 2u8, 1024u64, true,
         ),
-        (true, false, 8, 512, 24, 8, Mask::Causal, 2, 1024, true),
-        (true, false, 8, 2048, 24, 8, Mask::Back(1023), 2, 1024, true),
-        (true, false, 5, 512, 24, 8, Mask::Causal, 2, 1024, true),
-        (true, false, 2, 512, 24, 8, Mask::Causal, 2, 1024, true),
-        (true, false, 8, 2048, 24, 8, Mask::Causal, 2, 1024, false),
-        (true, true, 8, 512, 24, 8, Mask::Causal, 2, 1024, true),
-        (false, false, 6, 512, 16, 2, Mask::Causal, 2, 0, false),
-    ] {
+        (true, false, 8, 512, 24, 8, 128, c, 2, 1024, true),
+        (true, false, 8, 2048, 24, 8, 128, b1023, 2, 1024, true),
+        (true, false, 5, 512, 24, 8, 128, c, 2, 1024, true),
+        (true, false, 2, 512, 24, 8, 128, c, 2, 1024, true),
+        (true, false, 8, 2048, 24, 8, 128, c, 2, 1024, false),
+        (true, true, 8, 512, 24, 8, 128, c, 2, 1024, true),
+        (false, false, 6, 512, 16, 2, 128, c, 2, 0, false),
+        (true, false, 1, 128, 24, 2, 256, c, 0, 0, false),
+        (true, false, 1, 512, 24, 2, 256, c, 1, 0, false),
+        (true, false, 8, 512, 24, 2, 256, c, 2, 128, false),
+        (true, true, 8, 512, 24, 2, 256, c, 0, 0, false),
+        (false, false, 12, 512, 24, 2, 256, b255, 1, 0, false),
+    ];
+    for (bf16_w, mixed, rows, ctx, heads, kv_heads, dim, mask, sink_mode, rel_win, fused_rel) in
+        cases
+    {
         let dev_use = if bf16_w { &dev_fp8_bf16 } else { &dev_fp8 };
         let mut dims = vec![
             Dim::fixed(Seqs, 2),
@@ -620,7 +608,7 @@ fn cuda_verify_tc_parity() {
             Dim::bounded(Rows, 16),
             Dim::fixed(Heads, heads),
             Dim::fixed(KvHeads, kv_heads),
-            Dim::fixed(HeadDim, 128),
+            Dim::fixed(HeadDim, dim),
         ];
         if rel_win > 0 {
             dims.push(Dim::fixed(REL_WIN, rel_win));
@@ -643,7 +631,7 @@ fn cuda_verify_tc_parity() {
         };
         let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
         let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
-        let scale = 128f32.sqrt().recip();
+        let scale = (dim as f32).sqrt().recip();
         let mut path = vec![PathSeg::Field("rel_proj".into())];
         let proj = (rel_win > 0 && fused_rel)
             .then(|| Linear::declare(&m, &mut path, &[REL_DIM.into(), REL_WIN.into()]));
@@ -683,11 +671,16 @@ fn cuda_verify_tc_parity() {
                 None,
                 [(sink_mode > 0).then_some(&si), Some(&rb)],
             )
-        } else {
+        } else if sink_mode > 0 {
             let [q, k, v, sl, po, si] = m.entry(EntryKind::Step, [a, b, d, e, f, s_p]);
             let by = [&sl, &po];
             let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
             m.attend_rows_biased(mask, scale, [&q, &ka, &va], by, None, [Some(&si), None])
+        } else {
+            let [q, k, v, sl, po] = m.entry(EntryKind::Step, [a, b, d, e, f]);
+            let by = [&sl, &po];
+            let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
+            m.attend_rows(mask, scale, [&q, &ka, &va], by, None)
         };
         let g = m.finish([(Role::Logits, &out)]);
         let plan = lower(&g, 0, &[(Context, ctx), (Rows, rows as u64)], dev_use).unwrap();
@@ -703,7 +696,12 @@ fn cuda_verify_tc_parity() {
                 None
             })
             .unwrap();
-        assert_eq!(entry, "cuda_dec_verify_tc_128_fp8");
+        let want_entry = if dim == 256 {
+            "cuda_dec_verify_tc_256_fp8"
+        } else {
+            "cuda_dec_verify_tc_128_fp8_v2"
+        };
+        assert_eq!(entry, want_entry);
         let weights = if rel_win > 0 && fused_rel {
             vec![draw_f32(vec![rel_win as usize, 16], &mut rng)]
         } else {
@@ -731,12 +729,14 @@ fn cuda_verify_tc_parity() {
                     .collect()
             };
             let mut inputs = vec![
-                draw_scaled(vec![rows, heads as usize, 128], 1.5, &mut rng),
-                draw_fp8(vec![rows, kv_heads as usize, 128], 1.5, &mut rng),
-                draw_fp8(vec![rows, kv_heads as usize, 128], 1.5, &mut rng),
+                draw_scaled(vec![rows, heads as usize, dim as usize], 1.5, &mut rng),
+                draw_fp8(vec![rows, kv_heads as usize, dim as usize], 1.5, &mut rng),
+                draw_fp8(vec![rows, kv_heads as usize, dim as usize], 1.5, &mut rng),
                 Tensor::u32(vec![rows], slots),
                 Tensor::u32(vec![rows], positions),
-                draw_scaled(
+            ];
+            if sink_mode > 0 || rel_win > 0 {
+                inputs.push(draw_scaled(
                     if sink_mode == 1 {
                         vec![heads as usize]
                     } else {
@@ -744,8 +744,8 @@ fn cuda_verify_tc_parity() {
                     },
                     4.0,
                     &mut rng,
-                ),
-            ];
+                ));
+            }
             if rel_win > 0 {
                 let r_shape = if fused_rel {
                     vec![rows, heads as usize, 16]
@@ -761,7 +761,7 @@ fn cuda_verify_tc_parity() {
             let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
             assert!(
                 diff < 2e-2 && cos > 0.999,
-                "mixed={mixed} rows={rows} ctx={ctx} h={heads}/{kv_heads} {mask:?} step={step}: cos={cos:.6} diff={diff:.3e}"
+                "mixed={mixed} rows={rows} ctx={ctx} h={heads}/{kv_heads} d={dim} {mask:?} step={step}: cos={cos:.6} diff={diff:.3e}"
             );
         }
     }
@@ -848,7 +848,7 @@ fn cuda_decode_bf16_range() {
         .with_compute(Compute::Bf16)
         .pinned(Pins::default().kept(FP8_FORM));
     let plan = lower(&g, 0, &[(Context, 64), (Rows, 8)], &dev).unwrap();
-    assert!(fixed_entries(&plan.steps).contains(&"cuda_dec_verify_tc_128_fp8"));
+    assert!(fixed_entries(&plan.steps).contains(&"cuda_dec_verify_tc_128_fp8_v2"));
     let mut runner = open(plan, &settings).unwrap();
 
     let (rows, heads, kv_heads, dim) = (8usize, 24usize, 8usize, 128usize);
@@ -921,7 +921,7 @@ fn cuda_decode_bf16_tail() {
     dev.knobs.parse("cuda_decode_sunk:splits=1").unwrap();
     let plan = lower(&g, 0, &[(Context, ctx as u64), (Rows, rows as u64)], &dev).unwrap();
     let entries = fixed_entries(&plan.steps);
-    assert!(entries.contains(&"cuda_dec_verify_tc_128_fp8"));
+    assert!(entries.contains(&"cuda_dec_verify_tc_128_fp8_v2"));
     assert!(!entries.contains(&"rocm_dec_merge"));
     let (k_slot, v_slot) = (plan.kept[0].1, plan.kept[1].1);
     let mut runner = open(plan, &settings).unwrap();
