@@ -125,6 +125,18 @@ const EG2: &[(&str, &str)] = &[
     ("audio", "audio_tower.layers."),
 ];
 
+/// Group prefixes for `qwen3_asr` releases.
+const QWEN3_ASR: &[(&str, &str)] = &[
+    ("text", "thinker.model.layers."),
+    ("audio", "thinker.audio_tower.layers."),
+];
+
+/// Group prefixes for `nemotron_parse` releases.
+const NEMOTRON_PARSE: &[(&str, &str)] = &[
+    ("text", "decoder.layers."),
+    ("vision", "encoder.model_encoder.radio_model.model.blocks."),
+];
+
 /// Multi-group dense layout: vocab, global, and per-group layer files.
 pub(crate) struct Groups {
     dir: String,
@@ -150,6 +162,12 @@ impl Groups {
         let (groups, default_prefix, default_renames): (_, &str, &[(&str, &str)]) = match profile {
             "qwen3_vl" => (QWEN3_VL, "model.language_model.", &[("lm_head", "lm_head")]),
             "embedding_gemma2" => (EG2, "language_model.", &[]),
+            "qwen3_asr" => (
+                QWEN3_ASR,
+                "thinker.model.",
+                &[("lm_head", "thinker.lm_head")],
+            ),
+            "nemotron_parse" => (NEMOTRON_PARSE, "decoder.", &[]),
             "" if dir.is_empty() => (EG2, "language_model.", &[]),
             _ => return Ok(None),
         };

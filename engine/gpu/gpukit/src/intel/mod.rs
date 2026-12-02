@@ -3,12 +3,13 @@
 mod ocloc;
 mod ze;
 
+use std::cell::RefCell;
 use std::ffi::{CString, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::{self, CacheKey};
-use crate::device::{Caches, Device};
+use crate::device::{Caches, Device, IpcHandle, KernelStats};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::platform::Asked;
 use crate::{Error, Limits, Platform, backend::Backend};
@@ -16,11 +17,68 @@ use ze::{Api, Handle, Owned, check, enumerate};
 
 const INTEL_VENDOR: u32 = 0x8086;
 const NO_EVENT: Handle = Handle(null_mut());
+const IN_ORDER_LIST: u32 = 8;
+const STAMP_SLAB: usize = 4096;
+
+struct Capture {
+    list: Handle,
+    kernels: Vec<Kernel>,
+}
+
+thread_local! {
+    static CAPTURING: RefCell<Option<Capture>> = const { RefCell::new(None) };
+}
+
+struct StampSlab {
+    ptr: *mut u64,
+    used: usize,
+    api: &'static Api,
+    context: Arc<Owned>,
+}
+
+// Accesses serialize under the queue mutex.
+unsafe impl Send for StampSlab {}
+
+impl StampSlab {
+    fn alloc(api: &'static Api, context: &Arc<Owned>) -> Result<Self, Error> {
+        let mut ptr = null_mut();
+        check(
+            unsafe {
+                (api.alloc_host)(
+                    context.raw(),
+                    &ze::HostDesc::default(),
+                    STAMP_SLAB * size_of::<u64>(),
+                    8,
+                    &mut ptr,
+                )
+            },
+            "zeMemAllocHost",
+        )?;
+        Ok(Self {
+            ptr: ptr.cast(),
+            used: 0,
+            api,
+            context: context.clone(),
+        })
+    }
+
+    fn values(&self) -> &[u64] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.used) }
+    }
+}
+
+impl Drop for StampSlab {
+    fn drop(&mut self) {
+        unsafe { (self.api.free)(self.context.raw(), self.ptr.cast()) };
+    }
+}
 
 struct Queues {
     work: Owned,
     host: Owned,
     pending: Vec<Kernel>,
+    replayed: Vec<Arc<GraphData>>,
+    stamps: Vec<StampSlab>,
 }
 
 impl Queues {
@@ -30,14 +88,30 @@ impl Queues {
             "zeCommandListHostSynchronize",
         )?;
         self.pending.clear();
+        self.replayed.clear();
         Ok(())
+    }
+
+    fn stamp_slot(&mut self, api: &'static Api, context: &Arc<Owned>) -> Result<*mut u64, Error> {
+        let need = self.stamps.last().is_none_or(|s| s.used == STAMP_SLAB);
+        if need {
+            self.stamps.push(StampSlab::alloc(api, context)?);
+        }
+        let slab = self.stamps.last_mut().expect("slab allocated");
+        let dst = unsafe { slab.ptr.add(slab.used) };
+        slab.used += 1;
+        Ok(dst)
     }
 }
 
 struct State {
     queues: Mutex<Queues>,
+    ipc_exports: Mutex<Vec<ze::Export>>,
     context: Arc<Owned>,
     device: Handle,
+    group: u32,
+    timer_hz: f64,
+    timer_mask: u64,
     api: &'static Api,
     platform: Platform,
 }
@@ -46,6 +120,11 @@ impl Drop for State {
     fn drop(&mut self) {
         let queues = self.queues.get_mut().unwrap_or_else(|e| e.into_inner());
         let _ = queues.wait(self.api);
+        queues.stamps.clear();
+        self.ipc_exports
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -59,6 +138,14 @@ struct Loaded {
     kernel: Owned,
     _module: Owned,
     context: Arc<Owned>,
+}
+
+pub struct Graph(Arc<GraphData>);
+
+struct GraphData {
+    list: Owned,
+    _kernels: Vec<Kernel>,
+    _context: Arc<Owned>,
 }
 
 fn devices(api: &Api) -> Result<Vec<(Handle, Handle, ze::Properties)>, Error> {
@@ -83,11 +170,26 @@ fn devices(api: &Api) -> Result<Vec<(Handle, Handle, ze::Properties)>, Error> {
     Ok(out)
 }
 
+fn intel_bandwidth(device_id: u32, memories: &[ze::Memory]) -> f64 {
+    match device_id {
+        // Battlemage G31 (256-bit GDDR6 at 19 Gbps).
+        0xe220..=0xe22f => 608e9,
+        // Battlemage G21 (192-bit GDDR6 at 19 Gbps).
+        0xe20b | 0xe20c | 0xe211 | 0xe212 => 456e9,
+        0xe20d => 380e9,
+        _ => memories
+            .iter()
+            .filter(|m| m.clock > 0 && m.bus > 0)
+            .map(|m| 2.0 * m.clock as f64 * 1e6 * m.bus as f64 / 8.0)
+            .fold(0.0, f64::max),
+    }
+}
+
 fn platform(
     api: &Api,
     driver: Handle,
     device: Handle,
-    props: ze::Properties,
+    props: &ze::Properties,
 ) -> Result<Platform, Error> {
     let mut compute = ze::Compute::default();
     check(
@@ -129,7 +231,7 @@ fn platform(
             msl_bfloat: false,
         },
         units: props.slices as usize * props.subslices as usize,
-        bandwidth: 0.0,
+        bandwidth: intel_bandwidth(props.device_id, &memories),
         integrated,
         memory,
     }))
@@ -146,7 +248,7 @@ impl Context {
             ))
         })?;
         ocloc::compiler()?;
-        let platform = platform(api, driver, device, props)?;
+        let platform = platform(api, driver, device, &props)?;
         let groups = enumerate("zeDeviceGetCommandQueueGroupProperties", |n, out| unsafe {
             (api.groups)(device, n, out)
         })?;
@@ -172,15 +274,30 @@ impl Context {
                 |out| unsafe { (api.list_create)(context.raw(), device, &desc, out) },
             )
         };
+        let timer_hz = if props.timer > 0 {
+            props.timer as f64
+        } else {
+            1e9
+        };
+        let timer_mask = match props.timestamp_bits {
+            0 | 64.. => u64::MAX,
+            bits => (1u64 << bits) - 1,
+        };
         let queues = Mutex::new(Queues {
             work: queue(2)?,
             host: queue(1)?,
             pending: Vec::new(),
+            replayed: Vec::new(),
+            stamps: Vec::new(),
         });
         Ok(Self(Arc::new(State {
             queues,
+            ipc_exports: Mutex::new(Vec::new()),
             context,
             device,
+            group,
+            timer_hz,
+            timer_mask,
             api,
             platform,
         })))
@@ -202,7 +319,7 @@ impl Context {
             queues.wait(api)?;
             queues.host.raw()
         } else {
-            queues.work.raw()
+            active_list(&queues)
         };
         check(
             unsafe { (api.copy)(list, dst, src, size, NO_EVENT, 0, null()) },
@@ -254,6 +371,11 @@ impl Context {
             (api.kernel_create)(module.raw(), &desc, out)
         })
         .map_err(|e| Self::error(format!("kernel {}: {e}", entry.to_string_lossy())))?;
+        // Allow indirect USM and IPC pointer dereferences.
+        check(
+            unsafe { (api.indirect_access)(kernel.raw(), 7) },
+            "zeKernelSetIndirectAccess",
+        )?;
         Ok(Kernel(Arc::new(Loaded {
             kernel,
             _module: module,
@@ -282,9 +404,27 @@ fn build_log(api: &Api, log: Handle) -> Option<String> {
     )
 }
 
+fn active_list(queues: &Queues) -> Handle {
+    CAPTURING.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map_or(queues.work.raw(), |cap| cap.list)
+    })
+}
+
+struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURING.with(|c| {
+            let _ = c.borrow_mut().take();
+        });
+    }
+}
+
 impl Device for Context {
     type Kernel = Kernel;
-    type Graph = ();
+    type Graph = Graph;
 
     const BACKEND: Backend = Backend::Intel;
 
@@ -329,6 +469,9 @@ impl Device for Context {
     }
 
     fn free(&self, ptr: u64) {
+        let mut exports = self.0.ipc_exports.lock().unwrap_or_else(|e| e.into_inner());
+        exports.retain(|e| e.ptr != ptr);
+        drop(exports);
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         if queues.wait(self.0.api).is_ok() {
             unsafe { (self.0.api.free)(self.0.context.raw(), ptr as *mut c_void) };
@@ -348,6 +491,56 @@ impl Device for Context {
         )
     }
 
+    fn upload_batch(&self, spans: &[(u64, &[u8])]) -> Result<(), Error> {
+        let api = self.0.api;
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        for &(ptr, bytes) in spans {
+            if bytes.is_empty() {
+                continue;
+            }
+            check(
+                unsafe {
+                    (api.copy)(
+                        queues.work.raw(),
+                        ptr as *mut c_void,
+                        bytes.as_ptr().cast(),
+                        bytes.len(),
+                        NO_EVENT,
+                        0,
+                        null(),
+                    )
+                },
+                "zeCommandListAppendMemoryCopy",
+            )?;
+        }
+        queues.wait(api)
+    }
+
+    fn download_batch(&self, spans: &mut [(u64, &mut [u8])]) -> Result<(), Error> {
+        let api = self.0.api;
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        for (ptr, bytes) in spans {
+            if bytes.is_empty() {
+                continue;
+            }
+            check(
+                unsafe {
+                    (api.copy)(
+                        queues.work.raw(),
+                        bytes.as_mut_ptr().cast(),
+                        *ptr as *const c_void,
+                        bytes.len(),
+                        NO_EVENT,
+                        0,
+                        null(),
+                    )
+                },
+                "zeCommandListAppendMemoryCopy",
+            )?;
+        }
+        queues.wait(api)
+    }
+
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
         if dst == src {
             return Ok(());
@@ -360,10 +553,11 @@ impl Device for Context {
             return Ok(());
         }
         let queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let list = active_list(&queues);
         check(
             unsafe {
                 (self.0.api.fill)(
-                    queues.work.raw(),
+                    list,
                     ptr as *mut c_void,
                     (&0u8 as *const u8).cast(),
                     1,
@@ -412,6 +606,169 @@ impl Device for Context {
             .wait(self.0.api)?;
         Ok(None)
     }
+
+    fn stamp(&self) -> Result<bool, Error> {
+        let state = &self.0;
+        let mut queues = state.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let dst = queues.stamp_slot(state.api, &state.context)?;
+        check(
+            unsafe { (state.api.write_stamp)(queues.work.raw(), dst, NO_EVENT, 0, null()) },
+            "zeCommandListAppendWriteGlobalTimestamp",
+        )?;
+        Ok(true)
+    }
+
+    fn stamps(&self) -> Result<Vec<f64>, Error> {
+        let state = &self.0;
+        let mut queues = state.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.wait(state.api)?;
+        let mut out = Vec::new();
+        let mut prev: Option<u64> = None;
+        for slab in &queues.stamps {
+            for &tick in slab.values() {
+                if let Some(last) = prev {
+                    let delta = tick.wrapping_sub(last) & state.timer_mask;
+                    out.push(delta as f64 / state.timer_hz);
+                }
+                prev = Some(tick);
+            }
+        }
+        queues.stamps.truncate(1);
+        if let Some(first) = queues.stamps.first_mut() {
+            first.used = 0;
+        }
+        Ok(out)
+    }
+
+    fn ticks(&self) -> f64 {
+        self.0.timer_hz
+    }
+
+    fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
+        let mut ptr = null_mut();
+        check(
+            unsafe {
+                (self.0.api.alloc_host)(
+                    self.0.context.raw(),
+                    &ze::HostDesc::default(),
+                    size.max(1),
+                    64,
+                    &mut ptr,
+                )
+            },
+            "zeMemAllocHost",
+        )?;
+        let addr = ptr as u64;
+        Ok((addr, addr))
+    }
+
+    fn unpin(&self, host: u64) {
+        self.free(host);
+    }
+
+    fn ipc_export(&self, ptr: u64) -> Result<IpcHandle, Error> {
+        let (handle, export) = ze::ipc_export(self.0.api, &self.0.context, ptr)?;
+        self.0
+            .ipc_exports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(export);
+        Ok(handle)
+    }
+
+    fn ipc_open(&self, handle: IpcHandle) -> Result<u64, Error> {
+        ze::ipc_open(self.0.api, self.0.context.raw(), self.0.device, handle)
+    }
+
+    fn ipc_close(&self, ptr: u64) {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = queues.wait(self.0.api);
+        unsafe { (self.0.api.ipc_close)(self.0.context.raw(), ptr as *const c_void) };
+    }
+
+    fn stats(&self, kernel: &Kernel) -> Option<KernelStats> {
+        let mut props = ze::KernelProps::default();
+        check(
+            unsafe { (self.0.api.kernel_props)(kernel.0.kernel.raw(), &mut props) },
+            "zeKernelGetProperties",
+        )
+        .ok()?;
+        Some(KernelStats {
+            regs: 0,
+            shared_bytes: props.local_bytes,
+            local_bytes: props.spill_bytes,
+            max_threads: props.max_subgroup.saturating_mul(props.max_subgroups),
+        })
+    }
+
+    fn graphs(&self) -> bool {
+        true
+    }
+
+    fn capturing(&self) -> bool {
+        CAPTURING.with(|c| c.borrow().is_some())
+    }
+
+    fn capture<E: From<Error>>(&self, record: impl FnOnce() -> Result<(), E>) -> Result<Graph, E> {
+        let state = &self.0;
+        let desc = ze::ListDesc {
+            ordinal: state.group,
+            flags: IN_ORDER_LIST,
+            ..Default::default()
+        };
+        let list = Owned::create(
+            "zeCommandListCreate",
+            state.api.list_destroy,
+            |out| unsafe {
+                (state.api.list_regular)(state.context.raw(), state.device, &desc, out)
+            },
+        )?;
+        CAPTURING.with(|c| {
+            *c.borrow_mut() = Some(Capture {
+                list: list.raw(),
+                kernels: Vec::new(),
+            });
+        });
+        let _guard = CaptureGuard;
+        let recorded = record();
+        let captured = CAPTURING.with(|c| c.borrow_mut().take());
+        recorded?;
+        check(
+            unsafe { (state.api.list_close)(list.raw()) },
+            "zeCommandListClose",
+        )?;
+        let kernels = captured.map_or_else(Vec::new, |c| c.kernels);
+        Ok(Graph(Arc::new(GraphData {
+            list,
+            _kernels: kernels,
+            _context: state.context.clone(),
+        })))
+    }
+
+    fn replay(&self, graph: &Graph) -> Result<(), Error> {
+        let api = self.0.api;
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        // Level Zero forbids concurrent re-submission of the same list.
+        if queues.replayed.iter().any(|g| Arc::ptr_eq(g, &graph.0)) {
+            queues.wait(api)?;
+        }
+        let work = queues.work.raw();
+        let handle = graph.0.list.raw();
+        check(
+            unsafe { (api.barrier)(work, NO_EVENT, 0, null()) },
+            "zeCommandListAppendBarrier",
+        )?;
+        check(
+            unsafe { (api.append_lists)(work, 1, &handle, NO_EVENT, 0, null()) },
+            "zeCommandListImmediateAppendCommandListsExp",
+        )?;
+        check(
+            unsafe { (api.barrier)(work, NO_EVENT, 0, null()) },
+            "zeCommandListAppendBarrier",
+        )?;
+        queues.replayed.push(Arc::clone(&graph.0));
+        Ok(())
+    }
 }
 
 impl Launch for Context {
@@ -458,20 +815,22 @@ impl Launch for Context {
                 "zeKernelSetArgumentValue",
             )?;
         }
+        let list = active_list(&queues);
         check(
-            unsafe {
-                (api.launch)(
-                    queues.work.raw(),
-                    k,
-                    &[grid.0, grid.1, grid.2],
-                    NO_EVENT,
-                    0,
-                    null(),
-                )
-            },
+            unsafe { (api.launch)(list, k, &[grid.0, grid.1, grid.2], NO_EVENT, 0, null()) },
             "zeCommandListAppendLaunchKernel",
         )?;
-        queues.pending.push(kernel.clone());
+        let captured = CAPTURING.with(|c| {
+            let mut slot = c.borrow_mut();
+            if let Some(cap) = slot.as_mut() {
+                cap.kernels.push(kernel.clone());
+                return true;
+            }
+            false
+        });
+        if !captured {
+            queues.pending.push(kernel.clone());
+        }
         Ok(())
     }
 }

@@ -6,11 +6,11 @@ use common::multi_linear_graph;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Dim, Node, NodeId, Op, Port, Role, Row, Stage};
+use tessera_graph::{DType, Dim, Node, NodeId, Op, Port, Role, Row, Stage};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Shape, lower};
 use tessera_run::overrides::{Overrides, Pending, apply_launch, entry as override_entry};
 use tessera_testkit::graphs::linear;
 
@@ -110,6 +110,22 @@ fn r64_smem_override_contract() {
     assert_eq!(
         override_entry(&p121_nat_k256.steps[0].kernel.source()),
         "tessera_mm_mxfp8_prep"
+    );
+    assert_eq!(
+        p121_nat_k256.steps[0].kernel.shape(),
+        Some(Shape::grid((18, 1), 256))
+    );
+    let mut g_bf16 = linear(&rows, 768, 10240);
+    g_bf16.entries[0].inputs[0].ty.dtype = DType::Bf16;
+    for n in &mut g_bf16.nodes {
+        if matches!(n.op, Op::Input { port: 0, .. }) {
+            n.ty.dtype = DType::Bf16;
+        }
+    }
+    let p_bf16 = lower(&g_bf16, 0, &[(Rows, 49)], &sm121_bf16).expect("bf16 prep lowers");
+    assert_eq!(
+        p_bf16.steps[0].kernel.shape(),
+        Some(Shape::grid((10, 1), 256))
     );
     assert_eq!(
         override_entry(&p121_nat_k256.steps[1].kernel.source()),

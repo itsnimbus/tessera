@@ -348,11 +348,11 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
 }
 
 #define MLA_DEF(NAME, NAME512, T, FMT) \
-    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
+    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off MLA_EXTRA_PARAMS) { \
         __shared__ mla_smem sm; \
         mla_attend_body<FMT, 576u>(MLA_PACK_ARGS, sm); \
     } \
-    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME512(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
+    extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void NAME512(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off MLA_EXTRA_PARAMS) { \
         __shared__ mla_smem sm; \
         mla_attend_body<FMT, 512u>(MLA_PACK_ARGS, sm); \
     }
@@ -516,20 +516,29 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
     mla_stage st = mla_stage_for(a);
     u32 qa[5][4], q_sa[5];
     bool ok0 = h0 + g < a.heads, ok8 = h0 + g + 8u < a.heads;
-    const mma::x_t* q0 = ok0 ? (a.q + u64(row * a.heads + h0 + g) * 576ull) : nullptr;
-    const mma::x_t* q8 = ok8 ? (a.q + u64(row * a.heads + h0 + g + 8u) * 576ull) : nullptr;
+    u64 n_off = u64(row) * a.q_nope_rs + u64(h0 + g) * a.q_nope_hs;
+    const mma::x_t* q0 = ok0 ? (a.q + n_off) : nullptr;
+    const mma::x_t* q8 = ok8 ? (a.q + n_off + u64(8u) * a.q_nope_hs) : nullptr;
+    u64 r_off = u64(row) * a.q_rope_rs + u64(h0 + g) * a.q_rope_hs + a.q_rope_off;
+    const mma::x_t* qr0 = ok0 ? (a.q_rope + r_off) : nullptr;
+    const mma::x_t* qr8 = ok8 ? (a.q_rope + r_off + u64(8u) * a.q_rope_hs) : nullptr;
 #pragma unroll
     for (u32 s = 0u; s < 5u; s++) {
-        u32 k0 = (wl * 5u + s) * 32u + (t << 2u);
+        u32 step = wl * 5u + s;
+        u32 k0 = step * 32u + (t << 2u);
         float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), b0 = a0, a1 = a0, b1 = a0;
         if (k0 < 576u) {
+            bool rope = step >= 16u;
+            u32 off = rope ? (k0 - 512u) : k0;
             if (ok0) {
-                a0 = mma::load_x4(q0 + k0);
-                b0 = mma::load_x4(q0 + k0 + 16u);
+                const mma::x_t* p0 = (rope ? qr0 : q0) + off;
+                a0 = mma::load_x4(p0);
+                b0 = mma::load_x4(p0 + 16u);
             }
             if (ok8) {
-                a1 = mma::load_x4(q8 + k0);
-                b1 = mma::load_x4(q8 + k0 + 16u);
+                const mma::x_t* p8 = (rope ? qr8 : q8) + off;
+                a1 = mma::load_x4(p8);
+                b1 = mma::load_x4(p8 + 16u);
             }
         }
         float inv0, inv1;
@@ -710,7 +719,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
     const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, \
     u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, \
     u32 page_shift, u32 has_sinks, const u8* kv_host, const u32* stage, u32 stage_ids_off, \
-    u32 stage_kv_off
+    u32 stage_kv_off MLA_EXTRA_PARAMS
 
 extern "C" __global__ __launch_bounds__(256, MLA_MIN_BLOCKS) void tessera_mla_attend_fp8_v512(MLA_V512_PARAMS) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200

@@ -566,7 +566,7 @@ impl Text {
                 (head, kind, index)
             }
             Dialect::OpenCl => (
-                head(dialect),
+                format!("{}{}", head(dialect), crate::tile::OPENCL),
                 "__attribute__((intel_reqd_sub_group_size(32))) kernel void".into(),
                 "    u32 gid = get_global_id(0);\n    u32 lid = get_local_id(0);\n",
             ),

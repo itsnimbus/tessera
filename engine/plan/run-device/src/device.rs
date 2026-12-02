@@ -355,12 +355,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Whether `steps` can record into one device graph.
     pub(crate) fn can_record(&self, steps: &Range<usize>) -> bool {
-        // Skip Metal graphs when profiling or paging.
-        let metal_skip =
-            D::BACKEND == Backend::Metal && (self.base.profile.is_some() || self.pager.is_some());
+        // Non-CUDA dialects time steps with stamps, not in-graph marks.
+        let profile_skip = Dialect::of(D::BACKEND) != Dialect::Cuda && self.base.profile.is_some();
+        let metal_skip = D::BACKEND == Backend::Metal && self.pager.is_some();
         let marked_skip = self.base.profile.is_some() && self.has_marked_step(steps);
         self.launching.graphs
             && self.ctx.graphs()
+            && !profile_skip
             && !metal_skip
             && !marked_skip
             && !self.resident[steps.clone()].contains(&true)

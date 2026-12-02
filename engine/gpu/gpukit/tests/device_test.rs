@@ -166,6 +166,45 @@ kernel void add(global uint *out, uint value) {
         let mut bytes = [0u8; 16];
         ctx.download(dst.device_ptr(), &mut bytes)?;
         assert_eq!(bytes, [5u32.to_ne_bytes(); 4].concat().as_slice());
+
+        let k = ctx.compile(SOURCE, "add")?;
+        assert!(ctx.stats(&k).is_some());
+        ctx.zero(src.device_ptr(), 16)?;
+        let graph = ctx.capture(|| -> Result<(), Error> {
+            for value in [2, 3] {
+                let mut args = KernelArgs::new();
+                args.device_ptr(src.device_ptr()).u32(value);
+                launch_1d(ctx, &k, 4, &mut args)?;
+            }
+            Ok(())
+        })?;
+        assert!(ctx.stamp()?);
+        ctx.replay(&graph)?;
+        ctx.replay(&graph)?;
+        assert!(ctx.stamp()?);
+        let gaps = ctx.stamps()?;
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0] > 0.0);
+        ctx.download(src.device_ptr(), &mut bytes)?;
+        assert_eq!(bytes, [10u32.to_ne_bytes(); 4].concat().as_slice());
+        let pinned = DeviceBuffer::pinned(ctx, 16)?;
+        pinned.write_bytes(&bytes)?;
+        let mut back = [0u8; 16];
+        pinned.read_bytes(&mut back)?;
+        assert_eq!(back, bytes);
+
+        if let Ok(peer) = intel::Context::new(1) {
+            let handle = ctx.ipc_export(src.device_ptr())?;
+            let remote = peer.ipc_open(handle)?;
+            let kp = peer.compile(SOURCE, "add")?;
+            let mut args = KernelArgs::new();
+            args.device_ptr(remote).u32(7);
+            launch_1d(&peer, &kp, 4, &mut args)?;
+            peer.finish()?;
+            peer.ipc_close(remote);
+            ctx.download(src.device_ptr(), &mut bytes)?;
+            assert_eq!(bytes, [17u32.to_ne_bytes(); 4].concat().as_slice());
+        }
         Ok(())
     }
 }

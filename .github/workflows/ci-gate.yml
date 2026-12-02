@@ -1,0 +1,89 @@
+name: CI gate
+
+# Evaluates a completed CI run from main's trusted context, posts the
+# stickler PR comment and size-review labels (including for fork PRs),
+# and creates a check run on the tested commit.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI workflow run ID to evaluate
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  checks: write
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  gate:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.event == 'pull_request' ||
+      github.event.workflow_run.event == 'merge_group' ||
+      github.event.workflow_run.event == 'push'
+    runs-on: orble-1
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          WR_ID: ${{ github.event.workflow_run.id }}
+          WR_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          WR_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            info=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN_ID" \
+              --jq '[.id, .run_attempt, .event, .head_sha] | @tsv')
+            IFS=$(printf '\t') read -r id attempt event sha <<EOF
+          $info
+          EOF
+          else
+            id=$WR_ID
+            attempt=$WR_ATTEMPT
+            event=$WR_EVENT
+            sha=$WR_SHA
+          fi
+          printf 'id=%s\nattempt=%s\nevent=%s\nsha=%s\n' \
+            "$id" "$attempt" "$event" "$sha" >> "$GITHUB_OUTPUT"
+      - uses: kindlingai/tessera-stickler@v0.4.20
+        with:
+          include: none
+      - if: steps.meta.outputs.event == 'pull_request'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.meta.outputs.id }}
+          github-token: ${{ github.token }}
+          pattern: checks-*
+          path: ${{ runner.temp }}/checks
+          merge-multiple: true
+      - if: steps.meta.outputs.event == 'pull_request'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.meta.outputs.id }}
+          github-token: ${{ github.token }}
+          name: stickler-review
+          path: ${{ runner.temp }}/review
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_RUN_ID: ${{ github.run_id }}
+          CI_RUN_ID: ${{ steps.meta.outputs.id }}
+          CI_RUN_ATTEMPT: ${{ steps.meta.outputs.attempt }}
+          CI_EVENT: ${{ steps.meta.outputs.event }}
+          CI_SHA: ${{ steps.meta.outputs.sha }}
+          CHECKS_DIR: ${{ runner.temp }}/checks
+          REVIEW_FILE: ${{ runner.temp }}/review/review.txt
+          CHECK_NAME: ci-gate
+        run: tools/scripts/ci-gate.sh

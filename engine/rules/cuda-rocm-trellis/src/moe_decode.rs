@@ -58,38 +58,39 @@ fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
     find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
-/// Groups decoded MoE picks by expert into 8-row tiles.
+/// Groups routed MoE picks by expert into fixed-height tiles.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "picked_trellis_dec_group",
+    name = "picked_trellis_moe_group",
     order = Order::PerConfig,
     source = trellis_source_with("ptr_group", [("MMA_ONLY_KIND", 4)]),
-    launches = dec_group_launches,
-    load = dec_group_load,
-    load_key = tessera_lower::load_key((self.total_rows, self.count, self.first)),
+    launches = moe_group_launches,
+    load = moe_group_load,
+    load_key = tessera_lower::load_key((self.total_rows, self.count, self.first, self.bm)),
     needs = needs(Backend::Cuda, GROUP_SMEM, THREADS),
-    accepts = dec_group_accepts,
-    emits = dec_group_emits,
-    sizes = [self.total_rows, self.count, DEC_BM],
+    accepts = moe_group_accepts,
+    emits = moe_group_emits,
+    sizes = [self.total_rows, self.count, self.bm],
     work = self.total_rows + self.count,
     shared,
     unproven,
 )]
-struct DecGroup {
-    total_rows: usize,
-    count: usize,
-    first: usize,
+pub(crate) struct MoeGroup {
+    pub(crate) total_rows: usize,
+    pub(crate) count: usize,
+    pub(crate) first: usize,
+    pub(crate) bm: usize,
 }
 
-fn dec_group_accepts(_: &DecGroup, input: usize, form: &dyn Stored) -> bool {
+fn moe_group_accepts(_: &MoeGroup, input: usize, form: &dyn Stored) -> bool {
     input == 0 && form.name() == "u32"
 }
 
-fn dec_group_emits(_: &DecGroup, form: &dyn Stored) -> bool {
+fn moe_group_emits(_: &MoeGroup, form: &dyn Stored) -> bool {
     form.name() == "u32"
 }
 
-fn dec_group_launches(g: &DecGroup, step: &Step) -> Vec<Launch> {
+fn moe_group_launches(g: &MoeGroup, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args: vec![
             step.read(0),
@@ -97,7 +98,7 @@ fn dec_group_launches(g: &DecGroup, step: &Step) -> Vec<Launch> {
             Arg::count(g.total_rows),
             Arg::count(g.count),
             Arg::count(g.first),
-            Arg::count(DEC_BM),
+            Arg::count(g.bm),
         ],
         shape: Shape::Grid {
             across: 1,
@@ -107,13 +108,13 @@ fn dec_group_launches(g: &DecGroup, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn dec_group_load(g: &DecGroup, _: usize) -> Option<Load> {
+fn moe_group_load(g: &MoeGroup, _: usize) -> Option<Load> {
     Some(Load {
         threads: THREADS,
         group: THREADS,
         trips: g.total_rows.div_ceil(THREADS) as f64,
         reads: vec![(4 * g.total_rows) as f64],
-        written: (4 * meta_len(g.total_rows, g.count, DEC_BM)) as f64,
+        written: (4 * meta_len(g.total_rows, g.count, g.bm)) as f64,
         flight: 64.0,
         ..Load::default()
     })
@@ -365,6 +366,36 @@ fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
+pub(crate) fn down_two_phase(
+    out_rows: usize,
+    out_dim: usize,
+    down_grid: usize,
+    dual_ob: bool,
+    zero_args: Vec<Arg>,
+    main_args: Vec<Arg>,
+) -> Vec<Launch> {
+    let n_ob = out_dim / BLOCK;
+    let across = if dual_ob { n_ob.div_ceil(2) } else { n_ob };
+    vec![
+        Launch {
+            args: zero_args,
+            shape: Shape::Grid {
+                across: (out_rows * out_dim / 4).div_ceil(THREADS),
+                down: 1,
+                threads: THREADS,
+            },
+        },
+        Launch {
+            args: main_args,
+            shape: Shape::Grid {
+                across,
+                down: down_grid,
+                threads: THREADS,
+            },
+        },
+    ]
+}
+
 fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
     let has_sg = (k.flags & DEC_HAS_SIGNS_OUT) != 0;
     let make_args = |flags: u32| {
@@ -389,25 +420,14 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             Arg::value(&k.gate_cap),
         ]
     };
-    let zero = Launch {
-        args: make_args(k.flags | DEC_ZERO_PHASE),
-        shape: Shape::Grid {
-            across: (k.rows * k.out_dim / 4).div_ceil(THREADS),
-            down: 1,
-            threads: THREADS,
-        },
-    };
-    let n_ob = k.out_dim / BLOCK;
-    let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
-    let main = Launch {
-        args: make_args(k.flags),
-        shape: Shape::Grid {
-            across,
-            down: k.max_slots,
-            threads: THREADS,
-        },
-    };
-    vec![zero, main]
+    down_two_phase(
+        k.rows,
+        k.out_dim,
+        k.max_slots,
+        k.dual_ob,
+        make_args(k.flags | DEC_ZERO_PHASE),
+        make_args(k.flags),
+    )
 }
 
 fn down_load(k: &DecDown, _: usize) -> Option<Load> {
@@ -475,8 +495,31 @@ fn match_signs_in(tree: &Tree, x_t: T, hidden: usize) -> Option<(T, bool, T, boo
     None
 }
 
-/// Fuses decode rotated trellis MoE stages through Mix.
-fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+pub(crate) struct MoeChain {
+    pub(crate) w_t: T,
+    pub(crate) rows: usize,
+    pub(crate) k_top: usize,
+    pub(crate) out_dim: usize,
+    pub(crate) total_rows: usize,
+    pub(crate) down: Coded,
+    pub(crate) down_reads: Vec<T>,
+    pub(crate) dk2: u32,
+    pub(crate) dbook: u32,
+    pub(crate) gate: Coded,
+    pub(crate) gate_reads: Vec<T>,
+    pub(crate) gk2: u32,
+    pub(crate) gbook: u32,
+    pub(crate) up: Coded,
+    pub(crate) up_reads: Vec<T>,
+    pub(crate) uk2: u32,
+    pub(crate) ubook: u32,
+    pub(crate) x_in: T,
+    pub(crate) x_bf16: bool,
+    pub(crate) signs_in: Option<(T, bool)>,
+    pub(crate) pre_min: usize,
+}
+
+pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
     let node = tree.node(at);
     let Term::Op(Op::Mix(axis)) = node.term else {
         return None;
@@ -498,12 +541,11 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let k_top = xs[ax];
     let rows: usize = xs[..ax].iter().product();
     let out_dim = xs[ax + 1];
-    let tune = DecodeMoeTune::of(&tree.knobs);
+    let total_rows = rows * k_top;
     if rows == 0
-        || rows > tune.max_rows()
         || k_top <= 1
         || u16::try_from(k_top).is_err()
-        || tree.elements(w_t) != rows * k_top
+        || tree.elements(w_t) != total_rows
         || tree.elements(at) != rows * out_dim
     {
         return None;
@@ -511,11 +553,10 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     let (down, down_reads) = Coded::find_capped(tree, down_at, BLOCK)?;
     let (dk2, dbook) = parse_trellis(&down)?;
-    let total_rows = rows * k_top;
+    let pre_min = prefill_min_rows(tree, down.count);
     let down_ok = down.turned
         && matches!(down.post, 0 | 1)
-        && (down.repeat, down.n, down.rows) == (1, out_dim, total_rows)
-        && total_rows < prefill_min_rows(tree, down.count);
+        && (down.repeat, down.n, down.rows) == (1, out_dim, total_rows);
     if !down_ok {
         return None;
     }
@@ -579,6 +620,62 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
         None => (gate_reads[0], gate.x_bf16, None),
     };
+    Some(MoeChain {
+        w_t,
+        rows,
+        k_top,
+        out_dim,
+        total_rows,
+        down,
+        down_reads,
+        dk2,
+        dbook,
+        gate,
+        gate_reads,
+        gk2,
+        gbook,
+        up,
+        up_reads,
+        uk2,
+        ubook,
+        x_in,
+        x_bf16,
+        signs_in,
+        pre_min,
+    })
+}
+
+/// Fuses decode rotated trellis MoE stages through Mix.
+fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let tune = DecodeMoeTune::of(&tree.knobs);
+    let m = match_moe_chain(tree, at)?;
+    if m.rows > tune.max_rows() || m.total_rows >= m.pre_min {
+        return None;
+    }
+    let node = tree.node(at);
+    let MoeChain {
+        w_t,
+        rows,
+        k_top,
+        out_dim,
+        total_rows,
+        down,
+        down_reads,
+        dk2,
+        dbook,
+        gate,
+        gate_reads,
+        gk2,
+        gbook,
+        up,
+        up_reads,
+        uk2,
+        ubook,
+        x_in,
+        x_bf16,
+        signs_in,
+        ..
+    } = m;
 
     let grouped = rows >= tune.group_min_rows();
     let max_slots = if grouped {
@@ -637,10 +734,11 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mut drafts = Vec::with_capacity(4);
     let ids_read = if grouped {
         drafts.push(Draft::new(
-            DecGroup {
+            MoeGroup {
                 total_rows,
                 count: down.count,
                 first: down.first,
+                bm: DEC_BM,
             },
             [Read::Node(down_reads[2])],
             meta_len(total_rows, down.count, DEC_BM),

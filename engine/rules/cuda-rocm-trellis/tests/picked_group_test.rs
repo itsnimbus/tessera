@@ -342,7 +342,13 @@ fn cuda_mix_bf16_cancel() {
         if out_bf16 {
             pins.outputs = BF16_FORM;
         }
-        let dev = base_dev.clone().with_compute(Compute::Bf16).pinned(pins);
+        let recipe = tessera_lower::Recipe {
+            pins,
+            compute: Compute::Bf16,
+            favor: with_wts.then(|| "picked_trellis_prefill".into()),
+            ..tessera_lower::Recipe::default()
+        };
+        let dev = base_dev.clone().with(&recipe);
         let plan = lower(g, 0, &[(Rows, m as u64)], &dev).unwrap();
         if with_wts {
             assert!(plan.steps.iter().any(|s| matches!(

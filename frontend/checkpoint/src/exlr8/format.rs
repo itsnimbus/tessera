@@ -298,11 +298,16 @@ pub(crate) fn packed_dense(
                 fmt if block_form(fmt).is_some() => {
                     blocks(f, matrix, &r, range.unwrap_or((0, r.out)))
                 }
-                BF16 => {
-                    let tensor = format!("{matrix}.bf16");
+                BF16 | FP32 => {
+                    let (ext, width) = if r.format == BF16 {
+                        ("bf16", 2u64)
+                    } else {
+                        ("fp32", 4u64)
+                    };
+                    let tensor = format!("{matrix}.{ext}");
                     match range {
                         Some((first, count)) => {
-                            let stride = 2 * r.inp as u64;
+                            let stride = width * r.inp as u64;
                             f.bytes_at(&tensor, first as u64 * stride, Some(count as u64 * stride))
                         }
                         None => f.bytes(&tensor),
@@ -593,6 +598,15 @@ pub(crate) fn verify_dense(base: &File, shard: &str, stem: &str) -> Result<(), E
             let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
             let (sq, ss) = if in_side { (1, 1) } else { (128, 4) };
             hash_blocks(base, &label, [(&q, sq), (&s, ss)], &[], &want)?;
+        }
+        BF16 | FP32 => {
+            let ext = if rec.format == BF16 { "bf16" } else { "fp32" };
+            let data = format!("{stem}.{ext}");
+            for (idx, &exp) in want.iter().enumerate() {
+                let mut h = Xxh64::new();
+                h.update(&slice_dim0(base, &data, 128 * idx, 128 * (idx + 1))?);
+                check_sum(&label, idx, h.finish(), exp)?;
+            }
         }
         0 if is_int8 => {
             let (q, s) = (format!("{stem}.q8"), format!("{stem}.s8"));

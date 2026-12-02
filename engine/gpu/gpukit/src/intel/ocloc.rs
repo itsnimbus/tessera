@@ -159,7 +159,6 @@ impl Compiler {
             c"-device",
             &target,
             c"-spv_only",
-            c"-q",
             c"-options",
             &options,
         ];

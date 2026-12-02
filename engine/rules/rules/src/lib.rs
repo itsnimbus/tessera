@@ -4,6 +4,7 @@ use tessera_attention as _;
 use tessera_cpu as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_kernels as _;
+use tessera_cuda_linear as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;

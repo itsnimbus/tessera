@@ -505,9 +505,9 @@ fn cuda_prefill_mix_axis0() {
         .pin("w.gate", form)
         .pin("w.down", form);
     let dev = Device::default()
-        .on(cuda)
+        .on(cuda.clone())
         .with_compute(Compute::Bf16)
-        .pinned(pins);
+        .pinned(pins.clone());
     let plan = lower(
         &moe_mix_graph(8, 4, 0, false, false),
         0,
@@ -515,14 +515,22 @@ fn cuda_prefill_mix_axis0() {
         &dev,
     )
     .unwrap();
-    assert_ne!(plan.steps.last().unwrap().rule, "picked_trellis_prefill");
+    let last_rule = plan.steps.last().unwrap().rule;
+    assert_ne!(last_rule, "picked_trellis_prefill");
+    assert_ne!(last_rule, "picked_trellis_moe_prefill");
 
+    let dev_pf = Device::default().on(cuda).with(&Recipe {
+        pins,
+        compute: Compute::Bf16,
+        favor: Some("picked_trellis_prefill".into()),
+        ..Recipe::default()
+    });
     // Positive Mix(1) fuses down+Mix and reports Order::Any.
     let plan1 = lower(
         &moe_mix_graph(8, 4, 1, false, false),
         0,
         &[(Rows, 512)],
-        &dev,
+        &dev_pf,
     )
     .unwrap();
     assert_eq!(plan1.steps.last().unwrap().rule, "picked_trellis_prefill");
@@ -547,10 +555,12 @@ fn cuda_prefill_mix_axis0() {
         (p.activations, p.outputs) = (BF16_FORM, BF16_FORM);
         p
     };
-    let dev_bf = Device::default()
-        .on(cuda_platform())
-        .with_compute(Compute::Bf16)
-        .pinned(bf_pins(form));
+    let dev_bf = Device::default().on(cuda_platform()).with(&Recipe {
+        pins: bf_pins(form),
+        compute: Compute::Bf16,
+        favor: Some("picked_trellis_prefill".into()),
+        ..Recipe::default()
+    });
     for bf_w in [false, true] {
         let p = lower(
             &moe_mix_graph(8, 4, 1, true, bf_w),
@@ -627,10 +637,12 @@ fn cuda_prefill_mix_axis0() {
             .map(|i| 0.5 + 0.005 * (i % 128) as f32)
             .collect(),
     );
-    let dev_gpu = Device::default()
-        .on(platform)
-        .with_compute(Compute::Bf16)
-        .pinned(bf_pins(form_k3));
+    let dev_gpu = Device::default().on(platform).with(&Recipe {
+        pins: bf_pins(form_k3),
+        compute: Compute::Bf16,
+        favor: Some("picked_trellis_prefill".into()),
+        ..Recipe::default()
+    });
     let run_mix = |top_k: usize| -> Vec<f32> {
         let plan = lower(
             &moe_mix_graph(experts as u64, top_k as u64, 1, true, true),

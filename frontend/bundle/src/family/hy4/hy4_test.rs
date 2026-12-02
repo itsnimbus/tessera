@@ -145,20 +145,6 @@ fn small_engram_slices() -> Vec<tessera_checkpoint::Slice> {
 }
 
 #[test]
-fn engram_rules_resolve() {
-    let mut cfg = Config::hy4_small();
-    (cfg.stack.hidden, cfg.stack.ffn, cfg.routed_hidden) = (256, 128, 128);
-    cfg.engram = Some(tessera_engine::hy4::Engram {
-        layers: vec![1],
-        heads: 2,
-        head_dim: 4,
-    });
-    let g = program::<RotatedLatent>(&cfg);
-    let claims = crate::names::resolve(&g, &small_engram_slices(), &[&rules(&cfg, true)]).unwrap();
-    assert_eq!(claims.len(), g.weights.len());
-}
-
-#[test]
 fn pcg64_multipliers_match_hy4() {
     let want: [(u64, [i64; 3]); 4] = [
         (

@@ -3,8 +3,9 @@
 # Also lists files both PRs change that merge cleanly.
 # Keeps one notice comment on each PR with those lists. Deletes the
 # notice when both lists are empty, or when the PR conflicts with
-# main. Writes only when the text changes. Fails on
-# errors only.
+# main. Adds held-rebase when a PR conflicts with main and removes
+# held-rebase once it merges cleanly. Writes only when the text or
+# label changes. Fails on errors only.
 # Each list line reads "- conflict #<n>: <files>" or "- shared #<n>: <files>".
 # Needs GH_TOKEN, GITHUB_REPOSITORY and MAIN.
 set -e
@@ -27,6 +28,9 @@ query($owner: String!, $name: String!, $base: String!, $endCursor: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number headRefOid
+        labels(first: 100) {
+          nodes { name }
+        }
         comments(first: 100) {
           pageInfo { hasNextPage }
           nodes { databaseId body author { login } }
@@ -35,18 +39,19 @@ query($owner: String!, $name: String!, $base: String!, $endCursor: String) {
     }
   }
 }' >"$tmp/prs" || fail "Could not read the open PRs."
-# Lines: "<n> <head> <notice id or -> <more comments>".
+# Lines: "<n> <head> <held-rebase> <notice id or -> <more comments>".
 jq -rs --arg marker "$marker" '[.[].data.repository.pullRequests.nodes[]][]
     | ([.comments.nodes[] | select(.author.login == "github-actions"
         and (.body | startswith($marker)))][0]) as $notice
-    | "\(.number) \(.headRefOid) \($notice.databaseId // "-") \(.comments.pageInfo.hasNextPage)"' \
+    | ([.labels.nodes[] | select(.name == "held-rebase")] | length > 0) as $held
+    | "\(.number) \(.headRefOid) \($held) \($notice.databaseId // "-") \(.comments.pageInfo.hasNextPage)"' \
     "$tmp/prs" >"$tmp/open" || fail "Could not parse the open PRs."
 
 # Sets nid to the notice comment id of PR $1, or to nothing.
 # Writes the notice text to $tmp/old.
 notice_id() {
     grep "^$1 " "$tmp/open" >"$tmp/line"
-    read -r _ _ nid more <"$tmp/line"
+    read -r _ _ _ nid more <"$tmp/line"
     if [ "$nid" = - ] && [ "$more" = true ]; then
         gh api --paginate "$repo/issues/$1/comments" --jq ".[] | select(.user.login == \"github-actions[bot]\"
             and (.body | startswith(\"$marker\"))) | .id" >"$tmp/id" </dev/null ||
@@ -91,17 +96,35 @@ post_notice() {
     echo "#$1: notice edited."
 }
 
-# GitHub already marks a PR that conflicts with main.
+# Adds held-rebase to PR $1 unless it already has the label.
+add_rebase_hold() {
+    [ "$2" != true ] || return 0
+    gh api "$repo/issues/$1/labels" -f "labels[]=held-rebase" >/dev/null </dev/null ||
+        fail "Could not add held-rebase on #$1."
+    echo "#$1: added held-rebase."
+}
+
+# Removes held-rebase from PR $1 when it has the label.
+clear_rebase_hold() {
+    [ "$2" = true ] || return 0
+    gh api -X DELETE "$repo/issues/$1/labels/held-rebase" >/dev/null </dev/null ||
+        fail "Could not remove held-rebase on #$1."
+    echo "#$1: removed held-rebase."
+}
+
+# Marks PRs that conflict with main with held-rebase and clears it when clean.
 : >"$tmp/ready"
-while read -r n sha _; do
+while read -r n sha held _; do
     git fetch -q origin "$MAIN" "$sha" || fail "Could not fetch #$n."
     code=0
     git merge-tree --write-tree "$main" "$sha" >/dev/null || code=$?
     [ "$code" -le 1 ] || fail "git merge-tree failed on #$n."
     if [ "$code" -eq 1 ]; then
         clear_notice "$n"
+        add_rebase_hold "$n" "$held"
         continue
     fi
+    clear_rebase_hold "$n" "$held"
     echo "$n $sha" >>"$tmp/ready"
     git diff --name-only "$main...$sha" >"$tmp/diff" || fail "git diff failed on #$n."
     sort "$tmp/diff" >"$tmp/files-$n"

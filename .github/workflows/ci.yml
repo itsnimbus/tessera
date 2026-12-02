@@ -140,11 +140,20 @@ jobs:
       # Lint reads the workspace through cargo metadata.
       - uses: dtolnay/rust-toolchain@1.99.1
       - id: stickler
-        uses: kindlingai/tessera-stickler@v0.4.18
+        uses: kindlingai/tessera-stickler@v0.4.20
         with:
           exclude: simcheck
           artifact-name: checks-stickler
-      # Fork PRs get a read-only token. pr-gate.sh then fails success.
+      # Fork PRs get a read-only token. ci-gate.yml reads this artifact.
+      - if: always() && steps.stickler.outputs.review != ''
+        env:
+          REVIEW: ${{ steps.stickler.outputs.review }}
+        run: printf '%s\n' "$REVIEW" > "$RUNNER_TEMP/review.txt"
+      - if: always() && steps.stickler.outputs.review != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: stickler-review
+          path: ${{ runner.temp }}/review.txt
       - if: always() && steps.stickler.outputs.review != ''
         continue-on-error: true
         env:
@@ -165,7 +174,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
-      - uses: kindlingai/tessera-stickler@v0.4.18
+      - uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: none
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -351,7 +360,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: kindlingai/tessera-stickler@v0.4.18
+      - uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: simcheck
           artifact-name: checks-simcheck
@@ -372,7 +381,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.HEAD }}
-      - uses: kindlingai/tessera-stickler@v0.4.18
+      - uses: kindlingai/tessera-stickler@v0.4.20
         with:
           include: none
       - uses: actions/download-artifact@v4

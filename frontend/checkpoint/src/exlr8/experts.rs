@@ -3,7 +3,7 @@
 use super::format::{Xxh64, coded, read_checksums};
 use super::qheal::View;
 use crate::file::{Error, File};
-use crate::offer::{Slice, Stored};
+use crate::offer::{Offer, Slice, Stored};
 use std::collections::HashMap;
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
@@ -21,6 +21,7 @@ pub(crate) enum Proj {
 
 impl Proj {
     pub(crate) const ALL: [Self; 3] = [Self::Gate, Self::Up, Self::Down];
+    pub(crate) const NO_GATE: [Self; 2] = [Self::Up, Self::Down];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -54,8 +55,8 @@ pub(crate) struct Widths {
 
 /// Trellis forms for one layer's routed and shared projections.
 pub(crate) struct Forms {
-    pub(crate) routed: [&'static dyn Form; 3],
-    pub(crate) shared: Option<[&'static dyn Form; 3]>,
+    pub(crate) routed: [Option<&'static dyn Form>; 3],
+    pub(crate) shared: Option<[Option<&'static dyn Form>; 3]>,
 }
 
 impl Widths {
@@ -275,15 +276,23 @@ pub(crate) struct Sizes {
     pub(crate) shared_ffn: usize,
 }
 
+/// Whether the layer index stores gated 3-projection experts.
+pub(crate) fn has_gate(idx: &File) -> bool {
+    idx.slices()
+        .iter()
+        .any(|s| s.name.ends_with(".gate.svh") && !s.name.starts_with("shared."))
+}
+
 /// Routed and shared widths, experts, and ffn from index.
-pub(crate) fn sizes(idx: &File, gate_k2: u32, shared_gate_k2: u32) -> Option<Sizes> {
+pub(crate) fn sizes(idx: &File, probe_k2: u32, shared_k2: u32) -> Option<Sizes> {
     let hidden = idx.shape("signs.in")?[0];
     let shared_hidden = idx.shape("shared.signs.in").map_or(hidden, |s| s[0]);
-    let &[experts, ffn] = idx.shape(&format!("{}.gate.svh", width_tag(gate_k2)))? else {
+    let p = if has_gate(idx) { "gate" } else { "up" };
+    let &[experts, ffn] = idx.shape(&format!("{}.{p}.svh", width_tag(probe_k2)))? else {
         return None;
     };
     let shared_ffn = idx
-        .shape(&format!("shared.{}.gate.svh", width_tag(shared_gate_k2)))
+        .shape(&format!("shared.{}.{p}.svh", width_tag(shared_k2)))
         .and_then(|s| (s.len() == 2).then_some(s[1]))
         .unwrap_or(ffn);
     Some(Sizes {
@@ -337,23 +346,26 @@ pub(crate) fn offered(
             [s.shared_hidden, s.shared_ffn],
         ),
     ] {
+        let Some(rform) = forms.routed[p as usize] else {
+            continue;
+        };
         let name = p.name();
         let [rows, cols] = shape;
         let set = vec![s.experts, rows, cols];
         out.push(slice(
             format!("experts.{name}.weight"),
             set,
-            Stored::Form(forms.routed[p as usize]),
+            Stored::Form(rform),
         ));
         let (into, from) = (format!("experts.{name}.su"), format!("experts.{name}.sv"));
         out.push(slice(into, vec![s.experts, cols], Stored::F32));
         out.push(slice(from, vec![s.experts, rows], Stored::F32));
-        if let Some(shared) = forms.shared {
+        if let Some(sform) = forms.shared.and_then(|s| s[p as usize]) {
             let stem = format!("shared_experts.{name}_proj");
             out.push(slice(
                 format!("{stem}.weight"),
                 shared_shape.to_vec(),
-                Stored::Form(shared[p as usize]),
+                Stored::Form(sform),
             ));
             out.push(slice(
                 format!("{stem}.suh"),
@@ -678,13 +690,26 @@ pub(crate) fn verify_base(
         )));
     }
     let idx_k = format!("{tag}index");
-    if idx.dtype(&idx_k) != Some("I64") || idx.shape(&idx_k) != Some(&[e_count, 3, units, 2]) {
+    let gated = idx.shape(&format!("{tag}gate.svh")).is_some();
+    let n_projs = if gated { 3 } else { 2 };
+    let p_idx = match (gated, proj) {
+        (true, p) => p as usize,
+        (false, Proj::Up) => 0,
+        (false, Proj::Down) => 1,
+        (false, Proj::Gate) => {
+            return Err(Error::Format(format!(
+                "layer {layer} {tag}gate: absent in 2-projection index"
+            )));
+        }
+    };
+    if idx.dtype(&idx_k) != Some("I64") || idx.shape(&idx_k) != Some(&[e_count, n_projs, units, 2])
+    {
         return Err(Error::Format(format!(
             "layer {layer} {idx_k}: missing or malformed expert index"
         )));
     }
     let index = idx.i64s(&idx_k)?;
-    let want = read_checksums(idx, &format!("{tag}checksum"), &[e_count, 3, units])?;
+    let want = read_checksums(idx, &format!("{tag}checksum"), &[e_count, n_projs, units])?;
     let mix_k = format!("{pre}trellis.{p}.mix");
     let (tensor, cids) = if codes.shape(&mix_k).is_some() {
         let cb_k = format!("{pre}trellis.codebook");
@@ -715,14 +740,13 @@ pub(crate) fn verify_base(
         )));
     }
     let mut raw = vec![0u8; unit_bytes];
-    let p_idx = proj as usize;
     for j in 0..e_count {
         if mix.is_some_and(|each| each[j] != k2) {
             continue;
         }
         let blk = &block[j * blocks * 2..(j + 1) * blocks * 2];
         for u in 0..units {
-            let slot = (j * 3 + p_idx) * units + u;
+            let slot = (j * n_projs + p_idx) * units + u;
             let off = u64::try_from(index[slot * 2])
                 .map_err(|_| Error::Format(format!("{idx_k}: negative offset")))?;
             let len = u64::try_from(index[slot * 2 + 1])

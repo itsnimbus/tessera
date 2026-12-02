@@ -15,9 +15,11 @@ use tessera_lower::{
 const GQA256_WIDTH: usize = 256;
 const GQA256_STRIDE: usize = GQA256_WIDTH + 4;
 const GQA256_SMEM: usize = 22_016;
+const GQA256_FP8_SMEM: usize = 28_896;
 const GQA256_F32_FP8_SMEM: usize = 8_208;
 const GQA256_F32_SMEM: usize = 16_400;
 const GQA256_THREADS: usize = 256;
+const GQA256_FP8_TILE: usize = 32;
 const GQA256_REDUCE_THREADS: usize = 128;
 const GQA256_F32_MIN_GROUPS: usize = 32;
 
@@ -31,7 +33,7 @@ tessera_lower::knob_table! {
     splits, knob 1..=32, unset;
     split_goal, knob 1..=2048, unset;
     split_cap = 32, knob 1..=32;
-    min_blocks, knob 1..=3, unset;
+    min_blocks, knob 1..=4, unset;
     reduce_min_blocks, knob 1..=8, unset;
 }
 
@@ -164,26 +166,29 @@ struct FastGqa256 {
     entry: &'static str,
 }
 
+fn gqa256_tile(exact: bool, kv: &str) -> usize {
+    match (exact, kv) {
+        (true, "f32") => 8,
+        (false, "fp8") => GQA256_FP8_TILE,
+        _ => 16,
+    }
+}
+
 impl FastGqa256 {
     fn hgroups(&self) -> usize {
         self.kv_heads * (self.heads / self.kv_heads).div_ceil(16)
     }
 
     fn tile_keys(&self) -> usize {
-        if self.exact && self.kv_form.name() == "f32" {
-            8
-        } else {
-            16
-        }
+        gqa256_tile(self.exact, self.kv_form.name())
     }
 
     fn smem(&self) -> usize {
-        if !self.exact {
-            GQA256_SMEM
-        } else if self.kv_form.name() == "fp8" {
-            GQA256_F32_FP8_SMEM
-        } else {
-            GQA256_F32_SMEM
+        match (self.exact, self.kv_form.name()) {
+            (false, "fp8") => GQA256_FP8_SMEM,
+            (false, _) => GQA256_SMEM,
+            (true, "fp8") => GQA256_F32_FP8_SMEM,
+            (true, _) => GQA256_F32_SMEM,
         }
     }
 }
@@ -211,10 +216,10 @@ fn gqa256_needs(k: &FastGqa256) -> Needs {
 }
 
 fn gqa256_attn_source(k: &FastGqa256) -> Source {
-    let (base, key) = if k.exact {
-        (gqa256_f32_source(), "GQA256_F32_MIN_BLOCKS")
-    } else {
-        (gqa256_source(), "GQA256_MIN_BLOCKS")
+    let (base, key) = match (k.exact, k.kv_form.name()) {
+        (true, _) => (gqa256_f32_source(), "GQA256_F32_MIN_BLOCKS"),
+        (false, "fp8") => (gqa256_source(), "GQA256_FP8_MIN_BLOCKS"),
+        (false, _) => (gqa256_source(), "GQA256_MIN_BLOCKS"),
     };
     let def = k.min_blocks.map(|v| (key, v as usize));
     gqa256_fixed(base, k.entry, io_defs(def, k.x_bf16, k.y_bf16, false))
@@ -457,11 +462,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
             tune.min_groups
         )));
     }
-    let tile = if exact && kv_form.name() == "f32" {
-        8
-    } else {
-        16
-    };
+    let tile = gqa256_tile(exact, kv_form.name());
     let splits = gqa256_splits(groups, picks, tile, tune);
     let tile_u64 = tile as u64;
     let span_u64 = u64::try_from(picks)
