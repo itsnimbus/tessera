@@ -271,11 +271,11 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
 }
 
 #define MLA64_DEF(NAME, NAME512, T, FMT) \
-    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
+    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off MLA_EXTRA_PARAMS) { \
         extern __shared__ u8 raw_smem[]; \
         mla64_attend_body<FMT, 576u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); \
     } \
-    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME512(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off) { \
+    extern "C" __global__ __launch_bounds__(512, MLA64_MIN_BLOCKS) void NAME512(const mma::x_t* q, const T* kv, const u32* ids, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 picks, u32 from_list, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* kv_host, const u32* stage, u32 stage_ids_off, u32 stage_kv_off MLA_EXTRA_PARAMS) { \
         extern __shared__ u8 raw_smem[]; \
         mla64_attend_body<FMT, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); \
     }

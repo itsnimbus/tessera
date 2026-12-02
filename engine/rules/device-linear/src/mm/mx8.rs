@@ -57,6 +57,11 @@ pub(super) fn mxfp8_pre_len(m: usize, k: usize) -> usize {
     (m * k / 128) * 33
 }
 
+fn mx8_prep_blocks(m: usize, k: usize, x_bf16: bool) -> usize {
+    let per_group = if x_bf16 { 128 } else { 64 };
+    (m * (k / 32)).div_ceil(per_group)
+}
+
 pub(super) fn r64_is_k512(k: usize, ks: usize) -> bool {
     k.is_multiple_of(512) && ((k / 256) / ks).is_multiple_of(2)
 }
@@ -105,7 +110,7 @@ pub(super) fn mx8_defs(
         ),
     ),
     launches = mx8_prep_launches,
-    shape = Shape::grid(((self.k / 32).div_ceil(32), self.m), 256),
+    shape = Shape::grid((mx8_prep_blocks(self.m, self.k, self.x_bf16), 1), 256),
     load = mx8_prep_load,
     load_key = tessera_lower::load_key((self.m, self.k, self.min_blocks, self.x_bf16)),
     shared,
@@ -130,10 +135,10 @@ fn mx8_prep_needs() -> Needs {
 }
 
 fn mx8_prep_load(p: &Mxfp8Prep, _: usize) -> Option<Load> {
-    let (across, down) = ((p.k / 32).div_ceil(32), p.m);
+    let groups = mx8_prep_blocks(p.m, p.k, p.x_bf16);
     let x_elem = if p.x_bf16 { 2 } else { 4 };
     let mut load = Load {
-        threads: across * down * 256,
+        threads: groups * 256,
         group: 256,
         trips: 1.0,
         reads: vec![(x_elem * p.m * p.k) as f64],

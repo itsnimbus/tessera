@@ -221,6 +221,8 @@ struct mla_args {
     u32 page_shift, has_sinks;
     const u32* stage;
     u32 stage_ids_off, stage_kv_off;
+    const mma::x_t* q_rope;
+    u32 q_nope_rs, q_nope_hs, q_rope_rs, q_rope_hs, q_rope_off;
 };
 
 struct mla_stage {
@@ -310,17 +312,25 @@ static __device__ __forceinline__ void mla_set_mask(
 
 template <bool USE_BF16>
 static __device__ __forceinline__ void mla_load_q(
-    const mma::x_t* q, u32 row, u32 heads, u32 h0, u32 wl, u32 g, u32 t, u32 q_reg[9][4]) {
-    bool ok0 = h0 + g < heads, ok8 = h0 + g + 8u < heads;
-    const mma::x_t* q0 = ok0 ? (q + u64(row * heads + h0 + g) * 576ull) : nullptr;
-    const mma::x_t* q8 = ok8 ? (q + u64(row * heads + h0 + g + 8u) * 576ull) : nullptr;
+    const mla_args& a, u32 row, u32 h0, u32 wl, u32 g, u32 t, u32 q_reg[9][4]) {
+    bool ok0 = h0 + g < a.heads, ok8 = h0 + g + 8u < a.heads;
+    u64 n_off = u64(row) * a.q_nope_rs + u64(h0 + g) * a.q_nope_hs;
+    const mma::x_t* q0 = ok0 ? (a.q + n_off) : nullptr;
+    const mma::x_t* q8 = ok8 ? (a.q + n_off + u64(8u) * a.q_nope_hs) : nullptr;
+    u64 r_off = u64(row) * a.q_rope_rs + u64(h0 + g) * a.q_rope_hs + a.q_rope_off;
+    const mma::x_t* qr0 = ok0 ? (a.q_rope + r_off) : nullptr;
+    const mma::x_t* qr8 = ok8 ? (a.q_rope + r_off + u64(8u) * a.q_rope_hs) : nullptr;
 #pragma unroll
     for (u32 s = 0u; s < 9u; s++) {
-        u32 k0 = (wl * 9u + s) * 16u + (t << 1);
-        q_reg[s][0] = ok0 ? attn_load_pack2<USE_BF16>(q0 + k0) : 0u;
-        q_reg[s][1] = ok8 ? attn_load_pack2<USE_BF16>(q8 + k0) : 0u;
-        q_reg[s][2] = ok0 ? attn_load_pack2<USE_BF16>(q0 + k0 + 8u) : 0u;
-        q_reg[s][3] = ok8 ? attn_load_pack2<USE_BF16>(q8 + k0 + 8u) : 0u;
+        u32 step = wl * 9u + s;
+        bool rope = step >= 32u;
+        u32 off = rope ? ((step - 32u) * 16u + (t << 1)) : (step * 16u + (t << 1));
+        const mma::x_t* p0 = ok0 ? ((rope ? qr0 : q0) + off) : nullptr;
+        const mma::x_t* p8 = ok8 ? ((rope ? qr8 : q8) + off) : nullptr;
+        q_reg[s][0] = ok0 ? attn_load_pack2<USE_BF16>(p0) : 0u;
+        q_reg[s][1] = ok8 ? attn_load_pack2<USE_BF16>(p8) : 0u;
+        q_reg[s][2] = ok0 ? attn_load_pack2<USE_BF16>(p0 + 8u) : 0u;
+        q_reg[s][3] = ok8 ? attn_load_pack2<USE_BF16>(p8 + 8u) : 0u;
     }
 }
 
@@ -369,15 +379,20 @@ static __device__ __forceinline__ bool mla_attend_init(
             a.part, a.sinks, a.has_sinks, win.row, a.heads, win.h0, nh, split, a.splits, threadIdx.x);
         return false;
     }
-    mla_load_q<USE_BF16>(a.q, win.row, a.heads, win.h0 + h_off, wl, g, t, q_reg);
+    mla_load_q<USE_BF16>(a, win.row, win.h0 + h_off, wl, g, t, q_reg);
 #pragma unroll
     for (u32 nt = 0u; nt < NT; nt++) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0f;
     return true;
 }
 
+#define MLA_EXTRA_PARAMS \
+    , const mma::x_t* q_rope, u32 q_nope_rs, u32 q_nope_hs, u32 q_rope_rs, u32 q_rope_hs, \
+    u32 q_rope_off
+
 #define MLA_PACK_ARGS \
     mla_args{q, kv, kv_host, ids, slots, positions, sinks, part, scale, rows, keys, context, \
              heads, picks, from_list, before, after, splits, page_table, page_shift, has_sinks, \
-             stage, stage_ids_off, stage_kv_off}
+             stage, stage_ids_off, stage_kv_off, q_rope, q_nope_rs, q_nope_hs, q_rope_rs, \
+             q_rope_hs, q_rope_off}
 
 #endif
