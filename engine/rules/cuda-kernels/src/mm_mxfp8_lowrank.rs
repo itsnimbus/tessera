@@ -1,14 +1,14 @@
 //! Blackwell MXFP8 low-rank matmul rules (128x64 prepped, 32xN direct).
 
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::cuda_rule;
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term,
     Tree, load_key,
 };
 
-const KERNEL: &str = include_str!("mm_mxfp8_lowrank.cu");
 const THREADS: usize = 256;
 const MIN_M: usize = 64;
 const MAX_M: usize = 65_535;
@@ -20,10 +20,41 @@ const MAX_K: usize = 1 << 20;
 const LR_SMEM: usize = 2 * (64 * 36 + 128 * 32 + 128) * 4;
 const LR_DIR_SMEM: usize = (2 * 128 * 36 + 32 * 32 + 32) * 4;
 
-tessera_device::device_module!(
-    lr_source_text,
-    lr_source_with = Cuda("mm_mxfp8_lowrank.kernel", KERNEL)
-);
+mod base {
+    use super::{Draft, T, Tree, propose_for};
+
+    tessera_lower::kernel_base! {
+        abstract {}
+        concrete {
+            threads: LR_THREADS = 256;
+            prep_groups: LR_PREP_GROUPS = 4;
+            mm_groups: LR_MM_GROUPS = 1;
+            dir_groups: LR_DIR_GROUPS = 2;
+            red_groups: LR_RED_GROUPS = 4;
+        }
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &[
+            "threads",
+            "prep_groups",
+            "mm_groups",
+            "dir_groups",
+            "red_groups",
+        ]
+    }
+
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        propose_for(tree, at, false, port).map(Ok)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "mm_mxfp8_lowrank.cu",
+    base = base,
+    rule = "cuda_mm_mxfp8_lowrank",
+    needs = [mxfp8_tile],
+}
 
 fn form_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
@@ -93,7 +124,7 @@ fn pick_ks_direct(m: usize, k: usize, min_groups: usize, target: usize, cap: usi
     launches = lr_prep_launches,
     shape = Shape::grid(((self.k / 32).div_ceil(32), self.m), THREADS),
     load = lr_prep_load,
-    load_key = load_key((self.m, self.k, self.x_bf16)),
+    load_key = load_key((self.m, self.k, self.x_bf16, self.tune)),
     shared,
     unproven,
 )]
@@ -101,6 +132,7 @@ struct LowrankPrep {
     m: usize,
     k: usize,
     x_bf16: bool,
+    tune: base::Tune,
 }
 
 fn f32_only(_: &LowrankPrep, form: &dyn Stored) -> bool {
@@ -112,10 +144,7 @@ fn lr_prep_accepts(p: &LowrankPrep, _: usize, form: &dyn Stored) -> bool {
 }
 
 fn lr_prep_needs() -> Needs {
-    Needs {
-        mxfp8_tile: true,
-        ..needs(Backend::Cuda, 0, THREADS)
-    }
+    PORT.module.needs(0, THREADS)
 }
 
 fn lr_prep_source(p: &LowrankPrep) -> Source {
@@ -124,7 +153,7 @@ fn lr_prep_source(p: &LowrankPrep) -> Source {
     } else {
         "cuda_mm_mxfp8_lr_prep_f32"
     };
-    lr_source_with(entry, [])
+    PORT.source(p.tune, entry)
 }
 
 fn lr_prep_load(p: &LowrankPrep, _: usize) -> Option<Load> {
@@ -175,6 +204,7 @@ fn lr_prep_launches(p: &LowrankPrep, step: &Step) -> Vec<Launch> {
         self.b.to_bits(),
         self.y_bf16,
         self.flags,
+        self.tune,
     )),
     unproven,
 )]
@@ -189,6 +219,7 @@ struct LowrankMm {
     y_bf16: bool,
     flags: u32,
     w_form: &'static dyn Stored,
+    tune: base::Tune,
 }
 
 fn lr_mm_accepts(k: &LowrankMm, input: usize, form: &dyn Stored) -> bool {
@@ -210,8 +241,7 @@ fn lr_mm_emits(k: &LowrankMm, form: &dyn Stored) -> bool {
 fn lr_mm_needs() -> Needs {
     Needs {
         dynamic_shared: LR_SMEM,
-        mxfp8_tile: true,
-        ..needs(Backend::Cuda, 0, THREADS)
+        ..PORT.module.needs(0, THREADS)
     }
 }
 
@@ -223,7 +253,7 @@ fn lr_mm_source(k: &LowrankMm) -> Source {
     } else {
         "cuda_mm_mxfp8_lr_128x64_f32"
     };
-    lr_source_with(entry, [])
+    PORT.source(k.tune, entry)
 }
 
 fn lr_mm_load(k: &LowrankMm, _: usize) -> Option<Load> {
@@ -324,6 +354,7 @@ fn lr_mm_launches(k: &LowrankMm, step: &Step) -> Vec<Launch> {
         self.x_bf16,
         self.y_bf16,
         self.flags,
+        self.tune,
     )),
     unproven,
 )]
@@ -339,6 +370,7 @@ struct LowrankDirect {
     y_bf16: bool,
     flags: u32,
     w_form: &'static dyn Stored,
+    tune: base::Tune,
 }
 
 fn lr_dir_accepts(k: &LowrankDirect, input: usize, form: &dyn Stored) -> bool {
@@ -360,8 +392,7 @@ fn lr_dir_emits(k: &LowrankDirect, form: &dyn Stored) -> bool {
 fn lr_dir_needs() -> Needs {
     Needs {
         dynamic_shared: LR_DIR_SMEM,
-        mxfp8_tile: true,
-        ..needs(Backend::Cuda, 0, THREADS)
+        ..PORT.module.needs(0, THREADS)
     }
 }
 
@@ -374,7 +405,7 @@ fn lr_dir_source(k: &LowrankDirect) -> Source {
         (false, true, true) => "cuda_mm_mxfp8_lr_dir_bf16_bf16",
         (true, true, _) => unreachable!("LowrankDirect split-K is gated to f32 inputs"),
     };
-    lr_source_with(entry, [])
+    PORT.source(k.tune, entry)
 }
 
 fn lr_dir_load(k: &LowrankDirect, _: usize) -> Option<Load> {
@@ -462,6 +493,7 @@ fn lr_dir_launches(k: &LowrankDirect, step: &Step) -> Vec<Launch> {
         self.b.to_bits(),
         self.y_bf16,
         self.flags,
+        self.tune,
     )),
     unproven,
 )]
@@ -474,6 +506,7 @@ struct LowrankReduce {
     b: f32,
     y_bf16: bool,
     flags: u32,
+    tune: base::Tune,
 }
 
 fn lr_red_accepts(_: &LowrankReduce, input: usize, form: &dyn Stored) -> bool {
@@ -490,7 +523,7 @@ fn lr_red_source(r: &LowrankReduce) -> Source {
     } else {
         "cuda_mm_mxfp8_lr_reduce_f32"
     };
-    lr_source_with(entry, [])
+    PORT.source(r.tune, entry)
 }
 
 fn lr_red_load(r: &LowrankReduce, _: usize) -> Option<Load> {
@@ -659,171 +692,149 @@ fn choose_ks(base_ks: usize, wide_ks: usize, wide: bool) -> Option<usize> {
     (wide_ks > base_ks).then_some(wide_ks)
 }
 
-fn propose_for(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
-    let Matched {
-        site,
-        x,
-        w,
-        w_form,
-        x_bf16,
-        y_bf16,
-        m,
-        n,
-        k,
-    } = match_lowrank(tree, at, MAX_N)?;
-    let prep_n = prep_len(m, k)?;
-    let base_ks = pick_ks(m, n, k, 48, 48, 4);
-    let ks = choose_ks(base_ks, pick_ks(m, n, k, 128, 160, 8), wide)?;
+fn lr_reduce(matched: &Matched, ks: usize, tune: base::Tune, src: Read) -> Draft {
+    let red = LowrankReduce {
+        m: matched.m,
+        n: matched.n,
+        ks,
+        mode: matched.site.mode,
+        a: matched.site.a,
+        b: matched.site.b,
+        y_bf16: matched.y_bf16,
+        flags: matched.site.flags,
+        tune,
+    };
+    Draft::new(red, [src], matched.m * matched.n)
+}
+
+fn mm_epi(matched: &Matched, ks: usize, part_n: usize) -> (u32, f32, f32, bool, u32, usize) {
+    if ks > 1 {
+        (0, 1.0, 1.0, false, 0, part_n)
+    } else {
+        let s = &matched.site;
+        (
+            s.mode,
+            s.a,
+            s.b,
+            matched.y_bf16,
+            s.flags,
+            matched.m * matched.n,
+        )
+    }
+}
+
+fn fits_u32(m: usize, n: usize, k: usize, ks: usize) -> Option<usize> {
     let part_n = ks.checked_mul(m)?.checked_mul(n)?;
-    if u32::try_from(m).is_err()
-        || u32::try_from(n).is_err()
-        || u32::try_from(k).is_err()
-        || u32::try_from(ks).is_err()
-        || u32::try_from(n.div_ceil(64).checked_mul(ks)?).is_err()
-        || u32::try_from((m * n / 4).div_ceil(THREADS)).is_err()
-    {
+    u32::try_from(m).ok()?;
+    u32::try_from(n).ok()?;
+    u32::try_from(k).ok()?;
+    u32::try_from(ks).ok()?;
+    u32::try_from((m * n / 4).div_ceil(THREADS)).ok()?;
+    Some(part_n)
+}
+
+fn propose_plan(
+    tree: &Tree,
+    at: T,
+    direct: bool,
+    wide: bool,
+    port: &'static base::Port,
+) -> Option<Vec<Draft>> {
+    let matched = match_lowrank(tree, at, if direct { MAX_N_DIRECT } else { MAX_N })?;
+    let (m, n, k) = (matched.m, matched.n, matched.k);
+    if direct && wide && matched.x_bf16 {
         return None;
     }
-
-    let prep = LowrankPrep { m, k, x_bf16 };
-    let mut drafts = Vec::with_capacity(if ks > 1 { 3 } else { 2 });
-    drafts.push(Draft::new(prep, [Read::Node(x)], prep_n));
-    if ks > 1 {
-        let mm = LowrankMm {
-            m,
-            n,
-            k,
-            ks,
-            mode: 0,
-            a: 1.0,
-            b: 1.0,
-            y_bf16: false,
-            flags: 0,
-            w_form,
+    let ks = if direct {
+        let base_ks = if matched.x_bf16 {
+            1
+        } else {
+            pick_ks_direct(m, k, 48, 48, 4)
         };
-        drafts.push(Draft::new(mm, [Read::Draft(0), Read::Node(w)], part_n));
-        let red = LowrankReduce {
-            m,
-            n,
-            ks,
-            mode: site.mode,
-            a: site.a,
-            b: site.b,
-            y_bf16,
-            flags: site.flags,
-        };
-        drafts.push(Draft::new(red, [Read::Draft(1)], m * n));
+        choose_ks(base_ks, pick_ks_direct(m, k, 170, 300, 8), wide)?
     } else {
+        let base_ks = pick_ks(m, n, k, 48, 48, 4);
+        choose_ks(base_ks, pick_ks(m, n, k, 128, 160, 8), wide)?
+    };
+    let part_n = fits_u32(m, n, k, ks)?;
+    let tune = port.tune(
+        &tree.knobs,
+        &Target {
+            rows: m as u64,
+            chip: &tree.chip,
+        },
+    );
+    let (mode, a, b, y_bf16, flags, mm_len) = mm_epi(&matched, ks, part_n);
+    let mut drafts = if direct {
+        let mm = LowrankDirect {
+            m,
+            n,
+            k,
+            ks,
+            mode,
+            a,
+            b,
+            x_bf16: matched.x_bf16,
+            y_bf16,
+            flags,
+            w_form: matched.w_form,
+            tune,
+        };
+        vec![Draft::new(
+            mm,
+            [Read::Node(matched.x), Read::Node(matched.w)],
+            mm_len,
+        )]
+    } else {
+        let prep_n = prep_len(m, k)?;
+        u32::try_from(n.div_ceil(64).checked_mul(ks)?).ok()?;
+        let prep = LowrankPrep {
+            m,
+            k,
+            x_bf16: matched.x_bf16,
+            tune,
+        };
         let mm = LowrankMm {
             m,
             n,
             k,
-            ks: 1,
-            mode: site.mode,
-            a: site.a,
-            b: site.b,
+            ks,
+            mode,
+            a,
+            b,
             y_bf16,
-            flags: site.flags,
-            w_form,
+            flags,
+            w_form: matched.w_form,
+            tune,
         };
-        drafts.push(Draft::new(mm, [Read::Draft(0), Read::Node(w)], m * n));
+        vec![
+            Draft::new(prep, [Read::Node(matched.x)], prep_n),
+            Draft::new(mm, [Read::Draft(0), Read::Node(matched.w)], mm_len),
+        ]
+    };
+    if ks > 1 {
+        let src = Read::Draft(drafts.len() - 1);
+        drafts.push(lr_reduce(&matched, ks, tune, src));
     }
     Some(drafts)
 }
 
-fn propose_direct_for(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
-    let Matched {
-        site,
-        x,
-        w,
-        w_form,
-        x_bf16,
-        y_bf16,
-        m,
-        n,
-        k,
-    } = match_lowrank(tree, at, MAX_N_DIRECT)?;
-    if wide && x_bf16 {
-        return None;
-    }
-    let base_ks = if x_bf16 {
-        1
-    } else {
-        pick_ks_direct(m, k, 48, 48, 4)
-    };
-    let ks = choose_ks(base_ks, pick_ks_direct(m, k, 170, 300, 8), wide)?;
-    let part_n = ks.checked_mul(m)?.checked_mul(n)?;
-    if u32::try_from(m).is_err()
-        || u32::try_from(n).is_err()
-        || u32::try_from(k).is_err()
-        || u32::try_from(ks).is_err()
-        || u32::try_from((m * n / 4).div_ceil(THREADS)).is_err()
-    {
-        return None;
-    }
-    if ks > 1 {
-        let mm = LowrankDirect {
-            m,
-            n,
-            k,
-            ks,
-            mode: 0,
-            a: 1.0,
-            b: 1.0,
-            x_bf16,
-            y_bf16: false,
-            flags: 0,
-            w_form,
-        };
-        let red = LowrankReduce {
-            m,
-            n,
-            ks,
-            mode: site.mode,
-            a: site.a,
-            b: site.b,
-            y_bf16,
-            flags: site.flags,
-        };
-        Some(vec![
-            Draft::new(mm, [Read::Node(x), Read::Node(w)], part_n),
-            Draft::new(red, [Read::Draft(0)], m * n),
-        ])
-    } else {
-        let mm = LowrankDirect {
-            m,
-            n,
-            k,
-            ks: 1,
-            mode: site.mode,
-            a: site.a,
-            b: site.b,
-            x_bf16,
-            y_bf16,
-            flags: site.flags,
-            w_form,
-        };
-        Some(vec![Draft::new(mm, [Read::Node(x), Read::Node(w)], m * n)])
-    }
-}
-
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_for(tree, at, false)
+fn propose_for(tree: &Tree, at: T, wide: bool, port: &'static base::Port) -> Option<Vec<Draft>> {
+    propose_plan(tree, at, false, wide, port)
 }
 
 fn propose_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_for(tree, at, true)
+    propose_plan(tree, at, false, true, &PORT)
 }
 
 fn propose_direct(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_direct_for(tree, at, false)
+    propose_plan(tree, at, true, false, &PORT)
 }
 
 fn propose_direct_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_direct_for(tree, at, true)
+    propose_plan(tree, at, true, true, &PORT)
 }
 
-cuda_rule!("cuda_mm_mxfp8_lowrank", propose);
 cuda_rule!("cuda_mm_mxfp8_lowrank_wide", propose_wide);
 cuda_rule!("cuda_mm_mxfp8_lowrank_direct", propose_direct);
 cuda_rule!("cuda_mm_mxfp8_lowrank_direct_wide", propose_direct_wide);

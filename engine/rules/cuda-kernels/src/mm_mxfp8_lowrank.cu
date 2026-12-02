@@ -5,6 +5,22 @@
 
 #if defined(TESSERA_CUDA)
 
+#ifndef LR_THREADS
+#define LR_THREADS 256
+#endif
+#ifndef LR_PREP_GROUPS
+#define LR_PREP_GROUPS 4
+#endif
+#ifndef LR_MM_GROUPS
+#define LR_MM_GROUPS 1
+#endif
+#ifndef LR_DIR_GROUPS
+#define LR_DIR_GROUPS 2
+#endif
+#ifndef LR_RED_GROUPS
+#define LR_RED_GROUPS 4
+#endif
+
 using namespace tessera;
 
 namespace {
@@ -548,37 +564,38 @@ TESSERA_FN void lr_reduce_body(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(256, 4) void cuda_mm_mxfp8_lr_prep_f32(
+extern "C" __global__ __launch_bounds__(LR_THREADS, LR_PREP_GROUPS) void cuda_mm_mxfp8_lr_prep_f32(
     const float* __restrict__ x, float* __restrict__ out, u32 m, u32 k) {
     lr_prep_body(x, out, m, k);
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void cuda_mm_mxfp8_lr_prep_bf16(
+extern "C" __global__ __launch_bounds__(LR_THREADS, LR_PREP_GROUPS) void cuda_mm_mxfp8_lr_prep_bf16(
     const u16* __restrict__ x, float* __restrict__ out, u32 m, u32 k) {
     lr_prep_body(x, out, m, k);
 }
 
-extern "C" __global__ __launch_bounds__(256, 1) void cuda_mm_mxfp8_lr_128x64_f32(
-    const float* __restrict__ xp, const u8* __restrict__ w, float* __restrict__ out,
-    u32 m, u32 n, u32 k, u32 mode, float a, float b, u32 flags) {
 #if LR_MX8
-    lr_128x64_body<false>(xp, w, out, m, n, k, 1u, mode, a, b, flags);
+#define LR_MM_CALL(xp, w, out, m, n, k, mode, a, b, flags) \
+    lr_128x64_body<false>(xp, w, out, m, n, k, 1u, mode, a, b, flags)
 #else
-    (void)xp; (void)w; (void)out; (void)m; (void)n; (void)k; (void)mode; (void)a; (void)b; (void)flags;
+#define LR_MM_CALL(xp, w, out, m, n, k, mode, a, b, flags) \
+    (void)xp; (void)w; (void)out; (void)m; (void)n; (void)k; (void)mode; (void)a; (void)b; (void)flags
 #endif
-}
 
-extern "C" __global__ __launch_bounds__(256, 1) void cuda_mm_mxfp8_lr_128x64_bf16(
-    const float* __restrict__ xp, const u8* __restrict__ w, u16* __restrict__ out,
-    u32 m, u32 n, u32 k, u32 mode, float a, float b, u32 flags) {
-#if LR_MX8
-    lr_128x64_body<false>(xp, w, out, m, n, k, 1u, mode, a, b, flags);
-#else
-    (void)xp; (void)w; (void)out; (void)m; (void)n; (void)k; (void)mode; (void)a; (void)b; (void)flags;
-#endif
-}
+#define LR_MM_ENTRY(name, Y)                                                                  \
+    extern "C" __global__ __launch_bounds__(LR_THREADS, LR_MM_GROUPS) void name(              \
+        const float* __restrict__ xp, const u8* __restrict__ w, Y* __restrict__ out,          \
+        u32 m, u32 n, u32 k, u32 mode, float a, float b, u32 flags) {                         \
+        LR_MM_CALL(xp, w, out, m, n, k, mode, a, b, flags);                                   \
+    }
 
-extern "C" __global__ __launch_bounds__(256, 1) void cuda_mm_mxfp8_lr_128x64_sk(
+LR_MM_ENTRY(cuda_mm_mxfp8_lr_128x64_f32, float)
+LR_MM_ENTRY(cuda_mm_mxfp8_lr_128x64_bf16, u16)
+
+#undef LR_MM_ENTRY
+#undef LR_MM_CALL
+
+extern "C" __global__ __launch_bounds__(LR_THREADS, LR_MM_GROUPS) void cuda_mm_mxfp8_lr_128x64_sk(
     const float* __restrict__ xp, const u8* __restrict__ w, float* __restrict__ out,
     u32 m, u32 n, u32 k, u32 ks) {
 #if LR_MX8
@@ -597,7 +614,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void cuda_mm_mxfp8_lr_128x64_sk(
 #endif
 
 #define LR_DIR_ENTRY(name, X, Y)                                                              \
-    extern "C" __global__ __launch_bounds__(256, 2) void name(                                \
+    extern "C" __global__ __launch_bounds__(LR_THREADS, LR_DIR_GROUPS) void name(             \
         const X* __restrict__ x, const u8* __restrict__ w, Y* __restrict__ out,               \
         u32 m, u32 n, u32 k, u32 mode, float a, float b, u32 flags) {                         \
         LR_DIR_CALL(x, w, out, m, n, k, mode, a, b, flags);                                   \
@@ -611,7 +628,7 @@ LR_DIR_ENTRY(cuda_mm_mxfp8_lr_dir_bf16_bf16, u16, u16)
 #undef LR_DIR_ENTRY
 #undef LR_DIR_CALL
 
-extern "C" __global__ __launch_bounds__(256, 2) void cuda_mm_mxfp8_lr_dir_f32_sk(
+extern "C" __global__ __launch_bounds__(LR_THREADS, LR_DIR_GROUPS) void cuda_mm_mxfp8_lr_dir_f32_sk(
     const float* __restrict__ x, const u8* __restrict__ w, float* __restrict__ out,
     u32 m, u32 n, u32 k, u32 ks) {
 #if LR_MX8
@@ -621,13 +638,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void cuda_mm_mxfp8_lr_dir_f32_sk
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void cuda_mm_mxfp8_lr_reduce_f32(
+extern "C" __global__ __launch_bounds__(LR_THREADS, LR_RED_GROUPS) void cuda_mm_mxfp8_lr_reduce_f32(
     const float* __restrict__ part, float* __restrict__ out,
     u32 m, u32 n, u32 ks, u32 mode, float a, float b, u32 flags) {
     lr_reduce_body(part, out, m, n, ks, mode, a, b, flags);
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void cuda_mm_mxfp8_lr_reduce_bf16(
+extern "C" __global__ __launch_bounds__(LR_THREADS, LR_RED_GROUPS) void cuda_mm_mxfp8_lr_reduce_bf16(
     const float* __restrict__ part, u16* __restrict__ out,
     u32 m, u32 n, u32 ks, u32 mode, float a, float b, u32 flags) {
     lr_reduce_body(part, out, m, n, ks, mode, a, b, flags);
