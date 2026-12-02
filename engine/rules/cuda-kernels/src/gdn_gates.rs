@@ -496,6 +496,10 @@ struct DecayParts {
     exp_bf16: bool,
 }
 
+fn unshared_bf16_stage(tree: &Tree, t: T, is_bf16: bool) -> bool {
+    is_bf16 && matches!(tree.node(t).term, Term::Stage(_)) && !tree.root(t)
+}
+
 fn match_decay_parts(tree: &Tree, at: T) -> Option<DecayParts> {
     let node = tree.node(at);
     let Term::Stage(Stage::Scale(decay_scale)) = node.term else {
@@ -547,6 +551,9 @@ fn match_decay_parts(tree: &Tree, at: T) -> Option<DecayParts> {
         return None;
     }
     let alog_bf16 = float_bf16(tree.node(a_log).form)?;
+    if unshared_bf16_stage(tree, a_log, alog_bf16) {
+        return None;
+    }
     let add_node = tree.node(add_t);
     if tree.root(add_t) || add_node.term != Term::Stage(Stage::Add) {
         return None;
@@ -570,6 +577,9 @@ fn match_decay_parts(tree: &Tree, at: T) -> Option<DecayParts> {
         let Some(bias_bf16) = float_bf16(tree.node(dt_bias).form) else {
             continue;
         };
+        if unshared_bf16_stage(tree, dt_bias, bias_bf16) {
+            continue;
+        }
         let cand = DecayParts {
             a_in,
             dt_bias,
@@ -708,7 +718,7 @@ fn propose_gdn_gates(tree: &Tree, at: T, port: &'static base::Port) -> Option<Ve
 fn propose_decay_epi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let dp = match_decay_parts(tree, at)?;
     let a_bf16 = float_bf16(tree.node(dp.a_in).form)?;
-    if a_bf16 && matches!(tree.node(dp.a_in).term, Term::Stage(_)) && !tree.root(dp.a_in) {
+    if unshared_bf16_stage(tree, dp.a_in, a_bf16) {
         return None;
     }
     check_epi_bounds(dp.total, dp.n)?;

@@ -99,6 +99,48 @@ fn decay_epi_rev_graph(n: u64, decay_scale: f32) -> Graph {
     m.finish([(Role::Logits, &decay)])
 }
 
+fn scaled_alog_dual_graph(max_rows: u64, n: u64, k: u64) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, max_rows)]);
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Tokens,
+            ty: TensorType::new(vec![DimExpr::from(Rows), k.into()], DType::F32),
+        }],
+    );
+    let w_a = Linear::declare(&m, &mut field("w_a"), &[k.into(), n.into()]);
+    let dt_bias = Vector::declare(&m, &mut field("dt_bias"), &[n.into()]);
+    let a_log = Vector::declare(&m, &mut field("a_log"), &[n.into()]);
+    let w_b = Linear::declare(&m, &mut field("w_b"), &[k.into(), n.into()]);
+    let decay = x
+        .matmul(&w_a)
+        .add_vector(&dt_bias)
+        .act(Act::Softplus)
+        .mul(&a_log.stored().scale(0.333).act(Act::Exp))
+        .scale(-1.0);
+    let rate = x.matmul(&w_b).act(Act::Sigmoid);
+    m.finish([(Role::Logits, &decay.concat(&rate))])
+}
+
+fn scaled_alog_epi_graph(max_rows: u64, n: u64) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, max_rows)]);
+    let [a_in] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Tokens,
+            ty: TensorType::new(vec![DimExpr::from(Rows), n.into()], DType::F32),
+        }],
+    );
+    let dt_bias = Vector::declare(&m, &mut field("dt_bias"), &[n.into()]);
+    let a_log = Vector::declare(&m, &mut field("a_log"), &[n.into()]);
+    let decay = a_in
+        .add_vector(&dt_bias)
+        .act(Act::Softplus)
+        .mul(&a_log.stored().scale(0.333).act(Act::Exp))
+        .scale(-1.0);
+    m.finish([(Role::Logits, &decay)])
+}
+
 fn scalar_gate_graph(max_rows: u64, k: u64) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, max_rows)]);
     let [x] = m.entry(
@@ -224,6 +266,12 @@ fn gdn_gates_selection() {
         assert!(p.steps.iter().all(|s| s.rule != "cuda_gdn_decay_epi"));
         assert!(p.steps.iter().all(|s| s.rule != "cuda_gdn_gates"));
     }
+
+    // Computed BF16 a_log declines in both rules.
+    let g_sd = scaled_alog_dual_graph(16, 48, 2560);
+    let g_se = scaled_alog_epi_graph(16, 48);
+    assert!(no_rule(&g_sd, 4, &dev_bf, "cuda_gdn_gates"));
+    assert!(no_rule(&g_se, 4, &dev_bf, "cuda_gdn_decay_epi"));
 
     // All mixed-dtype layouts share one runtime-typed source per entry point.
     let dev_f32 = Device::default().on(cuda_plat());
@@ -552,21 +600,26 @@ fn gdn_gates_cuda_parity() {
             .iter()
             .any(|s| s.kernel.name() == "cuda_gdn_decay_epi")
     );
+    let run_pair = |pb, ph, ws: &[&Weight], x: &Tensor| -> (Tensor, Tensor) {
+        let (mut rb, mut rh) = (
+            tessera_run::open(pb, &settings).unwrap(),
+            tessera_run::open(ph, &settings).unwrap(),
+        );
+        for (i, w) in ws.iter().enumerate() {
+            rb.load_weight(i as u32, w).unwrap();
+            rh.load_weight(i as u32, w).unwrap();
+        }
+        (
+            rb.run(&[x.view()]).unwrap().remove(0),
+            rh.run(&[x.view()]).unwrap().remove(0),
+        )
+    };
     let mut alog_ext = draw(&mut rng, 48, 1.0, -1.0);
     (alog_ext[0], alog_ext[1]) = (-20.0, 5.0);
     let (bi_eb, _) = pack_w(BF16_FORM, &draw(&mut rng, 48, 1.0, 0.0));
     let (al_eb, _) = pack_w(BF16_FORM, &alog_ext);
     let a_eb = Tensor::f32(vec![128, 48], draw(&mut rng, 128 * 48, 3.0, 0.0));
-    let (mut rb_eb, mut rh_eb) = (
-        tessera_run::open(pb_eb, &settings).unwrap(),
-        tessera_run::open(ph_eb, &settings).unwrap(),
-    );
-    for (i, w) in [&bi_eb, &al_eb].iter().enumerate() {
-        rb_eb.load_weight(i as u32, w).unwrap();
-        rh_eb.load_weight(i as u32, w).unwrap();
-    }
-    let ob_eb = rb_eb.run(&[a_eb.view()]).unwrap().remove(0);
-    let oh_eb = rh_eb.run(&[a_eb.view()]).unwrap().remove(0);
+    let (ob_eb, oh_eb) = run_pair(pb_eb, ph_eb, &[&bi_eb, &al_eb], &a_eb);
     check_close(
         "bf16_decay_epi_128",
         oh_eb.floats().unwrap(),
@@ -594,16 +647,7 @@ fn gdn_gates_cuda_parity() {
     let (bi_t, _) = pack_w(F32_FORM, &[-10.0f32; 8]);
     let (al_t, _) = pack_w(F32_FORM, &[20.0f32; 8]);
     let a_t = Tensor::f32(vec![1, 8], vec![-10.0f32; 8]);
-    let (mut rb_te, mut rh_te) = (
-        tessera_run::open(pb_te, &settings).unwrap(),
-        tessera_run::open(ph_te, &settings).unwrap(),
-    );
-    for (i, w) in [&bi_t, &al_t].iter().enumerate() {
-        rb_te.load_weight(i as u32, w).unwrap();
-        rh_te.load_weight(i as u32, w).unwrap();
-    }
-    let ob_te = rb_te.run(&[a_t.view()]).unwrap().remove(0);
-    let oh_te = rh_te.run(&[a_t.view()]).unwrap().remove(0);
+    let (ob_te, oh_te) = run_pair(pb_te, ph_te, &[&bi_t, &al_t], &a_t);
     assert!(max_abs_diff(oh_te.floats().unwrap(), ob_te.floats().unwrap()) <= 1e-6);
     assert_eq!(oh_te.floats().unwrap()[0], 0.0);
 
@@ -619,17 +663,8 @@ fn gdn_gates_cuda_parity() {
         let ph_td = lower(&g_tail_dual, 0, &[(Rows, rows as u64)], &dev_tail_head).unwrap();
         assert!(pb_td.steps.iter().all(|s| s.rule != "cuda_gdn_gates"));
         assert!(ph_td.steps.iter().any(|s| s.kernel.name() == want_k));
-        let (mut rb_td, mut rh_td) = (
-            tessera_run::open(pb_td, &settings).unwrap(),
-            tessera_run::open(ph_td, &settings).unwrap(),
-        );
-        for (i, w) in [&wa_t, &bi_t, &al_t, &wa_t].iter().enumerate() {
-            rb_td.load_weight(i as u32, w).unwrap();
-            rh_td.load_weight(i as u32, w).unwrap();
-        }
         let x_td = Tensor::f32(vec![rows, 64], vec![1.0f32; rows * 64]);
-        let ob_td = rb_td.run(&[x_td.view()]).unwrap().remove(0);
-        let oh_td = rh_td.run(&[x_td.view()]).unwrap().remove(0);
+        let (ob_td, oh_td) = run_pair(pb_td, ph_td, &[&wa_t, &bi_t, &al_t, &wa_t], &x_td);
         assert!(max_abs_diff(oh_td.floats().unwrap(), ob_td.floats().unwrap()) <= 1e-6);
         assert_eq!(oh_td.floats().unwrap()[0], 0.0);
     }
@@ -642,15 +677,29 @@ fn gdn_gates_cuda_parity() {
     let (bi_r, _) = pack_w(BF16_FORM, &[0.3f32; 8]);
     let (al_r, _) = pack_w(BF16_FORM, &[1.2f32; 8]);
     let a_r = Tensor::f32(vec![8], vec![0.4f32; 8]);
-    let (mut rb_r, mut rh_r) = (
-        tessera_run::open(pb_rev, &settings).unwrap(),
-        tessera_run::open(ph_rev, &settings).unwrap(),
-    );
-    for (i, w) in [&bi_r, &al_r].iter().enumerate() {
-        rb_r.load_weight(i as u32, w).unwrap();
-        rh_r.load_weight(i as u32, w).unwrap();
-    }
-    let ob_r = rb_r.run(&[a_r.view()]).unwrap().remove(0);
-    let oh_r = rh_r.run(&[a_r.view()]).unwrap().remove(0);
+    let (ob_r, oh_r) = run_pair(pb_rev, ph_rev, &[&bi_r, &al_r], &a_r);
     assert_eq!(oh_r.floats().unwrap(), ob_r.floats().unwrap());
+
+    // Computed BF16 a_log declines in dual and epi.
+    let g_sd = scaled_alog_dual_graph(16, 48, 2560);
+    let pb_sd = lower(&g_sd, 0, &[(Rows, 4)], &base_bf).unwrap();
+    let ph_sd = lower(&g_sd, 0, &[(Rows, 4)], &head_bf).unwrap();
+    assert!(ph_sd.steps.iter().all(|s| s.rule != "cuda_gdn_gates"));
+    let (z_w, _) = pack_w(BF16_FORM, &vec![0.0f32; 48 * 2560]);
+    let (z_bi, _) = pack_w(BF16_FORM, &[0.0f32; 48]);
+    let (o_al, _) = pack_w(BF16_FORM, &[1.0f32; 48]);
+    let x_sd = Tensor::f32(vec![4, 2560], vec![0.0f32; 4 * 2560]);
+    let (ob_sd, oh_sd) = run_pair(pb_sd, ph_sd, &[&z_w, &z_bi, &o_al, &z_w], &x_sd);
+    assert_eq!(oh_sd.floats().unwrap(), ob_sd.floats().unwrap());
+    assert_eq!(oh_sd.floats().unwrap()[0], -0.96875);
+
+    let g_se = scaled_alog_epi_graph(16, 48);
+    let pb_se = lower(&g_se, 0, &[(Rows, 4)], &base_bf).unwrap();
+    let ph_se = lower(&g_se, 0, &[(Rows, 4)], &head_bf).unwrap();
+    assert!(ph_se.steps.iter().all(|s| s.rule != "cuda_gdn_decay_epi"));
+    let a_se = Tensor::f32(vec![4, 48], vec![0.0f32; 4 * 48]);
+    let (ob_se, oh_se) = run_pair(pb_se, ph_se, &[&z_bi, &o_al], &a_se);
+    let want_se = -1.3984375f32 * 2.0f32.ln();
+    assert_eq!(oh_se.floats().unwrap(), ob_se.floats().unwrap());
+    assert!((oh_se.floats().unwrap()[0] - want_se).abs() < 1e-5);
 }
