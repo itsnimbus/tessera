@@ -78,13 +78,16 @@ enum DeltaMode {
 }
 
 impl DeltaMode {
-    fn entry(self) -> &'static str {
-        match self {
-            Self::Dec128 => "cuda_delta_dec128",
-            Self::Chunk128 => "cuda_delta_128",
-            Self::Chunk64 => "cuda_delta_64",
-            Self::Wy128 => "cuda_delta_wy128",
-            Self::Wy128Bf16 => "cuda_delta_wy128_bf16",
+    fn entry(self, flags: u8) -> &'static str {
+        match (self, flags != 0) {
+            (Self::Dec128, false) => "cuda_delta_dec128",
+            (Self::Dec128, true) => "cuda_delta_dec128_bf16",
+            (Self::Chunk128, false) => "cuda_delta_128",
+            (Self::Chunk128, true) => "cuda_delta_128_bf16",
+            (Self::Chunk64, false) => "cuda_delta_64",
+            (Self::Chunk64, true) => "cuda_delta_64_bf16",
+            (Self::Wy128, _) => "cuda_delta_wy128_reg32",
+            (Self::Wy128Bf16, _) => "cuda_delta_wy128_bf16",
         }
     }
 
@@ -130,7 +133,7 @@ impl DeltaMode {
     emits = delta_emits,
     needs = self.mode.needs(),
     order = Order::PerConfig,
-    source = PORT.source(self.tune, self.mode.entry()),
+    source = PORT.source(self.tune, self.mode.entry(self.flags)),
     launches = delta_launches,
     commit = delta_commit,
     no_spare,

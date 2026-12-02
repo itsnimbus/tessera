@@ -9,7 +9,8 @@ use tessera_graph::{Bf16, DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Backend, Compute, Device, Limits, Pick, Pins, Settings, Source, lower};
-use tessera_run::{Run, open};
+use tessera_run::overrides::{Overrides, Pending};
+use tessera_run::{Run, kernel_text, open, set_flattener};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -145,7 +146,10 @@ fn check_wy_case(
     let mut store = Store::default();
     let want = run_kept(g, &[], &mut store, 0, in_pf).unwrap().remove(0);
     let plan = lower(g, 0, &[(Rows, rows)], dev_bf16).unwrap();
-    assert_eq!(entry_of(&plan.steps[0].kernel.source()), "cuda_delta_wy128");
+    assert_eq!(
+        entry_of(&plan.steps[0].kernel.source()),
+        "cuda_delta_wy128_reg32"
+    );
     let mut runner = open(plan, settings).unwrap();
     let views: Vec<_> = in_pf.iter().map(|t| t.view()).collect();
     let got = runner.run(&views).unwrap().remove(0);
@@ -218,7 +222,10 @@ fn cuda_delta_lowering() {
 
     // 32-tok WY fits <=48 KB static shared memory.
     let wy = lower(&g128, 0, &[(Rows, 128)], &dev_bf16).unwrap();
-    assert_eq!(entry_of(&wy.steps[0].kernel.source()), "cuda_delta_wy128");
+    assert_eq!(
+        entry_of(&wy.steps[0].kernel.source()),
+        "cuda_delta_wy128_reg32"
+    );
     assert_eq!(wy.steps[0].kernel.needs().dynamic_shared, 0);
     assert!(wy.steps[0].kernel.needs().group_bytes <= 48 * 1024);
 
@@ -262,7 +269,7 @@ fn cuda_delta_lowering() {
     let dec_b = lower(&g_bf16, 0, &[(Rows, 4)], &full_bf16).unwrap();
     assert_eq!(
         entry_of(&dec_b.steps[0].kernel.source()),
-        "cuda_delta_dec128"
+        "cuda_delta_dec128_bf16"
     );
     assert_eq!(dec_b.steps[0].write.form.name(), "bf16");
     let exact_b = lower(
@@ -278,7 +285,7 @@ fn cuda_delta_lowering() {
     .unwrap();
     assert_eq!(
         entry_of(&exact_b.steps[0].kernel.source()),
-        "cuda_delta_128"
+        "cuda_delta_128_bf16"
     );
     assert_eq!(exact_b.steps[0].write.form.name(), "bf16");
 
@@ -308,7 +315,7 @@ fn cuda_delta_lowering() {
     let out_range = lower(&g128, 0, &[(Rows, 128)], &row_wy).unwrap();
     assert_eq!(
         entry_of(&out_range.steps[0].kernel.source()),
-        "cuda_delta_wy128"
+        "cuda_delta_wy128_reg32"
     );
 
     // Chip-scoped wy_min_rows applies only on the matching chip.
@@ -330,7 +337,7 @@ fn cuda_delta_lowering() {
     let other_chip = lower(&g128, 0, &[(Rows, 128)], &miss_chip).unwrap();
     assert_eq!(
         entry_of(&other_chip.steps[0].kernel.source()),
-        "cuda_delta_wy128"
+        "cuda_delta_wy128_reg32"
     );
 
     // Row-scoped dec_max_rows applies inside range and leaves outside untouched.
@@ -377,7 +384,7 @@ fn cuda_delta_parity() {
         let plan_wy = lower(&g, 0, &[(Rows, rows as u64)], &dev_bf16).unwrap();
         assert_eq!(
             entry_of(&plan_wy.steps[0].kernel.source()),
-            "cuda_delta_wy128"
+            "cuda_delta_wy128_reg32"
         );
         let mut runner: Box<dyn Run> = open(plan_wy, &settings).unwrap();
         let v_pf: Vec<_> = in_pf.iter().map(|t| t.view()).collect();
@@ -736,7 +743,7 @@ fn check_bf16_pair(
     let p_dec = lower(g, 0, &[(Rows, inp[1][5].len() as u64)], dev).unwrap();
     assert_eq!(
         entry_of(&p_dec.steps[0].kernel.source()),
-        "cuda_delta_dec128"
+        "cuda_delta_dec128_bf16"
     );
     runner.replan(&p_dec).unwrap();
     let v1: Vec<_> = inp[1].iter().map(|t| t.view()).collect();
@@ -799,7 +806,7 @@ fn cuda_delta_bf16_parity() {
             &settings,
             [&w_pf, &w_dec],
             [&dev_pf, &dev_dec],
-            ["cuda_delta_128", "bf16", "cuda_delta_128_bf16"],
+            ["cuda_delta_128_bf16", "bf16", "cuda_delta_128_bf16"],
             [2e-3, 0.9999],
         );
         let dev_mix = base_dev.clone().with_compute(Compute::Bf16);
@@ -884,7 +891,10 @@ fn cuda_delta_bf16_parity() {
             .unwrap()
             .remove(0);
         let p64 = lower(&g64_b, 0, &[(Rows, 32)], &dev_ex).unwrap();
-        assert_eq!(entry_of(&p64.steps[0].kernel.source()), "cuda_delta_64");
+        assert_eq!(
+            entry_of(&p64.steps[0].kernel.source()),
+            "cuda_delta_64_bf16"
+        );
         let v64: Vec<_> = dev64.iter().map(|t| t.view()).collect();
         let got64 = open(p64, &settings)
             .unwrap()
@@ -902,4 +912,72 @@ fn cuda_delta_bf16_parity() {
             "cuda_delta_64_bf16",
         );
     }
+}
+
+/// Legacy overrides never match incompatible WY or BF16 plans.
+#[test]
+fn cuda_delta_override_keys() {
+    set_flattener(|b, n, s, _| Ok(tessera_device::flatten_for(b, n, s).to_string()));
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("tessera-delta-ov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = [
+        "cuda_delta_wy128",
+        "cuda_delta_dec128",
+        "cuda_delta_128",
+        "cuda_delta_64",
+    ];
+    for k in legacy {
+        let src = format!("extern \"C\" __global__ void {k}() {{}}\n");
+        std::fs::write(dir.join(format!("{k}.cu")), src).unwrap();
+    }
+    let files: Overrides<String> = Overrides::new(dir.clone(), Backend::Cuda);
+    let base = Device::guess(&Settings::default()).on(cuda_plat("sm_121", "NVIDIA GB10", 48));
+    let wy = base.clone().with_compute(Compute::Bf16);
+    let out_b = base.clone().pinned(Pins::all(BF16_FORM).outputs(BF16_FORM));
+    let (f32s, bf16s) = ([DType::F32; 5], [DType::Bf16; 5]);
+
+    // Incompatible WY or BF16 plans skip legacy keys.
+    for (dk, rows, dev, forms, want) in [
+        (128, 64, &wy, f32s, "cuda_delta_wy128_reg32"),
+        (128, 64, &wy, bf16s, "cuda_delta_wy128_bf16"),
+        (128, 4, &base, bf16s, "cuda_delta_dec128_bf16"),
+        (128, 64, &base, bf16s, "cuda_delta_128_bf16"),
+        (64, 64, &base, bf16s, "cuda_delta_64_bf16"),
+        (128, 64, &out_b, f32s, "cuda_delta_128_bf16"),
+    ] {
+        let g = ragged_delta_typed(2, [4, 2, dk, 128], 64, forms);
+        let p = lower(&g, 0, &[(Rows, rows)], dev).unwrap();
+        let step = &p.steps[0];
+        let src = step.kernel.source();
+        let key = entry_of(&src);
+        assert_eq!(key, want);
+        assert!(
+            files
+                .scan(key, false, || kernel_text(step, Backend::Cuda))
+                .is_none()
+        );
+    }
+
+    // All-F32 exact plans retain ABI-identical legacy keys.
+    for (dk, rows, want) in [
+        (128, 4, legacy[1]),
+        (128, 64, legacy[2]),
+        (64, 64, legacy[3]),
+    ] {
+        let g = ragged_delta_typed(2, [4, 2, dk, 128], 64, f32s);
+        let p = lower(&g, 0, &[(Rows, rows)], &base).unwrap();
+        let step = &p.steps[0];
+        let src = step.kernel.source();
+        let key = entry_of(&src);
+        assert_eq!(key, want);
+        assert!(matches!(
+            step.launches()[0].args.last().and_then(|a| a.u32()),
+            Some(0 | 1)
+        ));
+        let pending = files.scan(key, false, || kernel_text(step, Backend::Cuda));
+        assert!(matches!(pending, Some(Pending::Compile { .. })));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
