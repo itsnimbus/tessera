@@ -14,8 +14,8 @@ const WY_MIN_ROWS: usize = 17;
 const DEC128_SMEM: usize = 16_672;
 const CHUNK128_SMEM: usize = 8_352;
 const CHUNK64_SMEM: usize = 4_256;
-const WY128_SMEM: usize = 37_152;
-const WY128_BF16_SMEM: usize = 42_272;
+const WY128_SMEM: usize = 37_664;
+const WY128_BF16_SMEM: usize = 42_784;
 
 tessera_lower::knob_table! {
     kernel "cuda_delta_rows";
