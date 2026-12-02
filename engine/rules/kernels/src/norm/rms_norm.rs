@@ -56,6 +56,7 @@ fn rms_norm<const WEIGHTED: bool>(
         self.w_form.bytes(self.width) as f64 * f64::from(self.weighted),
     )),
     load_key = tessera_lower::load_key((self.rows, self.width, self.eps.to_bits(), self.weighted)),
+    source_key = tessera_lower::load_key((self.weighted, self.w_form.name())),
 )]
 pub struct RmsNorm {
     pub rows: usize,
@@ -218,6 +219,7 @@ fn pair_rms_lanes<const WIDE: u32>(
     accepts = pair_accepts,
     emits = pair_emits,
     source = pair_source,
+    source_key = pair_source_key(self),
     load = pair_load,
     load_key = tessera_lower::load_key((
         self.rows,
@@ -311,26 +313,21 @@ fn pair_source(k: &PairRmsConcat) -> Source {
     Source::named(body, entry)
 }
 
+fn pair_source_key(k: &PairRmsConcat) -> u64 {
+    let f = [k.a_form.name(), k.b_form.name(), k.out_form.name()];
+    let c = (k.lanes, k.width, k.block, k.warps);
+    let d = (k.cache_trips, k.ahead, k.strided());
+    tessera_lower::load_key((c, d, f))
+}
+
 fn pair_launches(k: &PairRmsConcat, step: &Step) -> Vec<Launch> {
-    let body = pair_body(k);
+    let mut args = vec![step.read(0), step.read(1), step.out()];
+    args.extend([k.rows.arg(), k.width.arg(), k.eps_a.arg(), k.eps_b.arg()]);
+    if k.strided() {
+        args.extend([k.a_stride, k.a_off, k.b_stride, k.b_off].map(|v| v.arg()));
+    }
     let shape = row_shape(k.rows * 2, k.block, k.warps, k.lanes);
-    let args = [
-        ("rows", k.rows.arg()),
-        ("width", k.width.arg()),
-        ("eps_a", k.eps_a.arg()),
-        ("eps_b", k.eps_b.arg()),
-        ("a_stride", k.a_stride.arg()),
-        ("a_off", k.a_off.arg()),
-        ("b_stride", k.b_stride.arg()),
-        ("b_off", k.b_off.arg()),
-    ];
-    let scalar = |name: &str| {
-        args.iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| panic!("pair_rms_concat has no field `{name}`"))
-    };
-    vec![Launch::of(&body, step, false, &scalar, shape)]
+    vec![Launch { args, shape }]
 }
 
 fn pair_load(k: &PairRmsConcat, _: usize) -> Option<Load> {

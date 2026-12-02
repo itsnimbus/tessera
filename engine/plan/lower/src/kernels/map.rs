@@ -92,6 +92,7 @@ pub enum MapStage {
     emits = map_emits,
     load = map_load,
     load_key = map_load_key,
+    source_key = map_load_key,
     source = map_source,
     launches = map_launches,
 )]

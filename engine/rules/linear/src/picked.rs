@@ -17,6 +17,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Tree};
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
     source = self.product.source(self.tree(), "picked"),
+    source_key = self.product.source_key(self.variant(), 0u8),
     launches = picked_launches,
     shape = Shape::Line(self.product.m * self.product.n),
     load = picked_load,

@@ -428,6 +428,22 @@ impl Product {
         reads
     }
 
+    /// Cache key for `source()` given `variant` and `extra`.
+    pub(crate) fn source_key(&self, variant: Variant, extra: impl Hash) -> u64 {
+        let mut h = FnvHasher::new();
+        variant.hash(&mut h);
+        extra.hash(&mut h);
+        self.picked.is_some().hash(&mut h);
+        self.near.is_some().hash(&mut h);
+        self.other_forms.len().hash(&mut h);
+        for form in &self.other_forms {
+            form.name().hash(&mut h);
+        }
+        self.after.sum.hash(&mut h);
+        hash_stages(&self.after.stages, &mut h);
+        h.finish()
+    }
+
     /// The tree under an entry name that hashes its text.
     pub fn source(&self, mut body: Body, kind: &str) -> Source {
         let hashed = hash(&body.text().render(Dialect::Cuda));

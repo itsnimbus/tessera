@@ -326,7 +326,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         for (job, kernel) in jobs.iter().zip(built) {
             if let Pending::Made { at, .. } = job {
                 for key in at {
-                    self.compiled.adopt(key, kernel.clone());
+                    self.compiled.adopt(key.clone(), kernel.clone());
                 }
             }
         }

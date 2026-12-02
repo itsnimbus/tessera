@@ -327,6 +327,10 @@ fn kv_scatter_int4(
     accepts = kv_accepts,
     emits = kv_emits,
     source = kv_source,
+    source_key = tessera_lower::load_key((
+        (self.lanes, kv_cached(self), self.adjacent, self.mrope, self.hadamard, self.kept.name()),
+        (self.x_form.name(), self.w_form.name(), self.out_form.name()),
+    )),
     launches = kv_launches,
     shape = Shape::Line(self.rows * self.lanes.max(1)),
 )]
@@ -363,83 +367,74 @@ fn kv_emits(k: &KvScatter, form: &dyn Stored) -> bool {
     form.name() == k.out_form.name()
 }
 
+fn kv_cached(k: &KvScatter) -> u32 {
+    match k.lanes != 0 && k.out_form.name() != "int4" {
+        true => cache_trips(k.latent, k.lanes),
+        false => 0,
+    }
+}
+
 fn kv_source(k: &KvScatter) -> Source {
     let pair = if k.adjacent { "a" } else { "h" };
     let mr = if k.mrope { "_m" } else { "" };
-    if k.out_form.name() == "int4" {
-        let body = kept::attach(
-            kv_scatter_int4_ir(
-                k.lanes as u32,
-                k.adjacent,
-                k.mrope,
-                k.hadamard,
-                k.x_form,
-                k.w_form,
-            ),
-            k.kept,
-        );
-        let had = if k.hadamard { "_wht" } else { "" };
-        let entry = format!(
-            "plan_mla_kv_i4_{pair}{mr}{had}_{}_{}_{}",
-            k.kept.name(),
-            k.x_form.name(),
-            k.w_form.name(),
-        );
-        return Source::named(body, entry);
-    }
-    let cached = match k.lanes {
-        0 => 0,
-        lanes => cache_trips(k.latent, lanes),
-    };
-    let body = kept::attach(
-        kv_scatter_ir(
-            k.lanes as u32,
-            k.adjacent,
-            k.mrope,
-            cached,
-            k.x_form,
-            k.w_form,
-            k.out_form,
-        ),
-        k.kept,
-    );
-    let mode = if k.lanes != 0 { "l" } else { "p" };
-    let tag = if cached > 0 {
-        format!("_c{cached}")
-    } else {
-        String::new()
-    };
-    let entry = format!(
-        "plan_mla_kv_{mode}_{pair}{mr}{tag}_{}_{}_{}_{}",
+    let (kn, xn, wn, on) = (
         k.kept.name(),
         k.x_form.name(),
         k.w_form.name(),
         k.out_form.name(),
     );
-    Source::named(body, entry)
+    if on == "int4" {
+        let ir = kv_scatter_int4_ir(
+            k.lanes as u32,
+            k.adjacent,
+            k.mrope,
+            k.hadamard,
+            k.x_form,
+            k.w_form,
+        );
+        let had = if k.hadamard { "_wht" } else { "" };
+        return Source::named(
+            kept::attach(ir, k.kept),
+            format!("plan_mla_kv_i4_{pair}{mr}{had}_{kn}_{xn}_{wn}"),
+        );
+    }
+    let c = kv_cached(k);
+    let ir = kv_scatter_ir(
+        k.lanes as u32,
+        k.adjacent,
+        k.mrope,
+        c,
+        k.x_form,
+        k.w_form,
+        k.out_form,
+    );
+    let mode = if k.lanes != 0 { "l" } else { "p" };
+    let tag = if c > 0 {
+        format!("_c{c}")
+    } else {
+        String::new()
+    };
+    Source::named(
+        kept::attach(ir, k.kept),
+        format!("plan_mla_kv_{mode}_{pair}{mr}{tag}_{kn}_{xn}_{wn}_{on}"),
+    )
 }
 
 fn kv_launches(k: &KvScatter, step: &Step) -> Vec<Launch> {
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.out(),
-    ];
+    let mut args: Vec<_> = (0..5).map(|i| step.read(i)).chain([step.out()]).collect();
     args.extend(step.kept_for(k.kept, !k.sparse));
     if k.out_form.name() == "int4" {
         args.extend([k.rows, k.turned, k.s1, k.s2].map(Arg::count));
     } else {
         args.extend([k.rows, k.latent, k.rope, k.turned, k.s1, k.s2].map(Arg::count));
     }
-    args.push(Arg::value(&k.eps));
-    args.push(Arg::value(&k.theta));
+    args.extend([Arg::value(&k.eps), Arg::value(&k.theta)]);
     let kept = k.kept.values(k.slots, k.context);
     args.extend(kept.into_iter().map(|v| Arg::count(v as usize)));
-    let shape = k.shape().expect("a line");
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args,
+        shape: k.shape().expect("a line"),
+    }]
 }
 
 /// Checks a last-axis slice of `parent` starting at `want_start`.
@@ -449,16 +444,9 @@ fn last_slice(tree: &Tree, t: T, want_start: usize) -> Option<(T, usize)> {
         return None;
     };
     let parent = node.args[0];
-    let rank = tree.node(parent).shape.len();
-    if *axis as usize + 1 != rank {
-        return None;
-    }
-    let off = start.value(&tree.g.dims, &|n| tree.size(n))? as usize;
-    if off != want_start {
-        return None;
-    }
-    let width = *node.shape.last()?;
-    Some((parent, width))
+    let ok = *axis as usize + 1 == tree.node(parent).shape.len()
+        && start.value(&tree.g.dims, &|n| tree.size(n))? as usize == want_start;
+    ok.then(|| (parent, *node.shape.last().unwrap()))
 }
 
 /// Matches MLA KV-prep concatenated and appended to a kept cache.

@@ -198,6 +198,10 @@ fn linear_split<const WIDE: u32>(
     // The lanes sum in one fixed tree on every device.
     order = Order::PerConfig,
     source = self.product.source(self.tree(), self.rows.kind(ENTRIES)),
+    source_key = self.product.source_key(
+        self.variant(),
+        (self.rows.split, self.rows.cap, self.rows.cols, self.product.fixed_rows(self.rows)),
+    ),
     launches = lanes_launches,
     shape = Shape::Line(self.groups() * self.lanes),
     load = lanes_load,

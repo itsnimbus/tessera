@@ -65,6 +65,10 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     fn load_key(&self) -> Option<u64> {
         None
     }
+    /// Key over `source()` inputs, allowing cross-step identity caching.
+    fn source_key(&self) -> Option<u64> {
+        None
+    }
     /// Whether it writes over its first input.
     fn overwrites(&self) -> bool {
         false
@@ -328,7 +332,7 @@ impl Needs {
 struct CachedKernel {
     kernel: Box<dyn Kernel>,
     entry: OnceLock<Arc<str>>,
-    identity: OnceLock<(Arc<str>, u64)>,
+    identity: OnceLock<(Arc<str>, u64, bool)>,
 }
 
 /// A kernel a plan can hold, share and compare.
@@ -346,15 +350,21 @@ impl KernelRef {
 
     /// Cached entry and source hash for this kernel.
     pub fn identity(&self) -> (Arc<str>, u64) {
+        let (entry, hash, _) = self.identity_kind();
+        (entry, hash)
+    }
+
+    /// Cached `(entry, source_hash, generated)` where `generated` marks `Source::Made`.
+    pub fn identity_kind(&self) -> (Arc<str>, u64, bool) {
         self.0
             .identity
-            .get_or_init(|| kernel_identity(&*self.0.kernel))
+            .get_or_init(|| kernel_identity_kind(&*self.0.kernel))
             .clone()
     }
 
     /// Cached entry symbol name without hashing generated source.
     pub fn entry(&self) -> Arc<str> {
-        if let Some((entry, _)) = self.0.identity.get() {
+        if let Some((entry, _, _)) = self.0.identity.get() {
             return Arc::clone(entry);
         }
         self.0
@@ -386,11 +396,38 @@ impl PartialEq for KernelRef {
 }
 
 type FixedKey = (usize, usize, [(usize, usize); Backend::ALL.len()]);
-type FixedIds = HashMap<FixedKey, (Arc<str>, u64)>;
+type FixedIds = HashMap<FixedKey, (Arc<str>, u64, bool)>;
+type MadeKey = (&'static str, u64);
+type MadeIds = HashMap<MadeKey, (Arc<str>, u64, bool)>;
+
+static MADE_IDS: OnceLock<Mutex<MadeIds>> = OnceLock::new();
 
 /// Cached `(entry, source_hash)` for `k`, distinguishing variants and sources.
 pub fn kernel_identity(k: &dyn Kernel) -> (Arc<str>, u64) {
+    let (entry, hash, _) = kernel_identity_kind(k);
+    (entry, hash)
+}
+
+/// Cached `(entry, source_hash, generated)` for `k`, distinguishing variants and sources.
+fn kernel_identity_kind(k: &dyn Kernel) -> (Arc<str>, u64, bool) {
     static FIXED_IDS: OnceLock<Mutex<FixedIds>> = OnceLock::new();
+    if let Some(sk) = k.source_key() {
+        let mk = (k.name(), sk);
+        let cache = MADE_IDS.get_or_init(Mutex::default);
+        if let Some(id) = cache.lock().expect("kernel made ids").get(&mk) {
+            return id.clone();
+        }
+        let source = k.source();
+        let id = match &source {
+            Source::Fixed { entry, .. } => (Arc::from(*entry), source.hash(), false),
+            Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash(), true),
+        };
+        cache
+            .lock()
+            .expect("kernel made ids")
+            .insert(mk, id.clone());
+        return id;
+    }
     let source = k.source();
     match &source {
         Source::Fixed { text, entry } => {
@@ -403,16 +440,22 @@ pub fn kernel_identity(k: &dyn Kernel) -> (Arc<str>, u64) {
             if let Some(id) = cache.lock().expect("kernel ids").get(&fk) {
                 return id.clone();
             }
-            let id: (Arc<str>, u64) = (Arc::from(*entry), source.hash());
+            let id = (Arc::from(*entry), source.hash(), false);
             cache.lock().expect("kernel ids").insert(fk, id.clone());
             id
         }
-        Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash()),
+        Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash(), true),
     }
 }
 
 /// Entry symbol name for `k` without hashing generated source.
 fn kernel_entry(k: &dyn Kernel) -> Arc<str> {
+    if let Some(sk) = k.source_key()
+        && let Some(cache) = MADE_IDS.get()
+        && let Some((entry, _, _)) = cache.lock().expect("kernel made ids").get(&(k.name(), sk))
+    {
+        return Arc::clone(entry);
+    }
     match k.source() {
         Source::Fixed { entry, .. } => Arc::from(entry),
         Source::Made(body) => Arc::from(body.entry),

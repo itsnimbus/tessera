@@ -352,3 +352,32 @@ fn join_rope_matches() {
         }
     }
 }
+
+/// Same-process two-width KvScatter regression test for cached identities.
+#[test]
+fn kv_scatter_two_widths() {
+    let sizes = [(Seqs, 1), (Rows, 4), (Context, 16)];
+    for settings in runs() {
+        for lanes in [32usize, 64] {
+            let mut dev = Device::guess(&settings);
+            dev.platform.limits.lanes = lanes;
+            let id = |latent: u64| {
+                let tag = format!("_c{}_", latent.div_ceil((lanes * 4) as u64));
+                let plan = lower(&kv_graph(latent, 64, Pairs::Halves), 0, &sizes, &dev).unwrap();
+                let step = plan
+                    .steps
+                    .iter()
+                    .find(|s| s.kernel.name() == "mla_kv_scatter");
+                let k = &step.unwrap().kernel;
+                let (entry, hash, made) = k.identity_kind();
+                let tessera_lower::Source::Made(body) = k.source() else {
+                    panic!("Made")
+                };
+                assert!(made && body.entry.contains(&tag) && entry.as_ref() == body.entry.as_str());
+                assert_eq!(hash, tessera_lower::Source::Made(body).hash());
+                (entry, hash)
+            };
+            assert_ne!(id(128), id(512));
+        }
+    }
+}

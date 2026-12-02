@@ -178,6 +178,10 @@ fn join_rope(
     accepts = jr_accepts,
     emits = jr_emits,
     source = jr_source,
+    source_key = tessera_lower::load_key((
+        (self.wide, self.wide_rot, self.adjacent, self.plain_swap, self.rope_first),
+        (self.plain_form.name(), self.rot_form.name(), self.out_form.name()),
+    )),
     launches = jr_launches,
     shape = Shape::Line(jr_threads(self)),
 )]

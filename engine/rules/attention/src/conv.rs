@@ -330,6 +330,7 @@ fn conv_accepts(k: &Conv, input: usize, form: &dyn Stored) -> bool {
     needs = rows_needs(self),
     accepts = rows_accepts,
     source = source(self.w_form.suffixed(self.entry()), self.body()),
+    source_key = load_key((self.span, self.width, self.taps, self.dilation, self.dynamic, self.post, self.w_form.name())),
     launches = rows_launches,
     load = rows_load,
     load_key = load_key((

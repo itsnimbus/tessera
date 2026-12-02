@@ -11,9 +11,27 @@ use syn::{
 };
 
 /// Keys that take `= expr`.
-const VALUES: [&str; 20] = [
-    "name", "threads", "sizes", "work", "needs", "order", "load", "load_key", "accepts", "emits",
-    "emits_at", "guess", "runs_on", "source", "launches", "crate", "variant", "wire", "commit",
+const VALUES: [&str; 21] = [
+    "name",
+    "threads",
+    "sizes",
+    "work",
+    "needs",
+    "order",
+    "load",
+    "load_key",
+    "source_key",
+    "accepts",
+    "emits",
+    "emits_at",
+    "guess",
+    "runs_on",
+    "source",
+    "launches",
+    "crate",
+    "variant",
+    "wire",
+    "commit",
     "shape",
 ];
 
@@ -295,6 +313,21 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
         let call = applied(e, &[quote!(self)]);
         quote!(fn load_key(&self) -> Option<u64> { Some(#call) })
     });
+    let source_key = if let Some(e) = line.expr("source_key") {
+        let call = applied(e, &[quote!(self)]);
+        Some(quote!(fn source_key(&self) -> Option<u64> { Some(#call) }))
+    } else if line.expr("source").is_none() && kernel.as_ref().is_some_and(|k| k.build.is_empty()) {
+        match line.expr("variant") {
+            Some(v) => Some(quote!(fn source_key(&self) -> Option<u64> { Some(u64::from(#v)) })),
+            None => Some(quote!(
+                fn source_key(&self) -> Option<u64> {
+                    Some(0)
+                }
+            )),
+        }
+    } else {
+        None
+    };
     let accepts = line.expr("accepts").map(|e| {
         let call = applied(e, &[quote!(self), quote!(input), quote!(form)]);
         quote!(fn accepts(&self, input: usize, form: &dyn #krate::form::Load) -> bool { #call })
@@ -326,6 +359,7 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
             #wire
             #load
             #load_key
+            #source_key
             #accepts
             #emits
             #emits_at

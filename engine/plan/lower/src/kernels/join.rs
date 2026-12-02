@@ -67,6 +67,7 @@ fn join(
     accepts = join_accepts,
     emits = join_emits,
     source = join_source,
+    source_key = crate::load_key((self.a_form.name(), self.b_form.name(), self.out_form.name(), self.wide())),
 )]
 pub struct Join {
     pub left: usize,

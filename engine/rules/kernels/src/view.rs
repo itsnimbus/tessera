@@ -114,6 +114,12 @@ fn strided(
     threads = strided_threads(self),
     accepts = strided_accepts,
     emits = strided_emits,
+    source_key = tessera_lower::load_key((
+        self.in_form.name(),
+        self.out_form.name(),
+        self.wide,
+        self.tile,
+    )),
     source = strided_source,
 )]
 pub(crate) struct Strided {

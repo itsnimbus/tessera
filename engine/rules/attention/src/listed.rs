@@ -655,6 +655,7 @@ impl Sizes {
     accepts = attend_accepts,
     emits = attend_emits,
     source = attend_source,
+    source_key = tessera_lower::load_key(((self.3, self.0.width, self.1, self.2, self.0.kept.name(), self.0.kept.page().is_some()), [self.0.q_form, self.0.k_form, self.0.v_form, self.0.out_form].map(|f| f.name()))),
     launches = attend_launches,
     shape = Shape::grid((self.0.lists() * self.2 as usize, 1), self.1 as usize * self.3),
 )]

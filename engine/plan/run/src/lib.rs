@@ -7,6 +7,8 @@ pub mod held;
 #[cfg(test)]
 mod held_test;
 pub mod kernels;
+#[cfg(test)]
+mod kernels_test;
 mod loopback;
 pub mod open;
 pub mod overrides;

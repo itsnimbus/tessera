@@ -494,6 +494,7 @@ tiled_kernel!(
     // Each device's tiles sum in their own order.
     order = Order::PerConfig,
     source = self.product.source(self.tree(), "tiled"),
+    source_key = self.product.source_key(self.variant(), (self.parts, self.band)),
     launches = tiled_launches,
     shape = tiled_shape(self),
     load = tiled_load,

@@ -33,6 +33,10 @@ const KINDS: [&str; 2] = ["thin", "thin_split"];
     order = Order::PerConfig,
     // The text holds the stages. The name hashes the text.
     source = self.product.source(self.tree(), self.kind()),
+    source_key = self.product.source_key(
+        self.variant(),
+        (self.rows.split, self.rows.cap, self.product.fixed_rows(self.rows)),
+    ),
     launches = thin_launches,
     shape = Shape::Line(self.product.n * self.chunks()),
     load = thin_load,
@@ -229,6 +233,7 @@ fn row_dot(
     emits = self.0.emits(form),
     needs = Needs::text(),
     source = self.0.source(self.tree(), "row_dot"),
+    source_key = self.0.source_key(self.variant(), 0u8),
     launches = row_dot_launches,
     shape = Shape::Line(self.0.outputs()),
     load = row_dot_load,

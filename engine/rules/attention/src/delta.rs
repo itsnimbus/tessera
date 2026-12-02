@@ -152,6 +152,11 @@ slot_scan!(
     guess = GUESS,
     runs_on = self.zone,
     source = source(self.name(), self.body()),
+    source_key = tessera_lower::load_key((
+        self.name(), self.site.state.is_some(), self.site.heads,
+        self.site.kv_heads, self.site.key_width, self.site.width, self.site.vector_decay,
+    )),
+    shape = delta_shape(self),
     launches = launches,
     commit = commit,
 )]
@@ -194,17 +199,22 @@ impl Delta {
     }
 }
 
-/// One launch: the scale, the job count, then the rows.
-fn launches(k: &Delta, step: &Step) -> Vec<Launch> {
+fn delta_shape(k: &Delta) -> Shape {
     let jobs = k.jobs();
-    let shape = match k.zone {
+    match k.zone {
         ZoneKind::Cpu => small(jobs),
         _ => Shape::Grid {
             across: jobs.div_ceil(k.threads),
             down: 1,
             threads: k.threads,
         },
-    };
+    }
+}
+
+/// One launch: the scale, the job count, then the rows.
+fn launches(k: &Delta, step: &Step) -> Vec<Launch> {
+    let jobs = k.jobs();
+    let shape = delta_shape(k);
     let mut launch = Launch::plain(step, &[jobs], shape);
     let at = launch.args.len() - 1;
     if k.site.state.is_some() {

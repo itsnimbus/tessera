@@ -2,7 +2,8 @@
 
 use crate::WIDE;
 use crate::norm::lane_norm::{
-    RowCfg, RowSpec, rms_plus_one, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
+    RowCfg, RowSpec, rms_plus_one, row_body, row_launches, row_load, row_needs, row_shape,
+    row_source_key, row_tag,
 };
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
@@ -22,6 +23,7 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree, si
     emits = add_norm_emits,
     emits_at = add_norm_emits_at,
     source = add_norm_source,
+    source_key = row_source_key(&add_norm_spec(self)),
     load = add_norm_load,
     load_key = tessera_lower::load_key((
         (
@@ -149,8 +151,7 @@ fn add_norm_body(k: &AddLaneNorm) -> tessera_codegen::ir::Body {
 }
 
 fn add_norm_launches(k: &AddLaneNorm, step: &Step) -> Vec<Launch> {
-    let body = add_norm_body(k);
-    row_launches(&body, step, k.rows, k.width, k.eps, k.block, k.warps)
+    row_launches(step, &add_norm_spec(k), k.rows, k.eps, None)
 }
 
 fn add_norm_source(k: &AddLaneNorm) -> Source {
