@@ -1,8 +1,8 @@
 //! Native CUDA Gated DeltaNet ragged recurrence and WY rule.
 
-use tessera_device::{Backend, cuda_rule, f32_only, needs};
+use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Step, T,
@@ -14,7 +14,8 @@ const WY_MIN_ROWS: usize = 17;
 const DEC128_SMEM: usize = 16_672;
 const CHUNK128_SMEM: usize = 8_352;
 const CHUNK64_SMEM: usize = 4_256;
-const WY128_SMEM: usize = 99_872;
+const WY128_SMEM: usize = 37_152;
+const WY128_BF16_SMEM: usize = 42_272;
 
 tessera_lower::knob_table! {
     kernel "cuda_delta_rows";
@@ -23,7 +24,7 @@ tessera_lower::knob_table! {
 }
 
 mod base {
-    use super::{Draft, T, Tree, propose_f32};
+    use super::{Draft, T, Tree, propose_exact};
 
     tessera_lower::kernel_base! {
         abstract {}
@@ -32,7 +33,7 @@ mod base {
             cdl_dec_groups: CDL_DEC_GROUPS = 2;
             cdl_c128_groups: CDL_C128_GROUPS = 3;
             cdl_c64_groups: CDL_C64_GROUPS = 4;
-            dwy_threads: DWY_THREADS = 512;
+            dwy_threads: DWY_THREADS = 256;
             dwy_groups: DWY_GROUPS = 1;
         }
     }
@@ -49,7 +50,7 @@ mod base {
     }
 
     pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        propose_f32(tree, at, port).map(Ok)
+        propose_exact(tree, at, port).map(Ok)
     }
 }
 
@@ -59,12 +60,21 @@ tessera_lower::kernel_module! {
     rule = "cuda_delta",
 }
 
+fn form_bf16(form: &dyn Stored) -> Option<bool> {
+    match form.name() {
+        n if n == F32_FORM.name() => Some(false),
+        n if n == BF16_FORM.name() => Some(true),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeltaMode {
     Dec128,
     Chunk128,
     Chunk64,
     Wy128,
+    Wy128Bf16,
 }
 
 impl DeltaMode {
@@ -74,12 +84,13 @@ impl DeltaMode {
             Self::Chunk128 => "cuda_delta_128",
             Self::Chunk64 => "cuda_delta_64",
             Self::Wy128 => "cuda_delta_wy128",
+            Self::Wy128Bf16 => "cuda_delta_wy128_bf16",
         }
     }
 
     fn guess(self) -> f64 {
         match self {
-            Self::Wy128 => GUESS * 0.125,
+            Self::Wy128 | Self::Wy128Bf16 => GUESS * 0.125,
             _ => GUESS * 0.25,
         }
     }
@@ -88,7 +99,7 @@ impl DeltaMode {
         match self {
             Self::Dec128 => [128, 64],
             Self::Chunk128 | Self::Chunk64 => [128, 32],
-            Self::Wy128 => [512, 128],
+            Self::Wy128 | Self::Wy128Bf16 => [256, 128],
         }
     }
 
@@ -98,9 +109,12 @@ impl DeltaMode {
             Self::Chunk128 => needs(Backend::Cuda, CHUNK128_SMEM, 128),
             Self::Chunk64 => needs(Backend::Cuda, CHUNK64_SMEM, 128),
             Self::Wy128 => Needs {
-                dynamic_shared: WY128_SMEM,
                 bf16_tile: true,
-                ..needs(Backend::Cuda, 0, 512)
+                ..needs(Backend::Cuda, WY128_SMEM, 256)
+            },
+            Self::Wy128Bf16 => Needs {
+                bf16_tile: true,
+                ..needs(Backend::Cuda, WY128_BF16_SMEM, 256)
             },
         }
     }
@@ -113,7 +127,7 @@ impl DeltaMode {
     work = self.site.out() * self.site.key_width * 4,
     guess = self.mode.guess(),
     accepts = delta_accepts,
-    emits = f32_only,
+    emits = delta_emits,
     needs = self.mode.needs(),
     order = Order::PerConfig,
     source = PORT.source(self.tune, self.mode.entry()),
@@ -125,21 +139,35 @@ struct CudaDelta {
     site: sites::Delta,
     keeping: Keeping,
     mode: DeltaMode,
+    /// Per-tensor BF16 bitmask: bit0=q, bit1=k, bit2=v, bit3=decay, bit4=rate, bit5=out.
+    flags: u8,
     tune: base::Tune,
 }
 
-fn delta_accepts(_: &CudaDelta, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        5 | 6 => !form.narrow(),
-        _ => form.name() == "f32",
+impl CudaDelta {
+    fn bf16(&self, bit: u8) -> bool {
+        (self.flags & (1u8 << bit)) != 0
     }
+}
+
+fn delta_accepts(k: &CudaDelta, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0..=4 => form_bf16(form) == Some(k.bf16(input as u8)),
+        5 | 6 => !form.narrow(),
+        7 => form.name() == F32_FORM.name(),
+        _ => false,
+    }
+}
+
+fn delta_emits(k: &CudaDelta, form: &dyn Stored) -> bool {
+    form_bf16(form) == Some(k.bf16(5))
 }
 
 fn delta_launches(k: &CudaDelta, step: &Step) -> Vec<Launch> {
     let site = &k.site;
     let [threads, cols] = k.mode.group();
     let rows = k.keeping.rows(site.rows);
-    let store = usize::from(k.keeping != Keeping::Peeks);
+    let store = usize::from(k.keeping != Keeping::Peeks) | (usize::from(k.flags) << 8);
     let blocks = site.seqs * site.heads * site.width.div_ceil(cols);
     let mut args = Vec::with_capacity(17);
     for idx in 0..8 {
@@ -167,27 +195,25 @@ fn delta_commit(k: &CudaDelta) -> Option<KernelRef> {
     k.keeping.twin(|keeping| CudaDelta { keeping, ..*k })
 }
 
-fn match_delta(tree: &Tree, at: T) -> Option<(sites::Delta, Vec<Read>)> {
+fn match_delta(tree: &Tree, at: T) -> Option<(sites::Delta, Vec<Read>, u8)> {
     let site: sites::Delta = tree.site(at)?;
     if site.vector_decay || site.width == 0 || !site.width.is_multiple_of(8) || site.kv_heads == 0 {
         return None;
     }
     let (idx, [slots, positions]) = site.state?;
-    if tree.node(at).form.name() != "f32" {
-        return None;
-    }
-    for r in site.reads {
-        if tree.node(r).form.name() != "f32" {
-            return None;
-        }
+    let out_bf16 = form_bf16(tree.node(at).form)?;
+    let mut flags = u8::from(out_bf16) << 5;
+    for (i, r) in site.reads.into_iter().enumerate() {
+        let bf16 = form_bf16(tree.node(r).form)?;
+        flags |= u8::from(bf16) << i;
     }
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
-    Some((site, reads))
+    Some((site, reads, flags))
 }
 
-fn propose_f32(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let (site, reads) = match_delta(tree, at)?;
+fn propose_exact(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+    let (site, reads, flags) = match_delta(tree, at)?;
     let target = Target {
         rows: site.rows.most() as u64,
         chip: &tree.chip,
@@ -206,6 +232,7 @@ fn propose_f32(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draf
         site,
         keeping: tree.keeping(),
         mode,
+        flags,
         tune: port.tune(&tree.knobs, &target),
     };
     Some(vec![Draft::new(kernel, reads, site.out())])
@@ -215,7 +242,7 @@ fn propose_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (site, reads) = match_delta(tree, at)?;
+    let (site, reads, flags) = match_delta(tree, at)?;
     let target = Target {
         rows: site.rows.most() as u64,
         chip: &tree.chip,
@@ -224,10 +251,16 @@ fn propose_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.key_width != 128 || !site.width.is_multiple_of(128) || site.rows.most() < wy_min {
         return None;
     }
+    let mode = if (flags & 0b00_0111) == 0b00_0111 {
+        DeltaMode::Wy128Bf16
+    } else {
+        DeltaMode::Wy128
+    };
     let kernel = CudaDelta {
         site,
         keeping: tree.keeping(),
-        mode: DeltaMode::Wy128,
+        mode,
+        flags,
         tune: PORT.tune(&tree.knobs, &target),
     };
     Some(vec![Draft::new(kernel, reads, site.out())])

@@ -4,13 +4,87 @@ use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::Rows;
+use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
+use tessera_graph::{Bf16, DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Backend, Compute, Device, Limits, Pick, Settings, Source, lower};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Backend, Compute, Device, Limits, Pick, Pins, Settings, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_trace::Model;
+
+fn to_bf16_tensor(t: &Tensor) -> Tensor {
+    let vals = t.floats().unwrap();
+    let bytes: Vec<u8> = vals
+        .iter()
+        .copied()
+        .flat_map(|v| Bf16::from(v).0.to_le_bytes())
+        .collect();
+    Tensor::from_bytes(t.shape.clone(), DType::Bf16, &bytes)
+}
+
+fn bf16_inputs(f32_in: &[Tensor; 7], mask: u8) -> ([Tensor; 7], [Tensor; 7]) {
+    let mut ref_in = f32_in.clone();
+    let mut dev_in = f32_in.clone();
+    for i in 0..5 {
+        if (mask & (1u8 << i)) != 0 {
+            let b = to_bf16_tensor(&f32_in[i]);
+            let wide = b.view().to_f32().unwrap();
+            ref_in[i] = Tensor::f32(f32_in[i].shape.clone(), wide);
+            dev_in[i] = b;
+        }
+    }
+    (ref_in, dev_in)
+}
+
+fn ragged_delta_typed(
+    seqs: u64,
+    [heads, kv_heads, dk, dv]: [u64; 4],
+    max_rows: u64,
+    dtypes: [DType; 5],
+) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, max_rows),
+        Dim::fixed(Seqs, seqs),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(KvHeads, kv_heads),
+        Dim::fixed(HeadDim, dk),
+        Dim::fixed(Hidden, dv),
+    ]);
+    let port = |role, ty| Port { role, ty };
+    let [q, k, v, decay, rate, slots, pos] = m.entry(
+        EntryKind::Step,
+        [
+            port(
+                Role::Tokens,
+                TensorType::new([Rows, KvHeads, HeadDim], dtypes[0]),
+            ),
+            port(
+                Role::Tokens,
+                TensorType::new([Rows, KvHeads, HeadDim], dtypes[1]),
+            ),
+            port(
+                Role::Tokens,
+                TensorType::new([Rows, Heads, Hidden], dtypes[2]),
+            ),
+            port(Role::Tokens, TensorType::new([Rows, Heads], dtypes[3])),
+            port(Role::Tokens, TensorType::new([Rows, Heads], dtypes[4])),
+            port(Role::Slots, TensorType::new([Rows], DType::U32)),
+            port(Role::Positions, TensorType::new([Rows], DType::U32)),
+        ],
+    );
+    let state = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
+    let out = m.delta_rows(
+        1.0 / (dk as f32).sqrt(),
+        &state,
+        [&q, &k, &v],
+        [&decay, &rate],
+        [&slots, &pos],
+    );
+    m.finish([(Role::Logits, &out)])
+}
 
 fn make_inputs(dims: [usize; 4], slots: Vec<u32>, positions: Vec<u32>, seed: u64) -> [Tensor; 7] {
     let [heads, kv_heads, dk, dv] = dims;
@@ -112,15 +186,15 @@ fn cuda_runs() -> Vec<Settings> {
         .collect()
 }
 
-fn cuda_plat(arch: &str, name: &str, dyn_kb: usize) -> Platform {
+fn cuda_plat(arch: &str, name: &str, smem_kb: usize) -> Platform {
     Platform::new(Asked {
         backend: "cuda",
         arch: arch.into(),
         name: name.into(),
         driver: String::new(),
         limits: Limits {
-            group_bytes: 48 * 1024,
-            dynamic_group_bytes: dyn_kb * 1024,
+            group_bytes: smem_kb * 1024,
+            dynamic_group_bytes: smem_kb * 1024,
             ..Limits::assumed()
         },
         units: 48,
@@ -130,11 +204,11 @@ fn cuda_plat(arch: &str, name: &str, dyn_kb: usize) -> Platform {
     })
 }
 
-/// Lowering selects dec128, wy128, fallbacks, chunk64, and scoped knobs.
+/// Lowering selects dec128, wy128, wy128_bf16, fallbacks, chunk64, and scoped knobs.
 #[test]
 fn cuda_delta_lowering() {
-    let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", "NVIDIA GB10", 99));
-    let sm120 = Device::guess(&Settings::default()).on(cuda_plat("sm_120", "NVIDIA RTX 5090", 99));
+    let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", "NVIDIA GB10", 48));
+    let sm120 = Device::guess(&Settings::default()).on(cuda_plat("sm_120", "NVIDIA RTX 5090", 48));
     let g128 = ragged_delta(2, [4, 2, 128, 128], 256);
     let dev_bf16 = sm121.clone().with_compute(Compute::Bf16);
 
@@ -142,15 +216,18 @@ fn cuda_delta_lowering() {
     assert_eq!(dec.steps[0].kernel.name(), "cuda_delta_rows");
     assert_eq!(entry_of(&dec.steps[0].kernel.source()), "cuda_delta_dec128");
 
+    // 32-tok WY fits <=48 KB static shared memory.
     let wy = lower(&g128, 0, &[(Rows, 128)], &dev_bf16).unwrap();
     assert_eq!(entry_of(&wy.steps[0].kernel.source()), "cuda_delta_wy128");
+    assert_eq!(wy.steps[0].kernel.needs().dynamic_shared, 0);
+    assert!(wy.steps[0].kernel.needs().group_bytes <= 48 * 1024);
 
     let exact = lower(&g128, 0, &[(Rows, 128)], &sm121).unwrap();
     assert_eq!(entry_of(&exact.steps[0].kernel.source()), "cuda_delta_128");
 
-    // Pre-Ampere arch lacks bf16_tile even with large dynamic shared memory.
+    // Pre-Ampere arch lacks bf16_tile even with ample shared memory.
     let no_bf16 = Device::guess(&Settings::default())
-        .on(cuda_plat("sm_75", "NVIDIA T4", 99))
+        .on(cuda_plat("sm_75", "NVIDIA T4", 48))
         .with_compute(Compute::Bf16);
     let fb_arch = lower(&g128, 0, &[(Rows, 128)], &no_bf16).unwrap();
     assert_eq!(
@@ -158,15 +235,60 @@ fn cuda_delta_lowering() {
         "cuda_delta_128"
     );
 
-    // Small dynamic shared memory declines WY even on BF16-capable arch.
+    // 32 KB shared memory falls back to chunk128.
     let small_smem = Device::guess(&Settings::default())
-        .on(cuda_plat("sm_121", "NVIDIA GB10", 48))
+        .on(cuda_plat("sm_121", "NVIDIA GB10", 32))
         .with_compute(Compute::Bf16);
     let fb_smem = lower(&g128, 0, &[(Rows, 128)], &small_smem).unwrap();
     assert_eq!(
         entry_of(&fb_smem.steps[0].kernel.source()),
         "cuda_delta_128"
     );
+
+    // BF16 I/O lowering for all-BF16 and mixed pins.
+    let g_bf16 = ragged_delta_typed(2, [4, 2, 128, 128], 256, [DType::Bf16; 5]);
+    let full_bf16 = dev_bf16.clone().pinned(
+        Pins::all(BF16_FORM)
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM),
+    );
+    let wy_b = lower(&g_bf16, 0, &[(Rows, 128)], &full_bf16).unwrap();
+    assert_eq!(
+        entry_of(&wy_b.steps[0].kernel.source()),
+        "cuda_delta_wy128_bf16"
+    );
+    assert_eq!(wy_b.steps[0].write.form.name(), "bf16");
+    assert!(wy_b.steps[0].kernel.needs().group_bytes <= 48 * 1024);
+    let dec_b = lower(&g_bf16, 0, &[(Rows, 4)], &full_bf16).unwrap();
+    assert_eq!(
+        entry_of(&dec_b.steps[0].kernel.source()),
+        "cuda_delta_dec128"
+    );
+    assert_eq!(dec_b.steps[0].write.form.name(), "bf16");
+    let exact_b = lower(
+        &g_bf16,
+        0,
+        &[(Rows, 128)],
+        &sm121.clone().pinned(
+            Pins::all(BF16_FORM)
+                .activations(BF16_FORM)
+                .outputs(BF16_FORM),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        entry_of(&exact_b.steps[0].kernel.source()),
+        "cuda_delta_128"
+    );
+    assert_eq!(exact_b.steps[0].write.form.name(), "bf16");
+
+    // Mixed BF16 inputs with F32 output (flags = 0b01_1111).
+    let wy_mix = lower(&g_bf16, 0, &[(Rows, 128)], &dev_bf16).unwrap();
+    assert_eq!(
+        entry_of(&wy_mix.steps[0].kernel.source()),
+        "cuda_delta_wy128_bf16"
+    );
+    assert_eq!(wy_mix.steps[0].write.form.name(), "f32");
 
     let g64 = ragged_delta(2, [4, 2, 64, 64], 128);
     let k64 = lower(&g64, 0, &[(Rows, 64)], &dev_bf16).unwrap();
@@ -239,17 +361,7 @@ fn cuda_delta_parity() {
 
         // Multi-slot ragged WY prefill with reset and dup pos.
         let rows = 150usize;
-        let mut slots = Vec::with_capacity(rows);
-        let mut pos = Vec::with_capacity(rows);
-        for i in 0..rows {
-            slots.push(if i % 3 == 0 { 1 } else { 0 });
-            pos.push((i as u32) + 1);
-        }
-        pos[0] = 0;
-        pos[1] = 0;
-        pos[70] = 0;
-        pos[71] = 1;
-        pos[73] = 1;
+        let (slots, pos) = ragged_slots_pos(rows);
         let in_pf = make_inputs([4, 2, 128, 128], slots, pos, 77);
         let in_dec = make_inputs(
             [4, 2, 128, 128],
@@ -593,6 +705,201 @@ fn cuda_delta_parity() {
             1e-4,
             0.999999,
             "cuda_delta_64",
+        );
+    }
+}
+
+fn ragged_slots_pos(rows: usize) -> (Vec<u32>, Vec<u32>) {
+    let slots = (0..rows).map(|i| if i % 3 == 0 { 1 } else { 0 }).collect();
+    let mut pos: Vec<u32> = (0..rows).map(|i| i as u32 + 1).collect();
+    (pos[0], pos[1], pos[70], pos[71], pos[73]) = (0, 0, 0, 1, 1);
+    (slots, pos)
+}
+
+fn check_bf16_pair(
+    g: &Graph,
+    dev: &Device,
+    settings: &Settings,
+    want: [&Tensor; 2],
+    inp: [&[Tensor; 7]; 2],
+    meta: [&str; 3],
+    tol: [f32; 2],
+) {
+    let [entry, out_form, label] = meta;
+    let plan = lower(g, 0, &[(Rows, inp[0][5].len() as u64)], dev).unwrap();
+    assert_eq!(entry_of(&plan.steps[0].kernel.source()), entry);
+    assert_eq!(plan.steps[0].write.form.name(), out_form);
+    let mut runner = open(plan, settings).unwrap();
+    let v0: Vec<_> = inp[0].iter().map(|t| t.view()).collect();
+    let g0 = runner.run(&v0).unwrap().remove(0).view().to_f32().unwrap();
+    assert_close(&g0, want[0].floats().unwrap(), tol[0], tol[1], label);
+    let p_dec = lower(g, 0, &[(Rows, inp[1][5].len() as u64)], dev).unwrap();
+    assert_eq!(
+        entry_of(&p_dec.steps[0].kernel.source()),
+        "cuda_delta_dec128"
+    );
+    runner.replan(&p_dec).unwrap();
+    let v1: Vec<_> = inp[1].iter().map(|t| t.view()).collect();
+    let g1 = runner.run(&v1).unwrap().remove(0).view().to_f32().unwrap();
+    assert_close(
+        &g1,
+        want[1].floats().unwrap(),
+        tol[0],
+        tol[1],
+        &format!("{label}_dec"),
+    );
+}
+
+/// Live CUDA parity for BF16 and mixed I/O.
+#[test]
+fn cuda_delta_bf16_parity() {
+    for settings in cuda_runs() {
+        let base_dev = Device::guess(&settings);
+        let pins = Pins::all(BF16_FORM)
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM);
+        let dev_wy = base_dev
+            .clone()
+            .with_compute(Compute::Bf16)
+            .pinned(pins.clone());
+        let dev_ex = base_dev.clone().pinned(pins);
+        let g_ref = ragged_delta(4, [4, 2, 128, 128], 256);
+        let g_b = ragged_delta_typed(4, [4, 2, 128, 128], 256, [DType::Bf16; 5]);
+
+        let (slots, pos) = ragged_slots_pos(150);
+        let raw_pf = make_inputs([4, 2, 128, 128], slots, pos, 77);
+        let raw_dec = make_inputs(
+            [4, 2, 128, 128],
+            vec![0, 1, 0, 1],
+            vec![200, 200, 201, 201],
+            99,
+        );
+        let (ref_pf, dev_pf) = bf16_inputs(&raw_pf, 0b1_1111);
+        let (ref_dec, dev_dec) = bf16_inputs(&raw_dec, 0b1_1111);
+        let mut store = Store::default();
+        let w_pf = run_kept(&g_ref, &[], &mut store, 0, &ref_pf)
+            .unwrap()
+            .remove(0);
+        let w_dec = run_kept(&g_ref, &[], &mut store, 0, &ref_dec)
+            .unwrap()
+            .remove(0);
+
+        check_bf16_pair(
+            &g_b,
+            &dev_wy,
+            &settings,
+            [&w_pf, &w_dec],
+            [&dev_pf, &dev_dec],
+            ["cuda_delta_wy128_bf16", "bf16", "cuda_delta_wy128_bf16"],
+            [5e-3, 0.9995],
+        );
+        check_bf16_pair(
+            &g_b,
+            &dev_ex,
+            &settings,
+            [&w_pf, &w_dec],
+            [&dev_pf, &dev_dec],
+            ["cuda_delta_128", "bf16", "cuda_delta_128_bf16"],
+            [2e-3, 0.9999],
+        );
+        let dev_mix = base_dev.clone().with_compute(Compute::Bf16);
+        check_bf16_pair(
+            &g_b,
+            &dev_mix,
+            &settings,
+            [&w_pf, &w_dec],
+            [&dev_pf, &dev_dec],
+            [
+                "cuda_delta_wy128_bf16",
+                "f32",
+                "cuda_delta_wy128_bf16_mixed",
+            ],
+            [5e-3, 0.9995],
+        );
+
+        // Unnormalized BF16 keys trigger exact fallback.
+        let un = 64usize;
+        let (mut qk, mut vu) = (vec![0.0f32; un * 2 * 128], vec![0.0f32; un * 4 * 128]);
+        for r in 0..un {
+            let d = r % 128;
+            for kh in 0..2 {
+                qk[(r * 2 + kh) * 128 + d] = 2.0;
+            }
+            for h in 0..4 {
+                vu[(r * 4 + h) * 128 + (d ^ 1)] = 0.25 * ((r & 3) as f32 + 1.0);
+            }
+        }
+        let raw_adv = [
+            Tensor::f32(vec![un, 2, 128], qk.clone()),
+            Tensor::f32(vec![un, 2, 128], qk),
+            Tensor::f32(vec![un, 4, 128], vu),
+            Tensor::f32(vec![un, 4], vec![-0.1; un * 4]),
+            Tensor::f32(vec![un, 4], vec![1.0; un * 4]),
+            Tensor::u32(vec![un], vec![0; un]),
+            Tensor::u32(vec![un], (0..un as u32).collect()),
+        ];
+        let (ref_adv, dev_adv) = bf16_inputs(&raw_adv, 0b1_1111);
+        let w_adv = run_kept(&g_ref, &[], &mut Store::default(), 0, &ref_adv)
+            .unwrap()
+            .remove(0);
+        let p_adv = lower(&g_b, 0, &[(Rows, un as u64)], &dev_wy).unwrap();
+        assert_eq!(
+            entry_of(&p_adv.steps[0].kernel.source()),
+            "cuda_delta_wy128_bf16"
+        );
+        let va: Vec<_> = dev_adv.iter().map(|t| t.view()).collect();
+        let g_adv = open(p_adv, &settings)
+            .unwrap()
+            .run(&va)
+            .unwrap()
+            .remove(0)
+            .view()
+            .to_f32()
+            .unwrap();
+        let w_adv_b: Vec<f32> = w_adv
+            .floats()
+            .unwrap()
+            .iter()
+            .map(|&x| Bf16::from(x).to_f32())
+            .collect();
+        assert_close(
+            &g_adv,
+            &w_adv_b,
+            1e-4,
+            0.999999,
+            "cuda_delta_wy128_bf16_adv_fallback",
+        );
+
+        // Key width 64 BF16-I/O path.
+        let g64_r = ragged_delta(2, [4, 2, 64, 64], 64);
+        let g64_b = ragged_delta_typed(2, [4, 2, 64, 64], 64, [DType::Bf16; 5]);
+        let raw64 = make_inputs(
+            [4, 2, 64, 64],
+            (0..32).map(|i| (i & 1) as u32).collect(),
+            (0..32).map(|i| (i >> 1) as u32).collect(),
+            42,
+        );
+        let (ref64, dev64) = bf16_inputs(&raw64, 0b1_1111);
+        let w64 = run_kept(&g64_r, &[], &mut Store::default(), 0, &ref64)
+            .unwrap()
+            .remove(0);
+        let p64 = lower(&g64_b, 0, &[(Rows, 32)], &dev_ex).unwrap();
+        assert_eq!(entry_of(&p64.steps[0].kernel.source()), "cuda_delta_64");
+        let v64: Vec<_> = dev64.iter().map(|t| t.view()).collect();
+        let got64 = open(p64, &settings)
+            .unwrap()
+            .run(&v64)
+            .unwrap()
+            .remove(0)
+            .view()
+            .to_f32()
+            .unwrap();
+        assert_close(
+            &got64,
+            w64.floats().unwrap(),
+            2e-3,
+            0.9999,
+            "cuda_delta_64_bf16",
         );
     }
 }
