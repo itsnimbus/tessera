@@ -5,6 +5,7 @@ mod attn_res;
 mod bounds_test;
 mod gate_down;
 mod gate_mm;
+mod mm_mxfp8_lowrank;
 mod norm_gate;
 mod route;
 mod shared_mlp;
