@@ -234,7 +234,11 @@ fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
 #[launch(
     name = "fast_qsa_batch",
     sizes = [self.rows, self.max_blocks, self.heads, self.dim],
-    work = self.rows * self.max_blocks * self.heads * self.dim,
+    work = if self.max_blocks <= self.block_topk {
+        self.rows * self.picks
+    } else {
+        self.rows * self.max_blocks * self.heads * self.dim
+    },
     accepts = qbatch_accepts,
     emits = qbatch_emits,
     needs = qbatch_needs(),
@@ -286,6 +290,18 @@ fn qbatch_accepts(k: &FastQsaBatch, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn qbatch_load(k: &FastQsaBatch, _: usize) -> Option<Load> {
+    if k.max_blocks <= k.block_topk {
+        let pos_bytes = if k.ragged { (k.rows * 4) as f64 } else { 0.0 };
+        return Some(Load {
+            threads: k.rows.max(1) * 256,
+            group: 256,
+            trips: k.picks.div_ceil(256).max(1) as f64,
+            reads: vec![pos_bytes],
+            written: (k.rows * k.picks * 4) as f64,
+            flight: 256.0,
+            ..Load::default()
+        });
+    }
     let bx = k.max_blocks.div_ceil(64).max(1);
     let by = k.rows.div_ceil(32).max(1);
     let q_elem = if k.q_bf16 { 2 } else { 4 };
@@ -316,47 +332,57 @@ fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
     } else {
         step.read(1)
     };
+    let mk_args = |mode: usize, m0: usize, nm: usize| {
+        let mut args = vec![
+            step.read(0),
+            step.read(1),
+            scores.clone(),
+            step.read(2),
+            step.read(3),
+            step.out(),
+            table.clone(),
+            bk_host.clone(),
+            Arg::count(mode),
+            Arg::count(m0),
+            Arg::count(nm),
+            Arg::size(k.rows_ext),
+        ];
+        let counts = [
+            k.seqs,
+            k.queries,
+            k.max_blocks,
+            k.heads,
+            k.dim,
+            k.picks,
+            k.block_topk,
+            k.compress,
+            usize::from(k.ragged),
+            usize::from(k.q_bf16),
+            usize::from(k.bk_bf16),
+            usize::from(k.cached),
+            k.context,
+            page_shift(k.kept),
+        ];
+        args.extend(counts.into_iter().map(Arg::count));
+        args.push(Arg::value(&(k.score_off as u64)));
+        args
+    };
+    if k.max_blocks <= k.block_topk {
+        return vec![Launch {
+            args: mk_args(1, 0, k.rows),
+            shape: Shape::Grid {
+                across: k.rows.max(1),
+                down: 1,
+                threads: 256,
+            },
+        }];
+    }
     let mut out = Vec::new();
     let mut m0 = 0usize;
     while m0 < k.rows {
         let nm = (k.rows - m0).min(k.batch);
-        let mk_args = |mode: usize| {
-            let mut args = vec![
-                step.read(0),
-                step.read(1),
-                scores.clone(),
-                step.read(2),
-                step.read(3),
-                step.out(),
-                table.clone(),
-                bk_host.clone(),
-                Arg::count(mode),
-                Arg::count(m0),
-                Arg::count(nm),
-                Arg::size(k.rows_ext),
-            ];
-            let counts = [
-                k.seqs,
-                k.queries,
-                k.max_blocks,
-                k.heads,
-                k.dim,
-                k.picks,
-                k.block_topk,
-                k.compress,
-                usize::from(k.ragged),
-                usize::from(k.q_bf16),
-                usize::from(k.bk_bf16),
-                usize::from(k.cached),
-                k.context,
-                page_shift(k.kept),
-            ];
-            args.extend(counts.into_iter().map(Arg::count));
-            args.push(Arg::value(&(k.score_off as u64)));
-            args
-        };
         out.push(Launch {
-            args: mk_args(0),
+            args: mk_args(0, m0, nm),
             shape: Shape::Grid {
                 across: score_bx,
                 down: nm.div_ceil(32).max(1),
@@ -364,7 +390,7 @@ fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
             },
         });
         out.push(Launch {
-            args: mk_args(1),
+            args: mk_args(1, m0, nm),
             shape: Shape::Grid {
                 across: nm,
                 down: 1,
@@ -398,15 +424,43 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let block_topk = budget / compress;
     let max_blocks = span.keys.most() / compress;
-    if max_blocks <= block_topk || span.rows == 0 || block_topk == 0 {
+    if span.rows == 0 || block_topk == 0 {
         return None;
     }
-    if block_topk > QSA_MAX_TOPK {
+    let all_blocks = max_blocks <= block_topk;
+    let direct_k = matches!(&tree.node(k).term, Term::Op(Op::Append(_)))
+        && tree.node(k).args[1] == span.slots
+        && tree.node(k).args[2] == span.positions
+        && matches!(&tree.node(kn).term, Term::Leaf(Home::Weight(_)));
+    let raw_context = if op.ragged
+        && let Term::Op(Op::Append(ki)) = &tree.node(k).term
+    {
+        tree.kept_layout(*ki)?.2
+    } else {
+        most
+    };
+    let cached_bk = op.block_cache.filter(|&bk| {
+        direct_k
+            && dim <= QSA_KEY_DIM_MAX
+            && dim.is_multiple_of(compress)
+            && tree
+                .kept_layout(bk)
+                .is_some_and(|(_, l, c)| l == span.kept && c == raw_context)
+            && span
+                .kept
+                .page()
+                .is_none_or(|p| p >= compress && p.is_multiple_of(compress))
+            && (span.kept.name() != "ring" || raw_context.is_multiple_of(compress))
+    });
+    if all_blocks && cached_bk.is_none() {
+        return None;
+    }
+    if !all_blocks && block_topk > QSA_MAX_TOPK {
         return Some(Err(format!(
             "block_topk={block_topk} exceeds max {QSA_MAX_TOPK}"
         )));
     }
-    if rotary > 0 {
+    if rotary > 0 && max_blocks > 0 {
         if !op.theta.is_finite() || op.theta <= 0.0 {
             return Some(Err(format!(
                 "qsa rope theta {} must be positive finite",
@@ -464,39 +518,19 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     {
         return None;
     }
-    let scores_len = batch.checked_mul(max_blocks)?;
+    let scores_len = if all_blocks {
+        1
+    } else {
+        batch.checked_mul(max_blocks)?
+    };
     let out_len = span.rows.checked_mul(picks)?;
     let q_bf16 = tree.node(q).form.name() == "bf16";
     let kn_bf16 = tree.node(kn).form.name() == "bf16";
-    let direct_k = matches!(&tree.node(k).term, Term::Op(Op::Append(_)))
-        && tree.node(k).args[1] == span.slots
-        && tree.node(k).args[2] == span.positions
-        && matches!(&tree.node(kn).term, Term::Leaf(Home::Weight(_)));
     let rows_ext = if op.ragged {
         tree.node(q).extents[0]
     } else {
         Extent::Fixed(span.rows)
     };
-    let raw_context = if op.ragged
-        && let Term::Op(Op::Append(ki)) = &tree.node(k).term
-    {
-        tree.kept_layout(*ki)?.2
-    } else {
-        most
-    };
-    let cached_bk = op.block_cache.filter(|&bk| {
-        direct_k
-            && dim <= QSA_KEY_DIM_MAX
-            && dim.is_multiple_of(compress)
-            && tree
-                .kept_layout(bk)
-                .is_some_and(|(_, l, c)| l == span.kept && c == raw_context)
-            && span
-                .kept
-                .page()
-                .is_none_or(|p| p >= compress && p.is_multiple_of(compress))
-            && (span.kept.name() != "ring" || raw_context.is_multiple_of(compress))
-    });
     let mk_batch = |bk_bf16, cached, score_off| FastQsaBatch {
         batch,
         seqs,

@@ -133,32 +133,25 @@ fn fast_qsa_selection() {
     for kv_form in [F32_FORM, BF16_FORM, FP8_FORM] {
         let g = ragged_qsa_graph(2, 64, 16, 4, 128, qsa_cfg(4, 16, 64));
         let dev = cuda.clone().pinned(Pins::default().kept(kv_form));
-        let plan = lower(&g, 0, &[(Seqs, 2), (Context, 64), (Rows, 16)], &dev).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let ns = plan_names(&lower(&g, 0, &[(Seqs, 2), (Context, 64), (Rows, 16)], &dev).unwrap());
         assert!(
-            names.contains(&"fast_qsa_keys") && names.contains(&"fast_qsa_batch"),
-            "kv={}: expected fast_qsa kernels, got {names:?}",
-            kv_form.name()
+            ns.contains(&"fast_qsa_keys") && ns.contains(&"fast_qsa_batch"),
+            "{ns:?}"
         );
     }
-
     // Budget covers all blocks so qsa_expand handles it.
     let g_all = ragged_qsa_graph(2, 16, 8, 4, 128, qsa_cfg(4, 32, 64));
-    let plan_all = lower(&g_all, 0, &[(Seqs, 2), (Context, 16), (Rows, 8)], &cuda).unwrap();
-    let names_all: Vec<&str> = plan_all.steps.iter().map(|s| s.kernel.name()).collect();
+    let ns_all =
+        plan_names(&lower(&g_all, 0, &[(Seqs, 2), (Context, 16), (Rows, 8)], &cuda).unwrap());
     assert!(
-        !names_all.contains(&"fast_qsa_batch") && names_all.contains(&"qsa_expand"),
-        "expected qsa_expand fallback, got {names_all:?}"
+        !ns_all.contains(&"fast_qsa_batch") && ns_all.contains(&"qsa_expand"),
+        "{ns_all:?}"
     );
-
     // block_topk > 2048 -> fast_qsa declines cleanly.
     let g_big = ragged_qsa_graph(1, 16384, 8, 4, 128, qsa_cfg(4, 8196, 64));
-    let plan_big = lower(&g_big, 0, &[(Seqs, 1), (Context, 16384), (Rows, 8)], &cuda).unwrap();
-    let names_big: Vec<&str> = plan_big.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(
-        !names_big.contains(&"fast_qsa_batch"),
-        "expected fallback for block_topk > 2048, got {names_big:?}"
-    );
+    let ns_big =
+        plan_names(&lower(&g_big, 0, &[(Seqs, 1), (Context, 16384), (Rows, 8)], &cuda).unwrap());
+    assert!(!ns_big.contains(&"fast_qsa_batch"), "{ns_big:?}");
 }
 
 #[test]
@@ -188,22 +181,17 @@ fn fast_qsa_whole_parity() {
             if settings.gpu() != Some(Backend::Cuda) {
                 continue;
             }
-            let dev = Device::guess(&settings);
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            let plan = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
+            let ns = plan_names(&plan);
             assert!(
-                names.contains(&"fast_qsa_keys") && names.contains(&"fast_qsa_batch"),
-                "whole ({seqs},{ctx},{heads},{dim}): expected fast_qsa, got {names:?}"
+                ns.contains(&"fast_qsa_keys") && ns.contains(&"fast_qsa_batch"),
+                "{ns:?}"
             );
-            let mut runner = open(plan, &settings).unwrap();
-            for (i, t) in w.iter().enumerate() {
-                runner.load(i as u32, t.view()).unwrap();
-            }
-            let got = runner.run(&views).unwrap();
+            let got = open_loaded(plan, &settings, &w).run(&views).unwrap();
             assert_eq!(
                 got[0].indices().unwrap(),
                 want[0].indices().unwrap(),
-                "whole ({seqs},{ctx},{heads},{dim}) ids mismatch"
+                "whole ({seqs},{ctx},{heads},{dim})"
             );
         }
     }
@@ -221,10 +209,7 @@ fn upload_reversed_tables(runner: &mut dyn tessera_run::Run, plan: &tessera_lowe
 
 #[test]
 fn fast_qsa_ragged_parity() {
-    let seqs = 2usize;
-    let ctx = 64usize;
-    let heads = 4usize;
-    let dim = 128usize;
+    let (seqs, ctx, heads, dim) = (2usize, 64usize, 4usize, 128usize);
     // Non-power-of-2 block_topk=3 stresses bitonic padding and tie clamping.
     let cfg = qsa_cfg(4, 12, 64);
     let picks = cfg.picks() as usize;
@@ -695,6 +680,28 @@ fn open_loaded(
     r
 }
 
+fn plan_names(plan: &tessera_lower::Plan) -> Vec<&'static str> {
+    plan.steps.iter().map(|s| s.kernel.name()).collect()
+}
+
+fn assert_shallow_cuda(plan: &tessera_lower::Plan, tag: &str) {
+    let ns = plan_names(plan);
+    assert!(
+        ns.contains(&"fast_qsa_keys_inc") && !ns.contains(&"qsa_keys"),
+        "{tag}: {ns:?}"
+    );
+    let bs = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "fast_qsa_batch")
+        .unwrap();
+    assert_eq!(
+        bs.launches().len(),
+        1,
+        "{tag}: shallow batch must skip score launch"
+    );
+}
+
 #[test]
 fn fast_qsa_cached_selection() {
     let cuda = Device::default().favoring("fast_qsa");
@@ -704,8 +711,7 @@ fn fast_qsa_cached_selection() {
         for lay in [kept::DENSE, &kept::PAGED16 as &'static dyn kept::Layout] {
             let mut dev = cuda.clone().pinned(Pins::default().kept(kv_form));
             dev.kept = lay;
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let ns: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            let ns = plan_names(&lower(&g, 0, &sizes, &dev).unwrap());
             assert!(
                 ns.contains(&"fast_qsa_keys_inc")
                     && ns.contains(&"fast_qsa_batch")
@@ -717,12 +723,7 @@ fn fast_qsa_cached_selection() {
     // Transformed k and dynamic k_norm fall back to uncached.
     for mode in [1u8, 2u8] {
         let gm = build_ragged_qsa([2, 64, 16, 4, 128], qsa_cfg(4, 16, 64), true, mode);
-        let ns: Vec<&str> = lower(&gm, 0, &sizes, &cuda)
-            .unwrap()
-            .steps
-            .iter()
-            .map(|s| s.kernel.name())
-            .collect();
+        let ns = plan_names(&lower(&gm, 0, &sizes, &cuda).unwrap());
         assert!(
             ns.contains(&"fast_qsa_keys")
                 && ns.contains(&"fast_qsa_batch")
@@ -840,6 +841,27 @@ fn fast_qsa_cached_parity() {
                 }
             }
         }
+        // Shallow cached (max_blocks <= block_topk): unfavored CUDA picks inc + 1-launch batch.
+        let mut ds = Device::guess(&settings).pinned(Pins::default().kept(FP8_FORM));
+        ds.kept = &kept::PAGED16;
+        for rows in [1u64, 6] {
+            let g2 = build_ragged_qsa([1, 2048, rows, 4, 128], qsa_cfg(4, 2048, 64), true, 0);
+            let p2 = lower(&g2, 0, &[(Seqs, 1), (Context, 2048), (Rows, rows)], &ds).unwrap();
+            assert_shallow_cuda(&p2, &format!("r={rows}"));
+        }
+        let gs = build_ragged_qsa([2, 64, 36, 4, 128], qsa_cfg(4, 64, 64), true, 0);
+        let ps = lower(&gs, 0, &sizes, &ds).unwrap();
+        assert_shallow_cuda(&ps, "ctx64");
+        let (mut rs, mut st) = (open_loaded(ps, &settings, &w), Store::default());
+        for (ci, feeds) in chunks.iter().enumerate() {
+            let want = run_kept(&gs, &w, &mut st, 0, feeds).unwrap();
+            let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
+            assert_eq!(
+                rs.run(&vs).unwrap()[0].indices().unwrap(),
+                want[0].indices().unwrap(),
+                "shallow c={ci}"
+            );
+        }
     }
 }
 
@@ -893,14 +915,11 @@ fn fast_qsa_cached_range() {
                     .without("fast_qsa_batch");
                 let plan_p = lower(&g, 0, &sz, &dp).unwrap();
                 assert!(
-                    plan_p
-                        .steps
+                    plan_names(&plan_p)
                         .iter()
-                        .all(|s| !s.kernel.name().starts_with("fast_qsa")),
-                    "{lbl} {mode} portable fallback"
+                        .all(|n| !n.starts_with("fast_qsa"))
                 );
-                let mut rp = open_loaded(plan_p, &st, &norm);
-                let gp = rp.run(&vs).unwrap();
+                let gp = open_loaded(plan_p, &st, &norm).run(&vs).unwrap();
                 assert_eq!(
                     &gp[0].indices().unwrap()[base..base + r],
                     &want[..],
@@ -909,14 +928,10 @@ fn fast_qsa_cached_range() {
                 if st.gpu() != Some(Backend::Cuda) {
                     continue;
                 }
-                let dc = Device::guess(&st).pinned(Pins::all(F32_FORM));
-                let plan = lower(&g, 0, &sz, &dc).unwrap();
-                assert!(
-                    plan.steps.iter().any(|s| s.kernel.name() == want_k),
-                    "{lbl} {mode} cuda kernel {want_k}"
-                );
-                let mut rc = open_loaded(plan, &st, &norm);
-                let gc = rc.run(&vs).unwrap();
+                let plan =
+                    lower(&g, 0, &sz, &Device::guess(&st).pinned(Pins::all(F32_FORM))).unwrap();
+                assert!(plan_names(&plan).contains(&want_k), "{lbl} {mode} {want_k}");
+                let gc = open_loaded(plan, &st, &norm).run(&vs).unwrap();
                 assert_eq!(
                     &gc[0].indices().unwrap()[base..base + r],
                     &want[..],
