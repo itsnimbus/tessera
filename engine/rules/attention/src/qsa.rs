@@ -11,7 +11,7 @@ use tessera_lower::{
 /// Sentinel index skipped by listed attention.
 const SKIP: u32 = 0xffff_ffffu32;
 
-/// Pools one dimension across `r` rows without overflow or underflow.
+/// Pools one dimension across `r` rows via scaled TwoSum.
 #[kernel]
 fn qsa_pool(
     #[form(kf)] k: Buf<Dyn>,
@@ -22,30 +22,32 @@ fn qsa_pool(
     d: u32,
     #[build] kf: &'static dyn Stored,
 ) -> f32 {
-    let mut sum = 0.0f32;
+    let up = f32::from_bits(0x5f80_0000);
+    let dn = f32::from_bits(0x1f80_0000);
+    let mut h0 = 0.0f32;
+    let mut h1 = 0.0f32;
+    let mut l0 = 0.0f32;
+    let mut l1 = 0.0f32;
     for o in 0..r {
-        sum += k[kept_row(s, b0 + o) as u64 * dim as u64 + d as u64];
-    }
-    let mut m = sum / r as f32;
-    if (m.to_bits() & 0x7f80_0000) == 0x7f80_0000 {
-        let mut dmax = 0.0f32;
-        let mut bad = 0u32;
-        for o in 0..r {
-            let v = k[kept_row(s, b0 + o) as u64 * dim as u64 + d as u64];
-            if (v.to_bits() & 0x7f80_0000) == 0x7f80_0000 {
-                bad = 1;
+        let v = k[kept_row(s, b0 + o) as u64 * dim as u64 + d as u64];
+        if v > -1.0f32 && v < 1.0f32 {
+            let x = v * up;
+            let t = l0 + x;
+            let bb = t - l0;
+            l1 += (l0 - (t - bb)) + (x - bb);
+            l0 = t;
+        } else {
+            let x = v * dn;
+            let t = h0 + x;
+            if (t.to_bits() & 0x7f80_0000) != 0x7f80_0000 {
+                let bb = t - h0;
+                h1 += (h0 - (t - bb)) + (x - bb);
             }
-            dmax = max(dmax, if v < 0.0f32 { -v } else { v });
-        }
-        if bad == 0 && dmax > 0.0f32 {
-            let mut ssum = 0.0f32;
-            for o in 0..r {
-                ssum += k[kept_row(s, b0 + o) as u64 * dim as u64 + d as u64] / dmax;
-            }
-            m = clamp(ssum / r as f32, -1.0f32, 1.0f32) * dmax;
+            h0 = t;
         }
     }
-    m
+    let rf = r as f32;
+    (h0 / rf + h1 / rf) * up + (l0 / rf + l1 / rf) * dn
 }
 
 /// Pools, normalizes and rotates block keys (whole or incremental cache).
@@ -330,10 +332,8 @@ impl Sizes {
         args.extend_from_slice(extra);
         let vals = lay.values(self.seqs, self.context);
         args.extend(vals.into_iter().map(|v| Arg::count(v as usize)));
-        vec![Launch {
-            args,
-            shape: Shape::Line(n),
-        }]
+        let shape = Shape::Line(n);
+        vec![Launch { args, shape }]
     }
 }
 
@@ -369,8 +369,8 @@ fn keys_source(k: &QsaKeys) -> Source {
 }
 
 fn keys_launches(k: &QsaKeys, step: &Step) -> Vec<Launch> {
+    let n = k.0.seqs * k.0.blocks();
     let s = &k.0;
-    let n = s.seqs * s.blocks();
     let (out, jobs, threads) = if s.cached {
         (step.read(4), Arg::size(s.rows_ext), s.rows)
     } else {
@@ -429,7 +429,7 @@ fn score_source(k: &QsaScore) -> Source {
 fn score_launches(k: &QsaScore, step: &Step) -> Vec<Launch> {
     let (s, b) = (&k.0, k.0.blocks());
     let lay: &dyn Layout = if s.cached { s.kept } else { &Dense };
-    let c = [
+    let score_c = [
         s.rows,
         s.queries,
         b,
@@ -438,7 +438,7 @@ fn score_launches(k: &QsaScore, step: &Step) -> Vec<Launch> {
         s.r(),
         s.op.ragged as usize,
     ];
-    s.kept_launch(step, lay, step.out(), &c.map(Arg::count), s.rows * b)
+    s.kept_launch(step, lay, step.out(), &score_c.map(Arg::count), s.rows * b)
 }
 
 /// Pass 3: stable top-k over block scores.
@@ -471,8 +471,8 @@ fn expand_accepts(k: &QsaExpand, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn expand_source(k: &QsaExpand) -> Source {
-    let name = ["plan_qsa_expand", "plan_qsa_all_v2"][usize::from(k.1)];
-    Source::named(qsa_expand_ir(k.1), name)
+    let n = ["plan_qsa_expand", "plan_qsa_all_v2"][usize::from(k.1)];
+    Source::named(qsa_expand_ir(k.1), n)
 }
 
 fn expand_launches(k: &QsaExpand, step: &Step) -> Vec<Launch> {
@@ -481,14 +481,11 @@ fn expand_launches(k: &QsaExpand, step: &Step) -> Vec<Launch> {
         s.op.picks() as usize,
         (s.op.budget / s.op.compress) as usize,
     );
-    let c = [s.rows, s.queries, pk, tk, s.r(), s.op.ragged as usize];
     let r = |i| step.read(if k.1 { 4 } else { i });
     let mut args = vec![r(0), r(1), step.out()];
-    args.extend(c.map(Arg::count));
-    vec![Launch {
-        args,
-        shape: Shape::Line(s.rows * pk),
-    }]
+    args.extend([s.rows, s.queries, pk, tk, s.r(), s.op.ragged as usize].map(Arg::count));
+    let shape = Shape::Line(s.rows * pk);
+    vec![Launch { args, shape }]
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -541,17 +538,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (q, q)
     };
     let direct_k = matches!(&tree.node(k).term, Term::Op(Op::Append(_)))
-        && tree.node(k).args[1] == sl
-        && tree.node(k).args[2] == pos
+        && tree.node(k).args[1..3] == [sl, pos]
         && matches!(&tree.node(kn).term, Term::Leaf(Home::Weight(_)));
     let r = op.compress as usize;
     let cached_bk = op.block_cache.filter(|&bk| {
-        let same = tree
+        let ok = tree
             .kept_layout(bk)
-            .is_some_and(|(_, l, c)| l == s.kept && c == s.context);
+            .is_some_and(|(_, l, c)| (l, c) == (s.kept, s.context));
         direct_k
             && dim.is_multiple_of(r)
-            && same
+            && ok
             && s.kept.page().is_none_or(|p| p >= r && p.is_multiple_of(r))
     });
     if cached_bk.is_some() {
@@ -572,15 +568,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             vec![Rn(q), Rd(0), Rn(sl), Rn(pos)],
         ),
     };
-    let top = QsaTop {
-        rows: s.rows,
-        width: b,
-        k: tk,
-    };
     Some(vec![
         prep,
         Draft::new(QsaScore(s), sr, s.rows * b),
-        Draft::new(top, [Rd(1)], s.rows * tk),
+        Draft::new(
+            QsaTop {
+                rows: s.rows,
+                width: b,
+                k: tk,
+            },
+            [Rd(1)],
+            s.rows * tk,
+        ),
         Draft::new(QsaExpand(s, false), [Rd(2), Rn(pos)], out),
     ])
 }

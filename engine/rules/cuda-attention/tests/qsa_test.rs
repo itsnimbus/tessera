@@ -223,21 +223,9 @@ fn fast_qsa_ragged_parity() {
         .collect();
 
     // Mixed-slot chunks: boundary, all-zero ties, and multi-page reads.
-    let mut chunk0_pairs = Vec::new();
-    for p in 0..18 {
-        chunk0_pairs.push((0usize, p));
-        chunk0_pairs.push((1usize, p));
-    }
-    let mut chunk1_pairs = Vec::new();
-    for p in 18..36 {
-        chunk1_pairs.push((1usize, p));
-        chunk1_pairs.push((0usize, p));
-    }
-    let mut chunk2_pairs = Vec::new();
-    for p in 36..54 {
-        chunk2_pairs.push((0usize, p));
-        chunk2_pairs.push((1usize, p));
-    }
+    let chunk0_pairs: Vec<_> = (0..18).flat_map(|p| [(0usize, p), (1, p)]).collect();
+    let chunk1_pairs: Vec<_> = (18..36).flat_map(|p| [(1usize, p), (0, p)]).collect();
+    let chunk2_pairs: Vec<_> = (36..54).flat_map(|p| [(0usize, p), (1, p)]).collect();
 
     let make_chunk = |pairs: &[(usize, usize)], zero_q: bool, noise: &mut Noise| -> Vec<Tensor> {
         let rows = pairs.len();
@@ -867,14 +855,20 @@ fn fast_qsa_cached_parity() {
 
 #[test]
 fn fast_qsa_cached_range() {
-    // Extreme finite keys stay range-safe through pooling and RMSNorm.
-    for (r, scale, eps, lbl) in [
-        (4usize, 1e20f32, 1e-6f32, "1e20"),
-        (4, 1e38f32, 1e-6f32, "1e38"),
-        (4, 1e-20f32, 0.0f32, "1e-20"),
-        (4, f32::from_bits(1), 0.0f32, "tiny"),
-        (10, f32::MAX, 1e-6f32, "max"),
-    ] {
+    // Extreme finite keys and cancellation stay bit-consistent across all paths.
+    let mx = f32::MAX;
+    let cancel_f32 = [16777216.0f32, 1.0, -16777216.0, 0.0];
+    let cancel_ovf = [mx, mx, -mx, -mx, 1e-12, 0.0, 0.0, 0.0];
+    let cases: [(usize, f32, &[f32], f32, &str); 7] = [
+        (4, 1e20, &[], 1e-6, "1e20"),
+        (4, 1e38, &[], 1e-6, "1e38"),
+        (4, 1e-20, &[], 0.0, "1e-20"),
+        (4, f32::from_bits(1), &[], 0.0, "tiny"),
+        (10, f32::MAX, &[], 1e-6, "max"),
+        (4, 1.0, &cancel_f32, 1e-6, "cancel-f32"),
+        (8, 1.0, &cancel_ovf, 1e-6, "cancel-ovf"),
+    ];
+    for (r, scale, b1, eps, lbl) in cases {
         let (rows, dim) = (4 * r, 4 * r);
         let sz = [(Seqs, 1), (Context, rows as u64), (Rows, rows as u64)];
         let norm = [Tensor::f32(vec![dim], vec![0.0f32; dim])];
@@ -885,7 +879,12 @@ fn fast_qsa_cached_range() {
         };
         let (mut kr, mut qi) = (vec![0.0f32; rows * dim], vec![0.0f32; rows * dim]);
         for t in 0..rows {
-            kr[t * dim + [0, 1, 2, 2][t / r]] = scale;
+            let v = if t / r == 1 && !b1.is_empty() {
+                b1[t % r]
+            } else {
+                scale
+            };
+            kr[t * dim + [0, 1, 2, 2][t / r]] = v;
             qi[t * dim + 1] = 1.0;
         }
         let feeds = [
