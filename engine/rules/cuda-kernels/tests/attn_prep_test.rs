@@ -684,40 +684,83 @@ fn bf16_fp8_scatter_round() {
     for (i, &v) in got.floats().unwrap().iter().take(32).enumerate() {
         assert_eq!(v, 1.25, "elem {i}: expected FP8(BF16)=1.25, got {v}");
     }
-    // Also verify large-position (> 131072) f64 reduction branch parity.
-    let g_big = q_prep_graph(1, 2, 64, 32, false, Pairs::Adjacent, true, 0);
-    let x_big = Tensor::f32(
-        vec![1, 2, 64],
-        (0..128).map(|i| ((i % 11) as f32 - 5.0) * 0.2).collect(),
-    );
-    let w_big = Tensor::f32(vec![64], vec![0.75f32; 64]);
-    let p_big = Tensor::u32(vec![1], vec![500_000]);
-    let want = run(
-        &g_big,
-        std::slice::from_ref(&w_big),
-        0,
-        &[x_big.clone(), p_big.clone()],
-    )
-    .unwrap();
-    let dev_big = Device::guess(&settings).pinned(Pins::all(F32_FORM));
-    let plan_big = lower(&g_big, 0, &[(Rows, 1)], &dev_big).expect("lower big pos");
-    assert!(
-        plan_big
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "cuda_norm_rope")
-    );
-    let mut r_big = open(plan_big, &settings).expect("open big");
-    r_big.load(0, w_big.view()).expect("load w");
-    let got_big = r_big
-        .run(&[x_big.view(), p_big.view()])
-        .expect("run big")
-        .remove(0);
-    check_close(
-        "large_pos_500k",
-        got_big.floats().unwrap(),
-        want[0].floats().unwrap(),
-        1e-4,
-        0.999999,
-    );
+    // Large-position BASE-vs-HEAD parity for full RoPE.
+    let base_dev = Device::guess(&settings)
+        .pinned(Pins::all(F32_FORM))
+        .without("cuda_norm_rope")
+        .without("cuda_norm_rope_scatter");
+    let head_dev = Device::guess(&settings).pinned(Pins::all(F32_FORM));
+    for (tag, hd, pos_val) in [
+        ("full_64_500k", 64usize, 500_000u32),
+        ("full_128_4m", 128, 4_194_304),
+        ("full_256_4m", 256, 4_194_304),
+    ] {
+        let g = q_prep_graph(1, 2, hd as u64, hd as u64, false, Pairs::Halves, true, 0);
+        let xv: Vec<f32> = (0..2 * hd).map(|i| ((i % 11) as f32 - 5.0) * 0.2).collect();
+        let x = Tensor::f32(vec![1, 2, hd], xv);
+        let w = Tensor::f32(vec![hd], vec![0.75f32; hd]);
+        let p = Tensor::u32(vec![1], vec![pos_val]);
+        let pb = lower(&g, 0, &[(Rows, 1)], &base_dev).unwrap();
+        let ph = lower(&g, 0, &[(Rows, 1)], &head_dev).unwrap();
+        assert!(pb.steps.iter().all(|s| s.kernel.name() != "cuda_norm_rope"));
+        assert!(ph.steps.iter().any(|s| s.kernel.name() == "cuda_norm_rope"));
+        let mut rb = open(pb, &settings).unwrap();
+        rb.load(0, w.view()).unwrap();
+        let bout = rb.run(&[x.view(), p.view()]).unwrap().remove(0);
+        let mut rh = open(ph, &settings).unwrap();
+        rh.load(0, w.view()).unwrap();
+        let hout = rh.run(&[x.view(), p.view()]).unwrap().remove(0);
+        check_close(
+            tag,
+            hout.floats().unwrap(),
+            bout.floats().unwrap(),
+            1e-4,
+            0.999999,
+        );
+    }
+    // Partial RoPE at large positions matches BASE join_rope arithmetic.
+    for (tag, hd, rw, pairs, pos_val) in [
+        (
+            "part_adj_500k",
+            64usize,
+            32usize,
+            Pairs::Adjacent,
+            500_000u32,
+        ),
+        ("part_halves_500k", 256, 64, Pairs::Halves, 500_000),
+        ("part_halves_4m", 256, 64, Pairs::Halves, 4_194_304),
+    ] {
+        let g = q_prep_graph(1, 2, hd as u64, rw as u64, false, pairs, true, 0);
+        let xv: Vec<f32> = (0..2 * hd).map(|i| ((i % 11) as f32 - 5.0) * 0.2).collect();
+        let wv = vec![0.75f32; hd];
+        let x = Tensor::f32(vec![1, 2, hd], xv.clone());
+        let w = Tensor::f32(vec![hd], wv.clone());
+        let p = Tensor::u32(vec![1], vec![pos_val]);
+        let ph = lower(&g, 0, &[(Rows, 1)], &head_dev).unwrap();
+        assert!(ph.steps.iter().any(|s| s.kernel.name() == "cuda_norm_rope"));
+        let mut rh = open(ph, &settings).unwrap();
+        rh.load(0, w.view()).unwrap();
+        let hout = rh.run(&[x.view(), p.view()]).unwrap().remove(0);
+        let log_step = (-2.0 * (1e7f64).ln() / rw as f64) as f32;
+        let mut want = vec![0.0f32; 2 * hd];
+        for h in 0..2 {
+            let b = h * hd;
+            let ss: f32 = xv[b..b + hd].iter().map(|v| v * v).sum();
+            let inv = (ss / hd as f32 + 1e-6).sqrt().recip();
+            let mut nrm: Vec<f32> = (0..hd).map(|c| xv[b + c] * inv * wv[c]).collect();
+            for pair in 0..rw / 2 {
+                let ang = (pos_val as f32) * (pair as f32 * log_step).exp();
+                let (sn, cs) = (ang.sin(), ang.cos());
+                let (i0, i1) = if pairs == Pairs::Adjacent {
+                    (2 * pair, 2 * pair + 1)
+                } else {
+                    (pair, pair + rw / 2)
+                };
+                (nrm[i0], nrm[i1]) = (nrm[i0] * cs - nrm[i1] * sn, nrm[i0] * sn + nrm[i1] * cs);
+            }
+            want[b..b + hd].copy_from_slice(&nrm);
+        }
+        let tol = if pos_val > 1_000_000 { 5e-3 } else { 5e-4 };
+        check_close(tag, hout.floats().unwrap(), &want, tol, 0.999999);
+    }
 }

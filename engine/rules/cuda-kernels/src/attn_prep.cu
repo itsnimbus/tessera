@@ -4,6 +4,16 @@
 
 using namespace tessera;
 
+#ifndef AP_NR_THREADS
+#define AP_NR_THREADS 128
+#endif
+#ifndef AP_NR_MIN_GROUPS
+#define AP_NR_MIN_GROUPS 4
+#endif
+#ifndef AP_VEC_THREADS
+#define AP_VEC_THREADS 256
+#endif
+
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -85,26 +95,28 @@ TESSERA_FN float4 ap_bf16_round4(float4 v) {
         __uint_as_float(hi & 0xffff0000u));
 }
 
-// Fast f32 Cody-Waite for pos <= 131072, f64 above.
+// Cody-Waite for pos <= 131072, f64 reduction above.
 TESSERA_FN void ap_rope_sincos(
     float pos_f,
     u32 pair,
     u32 rope_w,
     float log_step,
     float theta,
+    bool is_full,
     float& sn,
     float& cs) {
+    float ang = is_full
+        ? (pos_f * powf(theta, -float(2u * pair) / float(rope_w)))
+        : (pos_f * expf(float(pair) * log_step));
     float r;
     if (pos_f <= 131072.0f) {
-        float ang = pos_f * expf(float(pair) * log_step);
         float k = rintf(ang * 0.15915494309189535f);
         r = fmaf(k, 1.7484555314695172e-7f, fmaf(-k, 6.2831854820251465f, ang));
     } else {
-        double step_d = -2.0 * log(static_cast<double>(theta)) / static_cast<double>(rope_w);
-        float ang = pos_f * static_cast<float>(exp(static_cast<double>(pair) * step_d));
         double d = static_cast<double>(ang);
         double k = rint(d * 0.15915494309189533577);
-        r = static_cast<float>(fma(-k, 6.28318530717958647692, d));
+        double rem = fma(-k, 6.28318530717958623200, d);
+        r = static_cast<float>(fma(-k, 2.44929359829470641392e-16, rem));
     }
     sn = __sinf(r);
     cs = __cosf(r);
@@ -119,10 +131,11 @@ TESSERA_FN float ap_rot_half_elem(
     bool is_hi,
     float pos_f,
     float log_step,
-    float theta) {
+    float theta,
+    bool is_full) {
     if (pair >= turned) return cur;
     float sn, cs;
-    ap_rope_sincos(pos_f, pair, rope_w, log_step, theta, sn, cs);
+    ap_rope_sincos(pos_f, pair, rope_w, log_step, theta, is_full, sn, cs);
     return is_hi ? fmaf(partner, sn, cur * cs) : fmaf(-partner, sn, cur * cs);
 }
 
@@ -135,7 +148,8 @@ TESSERA_FN void ap_rope_halves_chunk(
     u32 turned,
     float pos_f,
     float log_step,
-    float theta) {
+    float theta,
+    bool is_full) {
     u32 pairs = rope_w >> 1u;
     u32 xor_mask = pairs >> 2u;
     // All 32 lanes must execute warp shuffles unconditionally.
@@ -148,10 +162,10 @@ TESSERA_FN void ap_rope_halves_chunk(
         u32 rel = col - rot_off;
         bool is_hi = rel >= pairs;
         u32 p0 = is_hi ? (rel - pairs) : rel;
-        v.x = ap_rot_half_elem(v.x, px, p0, rope_w, turned, is_hi, pos_f, log_step, theta);
-        v.y = ap_rot_half_elem(v.y, py, p0 + 1u, rope_w, turned, is_hi, pos_f, log_step, theta);
-        v.z = ap_rot_half_elem(v.z, pz, p0 + 2u, rope_w, turned, is_hi, pos_f, log_step, theta);
-        v.w = ap_rot_half_elem(v.w, pw, p0 + 3u, rope_w, turned, is_hi, pos_f, log_step, theta);
+        v.x = ap_rot_half_elem(v.x, px, p0, rope_w, turned, is_hi, pos_f, log_step, theta, is_full);
+        v.y = ap_rot_half_elem(v.y, py, p0 + 1u, rope_w, turned, is_hi, pos_f, log_step, theta, is_full);
+        v.z = ap_rot_half_elem(v.z, pz, p0 + 2u, rope_w, turned, is_hi, pos_f, log_step, theta, is_full);
+        v.w = ap_rot_half_elem(v.w, pw, p0 + 3u, rope_w, turned, is_hi, pos_f, log_step, theta, is_full);
     }
 }
 
@@ -164,13 +178,14 @@ TESSERA_FN void ap_rope_adj_chunk(
     u32 turned,
     float pos_f,
     float log_step,
-    float theta) {
+    float theta,
+    bool is_full) {
     u32 col = chunk_base + (lane << 2u);
     if (col >= rot_off && col < rot_off + rope_w) {
         u32 p0 = (col - rot_off) >> 1u;
         if (p0 < turned) {
             float sn, cs;
-            ap_rope_sincos(pos_f, p0, rope_w, log_step, theta, sn, cs);
+            ap_rope_sincos(pos_f, p0, rope_w, log_step, theta, is_full, sn, cs);
             float a = v.x;
             float b = v.y;
             v.x = fmaf(-b, sn, a * cs);
@@ -179,7 +194,7 @@ TESSERA_FN void ap_rope_adj_chunk(
         u32 p1 = p0 + 1u;
         if (p1 < turned) {
             float sn, cs;
-            ap_rope_sincos(pos_f, p1, rope_w, log_step, theta, sn, cs);
+            ap_rope_sincos(pos_f, p1, rope_w, log_step, theta, is_full, sn, cs);
             float a = v.z;
             float b = v.w;
             v.z = fmaf(-b, sn, a * cs);
@@ -200,7 +215,7 @@ TESSERA_FN void ap_rope_full256_halves(
     auto rot_pair = [&](float& a, float& b, u32 p) {
         if (p >= turned) return;
         float sn, cs;
-        ap_rope_sincos(pos_f, p, 256u, log_step, theta, sn, cs);
+        ap_rope_sincos(pos_f, p, 256u, log_step, theta, true, sn, cs);
         float x0 = a;
         float x1 = b;
         a = fmaf(-x1, sn, x0 * cs);
@@ -233,6 +248,7 @@ TESSERA_FN void ap_norm_rope_body(
     u32 flags,
     float eps,
     float theta,
+    float log_step,
     u32 kept_mode,
     u32 kept_param,
     u32 kept_shift,
@@ -277,22 +293,26 @@ TESSERA_FN void ap_norm_rope_body(
     }
     u32 p_val = pos[tok];
     float pos_f = float(p_val);
-    float log_step = -2.0f * logf(theta) / float(rope_w);
+    bool is_full = (rope_w == head_dim);
     if (adjacent) {
-        ap_rope_adj_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
+        ap_rope_adj_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta, is_full);
         if constexpr (CHUNKS == 2u) {
-            ap_rope_adj_chunk(v1, 128u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
+            ap_rope_adj_chunk(
+                v1, 128u, lane, rot_off, rope_w, turned, pos_f, log_step, theta, is_full);
         }
     } else if constexpr (CHUNKS == 2u) {
         if (rope_w == 256u) {
             ap_rope_full256_halves(v0, v1, lane, turned, pos_f, log_step, theta);
         } else if (rot_off < 128u) {
-            ap_rope_halves_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
+            ap_rope_halves_chunk(
+                v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta, is_full);
         } else {
-            ap_rope_halves_chunk(v1, 128u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
+            ap_rope_halves_chunk(
+                v1, 128u, lane, rot_off, rope_w, turned, pos_f, log_step, theta, is_full);
         }
     } else {
-        ap_rope_halves_chunk(v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta);
+        ap_rope_halves_chunk(
+            v0, 0u, lane, rot_off, rope_w, turned, pos_f, log_step, theta, is_full);
     }
     u64 dst_row = SCATTER
         ? ap_kept_row(kept_mode, kept_param, kept_shift, kept_mask, table, slots[tok], p_val)
@@ -372,24 +392,25 @@ TESSERA_FN void ap_strided_gate_mul_body(
 }  // namespace
 
 #define AP_NORM_ROPE_DEF(NAME, CHUNKS, XF, WF, OF)                                                \
-    extern "C" __global__ __launch_bounds__(128, 4) void NAME(                                    \
+    extern "C" __global__ __launch_bounds__(AP_NR_THREADS, AP_NR_MIN_GROUPS) void NAME(           \
         const u8* x, const u8* w, const u32* pos, u8* out, u32 rows, u32 heads, u32 head_dim,     \
         u32 in_row_stride, u32 in_head_stride, u32 in_off, u32 rot_off, u32 rope_w, u32 turned,   \
-        u32 flags, float eps, float theta) {                                                      \
+        u32 flags, float eps, float theta, float log_step) {                                      \
         ap_norm_rope_body<CHUNKS, XF, WF, OF, false>(                                             \
             x, w, pos, nullptr, nullptr, out, rows, heads, head_dim, in_row_stride,               \
-            in_head_stride, in_off, rot_off, rope_w, turned, flags, eps, theta, 0u, 0u, 0u, 0u);  \
+            in_head_stride, in_off, rot_off, rope_w, turned, flags, eps, theta, log_step, 0u, 0u, \
+            0u, 0u);                                                                              \
     }
 
 #define AP_NORM_ROPE_SCAT_DEF(NAME, CHUNKS, XF, WF, OF)                                           \
-    extern "C" __global__ __launch_bounds__(128, 4) void NAME(                                    \
+    extern "C" __global__ __launch_bounds__(AP_NR_THREADS, AP_NR_MIN_GROUPS) void NAME(           \
         const u8* x, const u8* w, const u32* pos, const u32* slots, const u32* table, u8* out,    \
         u32 rows, u32 heads, u32 head_dim, u32 in_row_stride, u32 in_head_stride, u32 in_off,     \
-        u32 rot_off, u32 rope_w, u32 turned, u32 flags, float eps, float theta, u32 kept_mode,    \
-        u32 kept_param, u32 kept_shift, u32 kept_mask) {                                          \
+        u32 rot_off, u32 rope_w, u32 turned, u32 flags, float eps, float theta, float log_step,   \
+        u32 kept_mode, u32 kept_param, u32 kept_shift, u32 kept_mask) {                           \
         ap_norm_rope_body<CHUNKS, XF, WF, OF, true>(                                              \
             x, w, pos, slots, table, out, rows, heads, head_dim, in_row_stride, in_head_stride,   \
-            in_off, rot_off, rope_w, turned, flags, eps, theta, kept_mode, kept_param,            \
+            in_off, rot_off, rope_w, turned, flags, eps, theta, log_step, kept_mode, kept_param,  \
             kept_shift, kept_mask);                                                               \
     }
 
@@ -410,7 +431,7 @@ AP_NORM_ROPE_PAIR(c2_bf, 2u, 1u, 0u)
 AP_NORM_ROPE_PAIR(c2_bb, 2u, 1u, 1u)
 
 #define AP_SLICE_SCAT_DEF(NAME, XF, OF)                                                           \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                       \
+    extern "C" __global__ __launch_bounds__(AP_VEC_THREADS) void NAME(                            \
         const u8* src, const u32* slots, const u32* pos, const u32* table, u8* out, u32 rows,     \
         u32 width, u32 in_stride, u32 in_off, u32 kept_mode, u32 kept_param, u32 kept_shift,      \
         u32 kept_mask) {                                                                          \
@@ -427,7 +448,7 @@ AP_SLICE_SCAT_DEF(cuda_slice_scat_bf16_bf16, 1u, 1u)
 AP_SLICE_SCAT_DEF(cuda_slice_scat_bf16_fp8, 1u, 2u)
 
 #define AP_GATE_MUL_DEF(NAME, OF, GF, YF)                                                         \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                       \
+    extern "C" __global__ __launch_bounds__(AP_VEC_THREADS) void NAME(                            \
         const u8* a, const u8* gate_src, u8* out, u32 rows, u32 width, u32 in_stride,             \
         u32 in_off, u32 act_kind) {                                                               \
         ap_strided_gate_mul_body<OF, GF, YF>(                                                     \

@@ -1,29 +1,57 @@
 //! Fused CUDA attention prep, KV scatter, and gated multiply.
 
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::cuda_rule;
 use tessera_graph::{Act, DType, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Home, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
 };
 
-const KERNEL: &str = include_str!("attn_prep.cu");
+mod base {
+    use super::*;
 
-tessera_device::device_module!(
-    ap_source_text,
-    ap_source_with = Cuda("attn_prep.kernel", KERNEL)
-);
+    tessera_lower::kernel_base! {
+        abstract {}
+        concrete {
+            nr_threads: AP_NR_THREADS = 128;
+            nr_min_groups: AP_NR_MIN_GROUPS = 4;
+            vec_threads: AP_VEC_THREADS = 256;
+        }
+    }
 
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &["nr_threads", "nr_min_groups", "vec_threads"]
+    }
+
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        propose_norm_rope(tree, at, port).map(Ok)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "attn_prep.cu",
+    base = base,
+    rule = "cuda_norm_rope",
+}
+
+fn ap_tune(port: &'static base::Port, tree: &Tree, rows: usize) -> base::Tune {
+    port.tune(
+        &tree.knobs,
+        &Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        },
+    )
+}
+
+#[rustfmt::skip]
 const NORM_ROPE_ENTRIES: [[&str; 2]; 8] = [
-    ["cuda_norm_rope_c1_ff_f32", "cuda_norm_rope_c1_ff_bf16"],
-    ["cuda_norm_rope_c1_fb_f32", "cuda_norm_rope_c1_fb_bf16"],
-    ["cuda_norm_rope_c1_bf_f32", "cuda_norm_rope_c1_bf_bf16"],
-    ["cuda_norm_rope_c1_bb_f32", "cuda_norm_rope_c1_bb_bf16"],
-    ["cuda_norm_rope_c2_ff_f32", "cuda_norm_rope_c2_ff_bf16"],
-    ["cuda_norm_rope_c2_fb_f32", "cuda_norm_rope_c2_fb_bf16"],
-    ["cuda_norm_rope_c2_bf_f32", "cuda_norm_rope_c2_bf_bf16"],
-    ["cuda_norm_rope_c2_bb_f32", "cuda_norm_rope_c2_bb_bf16"],
+    ["cuda_norm_rope_c1_ff_f32", "cuda_norm_rope_c1_ff_bf16"], ["cuda_norm_rope_c1_fb_f32", "cuda_norm_rope_c1_fb_bf16"],
+    ["cuda_norm_rope_c1_bf_f32", "cuda_norm_rope_c1_bf_bf16"], ["cuda_norm_rope_c1_bb_f32", "cuda_norm_rope_c1_bb_bf16"],
+    ["cuda_norm_rope_c2_ff_f32", "cuda_norm_rope_c2_ff_bf16"], ["cuda_norm_rope_c2_fb_f32", "cuda_norm_rope_c2_fb_bf16"],
+    ["cuda_norm_rope_c2_bf_f32", "cuda_norm_rope_c2_bf_bf16"], ["cuda_norm_rope_c2_bb_f32", "cuda_norm_rope_c2_bb_bf16"],
 ];
 
 #[rustfmt::skip]
@@ -44,15 +72,10 @@ const SLICE_SCAT_ENTRIES: [[&str; 3]; 2] = [
     ["cuda_slice_scat_bf16_f32", "cuda_slice_scat_bf16_bf16", "cuda_slice_scat_bf16_fp8"],
 ];
 
+#[rustfmt::skip]
 const GATE_MUL_ENTRIES: [&str; 8] = [
-    "cuda_strided_gate_mul_fff",
-    "cuda_strided_gate_mul_ffb",
-    "cuda_strided_gate_mul_fbf",
-    "cuda_strided_gate_mul_fbb",
-    "cuda_strided_gate_mul_bff",
-    "cuda_strided_gate_mul_bfb",
-    "cuda_strided_gate_mul_bbf",
-    "cuda_strided_gate_mul_bbb",
+    "cuda_strided_gate_mul_fff", "cuda_strided_gate_mul_ffb", "cuda_strided_gate_mul_fbf", "cuda_strided_gate_mul_fbb",
+    "cuda_strided_gate_mul_bff", "cuda_strided_gate_mul_bfb", "cuda_strided_gate_mul_bbf", "cuda_strided_gate_mul_bbb",
 ];
 
 fn fmt_code(form: &dyn Stored, allow_fp8: bool) -> Option<u8> {
@@ -69,11 +92,7 @@ fn fmt_matches(code: u8, form: &dyn Stored) -> bool {
 }
 
 fn fmt_bytes(code: u8) -> usize {
-    match code {
-        0 => 4,
-        1 => 2,
-        _ => 1,
-    }
+    [4, 2, 1][usize::from(code.min(2))]
 }
 
 fn kept_params(layout: &'static dyn Layout, slots: usize, context: usize) -> Option<[u32; 4]> {
@@ -290,7 +309,7 @@ impl NrSpec {
         )
     }
 
-    fn scalar_args(self) -> [Arg; 12] {
+    fn scalar_args(self) -> [Arg; 13] {
         [
             Arg::count(self.rows),
             Arg::count(self.heads),
@@ -304,6 +323,7 @@ impl NrSpec {
             Arg::count(self.flags as usize),
             Arg::value(&self.eps),
             Arg::value(&self.theta),
+            Arg::value(&((-2.0 * (self.theta as f64).ln() / self.rope_w as f64) as f32)),
         ]
     }
 
@@ -496,17 +516,18 @@ fn match_norm_rope(tree: &Tree, at: T, out_fmt: u8) -> Option<(NrSpec, [T; 3])> 
     work = self.spec.rows * self.spec.heads * self.spec.head_dim,
     accepts = nr_accepts,
     emits = nr_emits,
-    needs = needs(Backend::Cuda, 0, self.spec.warps() * 32),
+    needs = PORT.module.needs(0, self.spec.warps() * 32),
     order = Order::PerConfig,
-    source = ap_source_with(NORM_ROPE_ENTRIES[self.spec.entry_idx()][usize::from(self.spec.out_fmt)], []),
+    source = PORT.source(self.tune, NORM_ROPE_ENTRIES[self.spec.entry_idx()][usize::from(self.spec.out_fmt)]),
     launches = nr_launches,
     shape = self.spec.grid(),
     load = self.spec.load(false),
-    load_key = load_key(self.spec.key()),
+    load_key = load_key((self.spec.key(), self.tune)),
     unproven,
 )]
 struct CudaNormRope {
     spec: NrSpec,
+    tune: base::Tune,
 }
 
 fn nr_accepts(k: &CudaNormRope, input: usize, form: &dyn Stored) -> bool {
@@ -531,11 +552,12 @@ fn nr_launches(k: &CudaNormRope, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn propose_norm_rope(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_norm_rope(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let out_fmt = fmt_code(tree.node(at).form, false)?;
     let (spec, reads) = match_norm_rope(tree, at, out_fmt)?;
     let out = spec.rows * spec.heads * spec.head_dim;
-    Some(vec![Draft::new(CudaNormRope { spec }, reads, out)])
+    let tune = ap_tune(port, tree, spec.rows);
+    Some(vec![Draft::new(CudaNormRope { spec, tune }, reads, out)])
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -545,13 +567,13 @@ fn propose_norm_rope(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     work = self.spec.rows * self.spec.heads * self.spec.head_dim,
     accepts = nrs_accepts,
     emits = nrs_emits,
-    needs = needs(Backend::Cuda, 0, self.spec.warps() * 32),
+    needs = PORT.module.needs(0, self.spec.warps() * 32),
     order = Order::PerConfig,
-    source = ap_source_with(NORM_ROPE_SCAT_ENTRIES[self.spec.entry_idx()][usize::from(self.spec.out_fmt)], []),
+    source = PORT.source(self.tune, NORM_ROPE_SCAT_ENTRIES[self.spec.entry_idx()][usize::from(self.spec.out_fmt)]),
     launches = nrs_launches,
     shape = self.spec.grid(),
     load = self.spec.load(true),
-    load_key = load_key((self.spec.key(), self.kept.name(), self.kept_cfg)),
+    load_key = load_key((self.spec.key(), self.kept.name(), self.kept_cfg, self.tune)),
     unproven,
 )]
 struct CudaNormRopeScatter {
@@ -559,6 +581,7 @@ struct CudaNormRopeScatter {
     kept: &'static dyn Layout,
     sparse: bool,
     kept_cfg: [u32; 4],
+    tune: base::Tune,
 }
 
 fn nrs_accepts(k: &CudaNormRopeScatter, input: usize, form: &dyn Stored) -> bool {
@@ -627,6 +650,7 @@ fn propose_norm_rope_scatter(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kept,
         sparse: tree.is_sparse_kept(index),
         kept_cfg,
+        tune: ap_tune(&PORT, tree, spec.rows),
     };
     let out = spec.rows * total_width;
     Some(vec![Draft::new(k, [x_src, gain, positions, slots], out)])
@@ -643,9 +667,9 @@ fn vec4_threads(quads: usize) -> usize {
     work = self.rows * self.width,
     accepts = ss_accepts,
     emits = ss_emits,
-    needs = needs(Backend::Cuda, 0, vec4_threads(self.rows * (self.width / 4))),
+    needs = PORT.module.needs(0, vec4_threads(self.rows * (self.width / 4))),
     order = Order::PerConfig,
-    source = ap_source_with(SLICE_SCAT_ENTRIES[usize::from(self.x_fmt)][usize::from(self.out_fmt)], []),
+    source = PORT.source(self.tune, SLICE_SCAT_ENTRIES[usize::from(self.x_fmt)][usize::from(self.out_fmt)]),
     launches = ss_launches,
     shape = Shape::Grid {
         across: (self.rows * (self.width / 4)).div_ceil(vec4_threads(self.rows * (self.width / 4))),
@@ -655,7 +679,7 @@ fn vec4_threads(quads: usize) -> usize {
     load = ss_load,
     load_key = load_key((
         self.rows, self.width, self.in_stride, self.in_off,
-        self.kept.name(), self.kept_cfg, (self.x_fmt, self.out_fmt),
+        self.kept.name(), self.kept_cfg, (self.x_fmt, self.out_fmt), self.tune,
     )),
     unproven,
 )]
@@ -669,6 +693,7 @@ struct CudaSliceScatter {
     kept_cfg: [u32; 4],
     x_fmt: u8,
     out_fmt: u8,
+    tune: base::Tune,
 }
 
 fn ss_accepts(k: &CudaSliceScatter, input: usize, form: &dyn Stored) -> bool {
@@ -789,6 +814,7 @@ fn propose_slice_scatter(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kept_cfg,
         x_fmt,
         out_fmt,
+        tune: ap_tune(&PORT, tree, rows),
     };
     Some(vec![Draft::new(k, [src, slots, positions], rows * width)])
 }
@@ -800,9 +826,9 @@ fn propose_slice_scatter(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     work = self.rows * self.width,
     accepts = gm_accepts,
     emits = gm_emits,
-    needs = needs(Backend::Cuda, 0, vec4_threads(self.rows * (self.width / 4))),
+    needs = PORT.module.needs(0, vec4_threads(self.rows * (self.width / 4))),
     order = Order::PerConfig,
-    source = ap_source_with(GATE_MUL_ENTRIES[usize::from(self.o_fmt) * 4 + usize::from(self.g_fmt) * 2 + usize::from(self.y_fmt)], []),
+    source = PORT.source(self.tune, GATE_MUL_ENTRIES[usize::from(self.o_fmt) * 4 + usize::from(self.g_fmt) * 2 + usize::from(self.y_fmt)]),
     launches = gm_launches,
     shape = Shape::Grid {
         across: (self.rows * (self.width / 4)).div_ceil(vec4_threads(self.rows * (self.width / 4))),
@@ -812,7 +838,7 @@ fn propose_slice_scatter(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     load = gm_load,
     load_key = load_key((
         self.rows, self.width, self.in_stride, self.in_off, self.act_kind,
-        (self.o_fmt, self.g_fmt, self.y_fmt),
+        (self.o_fmt, self.g_fmt, self.y_fmt), self.tune,
     )),
     unproven,
 )]
@@ -825,6 +851,7 @@ struct CudaStridedGateMul {
     o_fmt: u8,
     g_fmt: u8,
     y_fmt: u8,
+    tune: base::Tune,
 }
 
 fn gm_accepts(k: &CudaStridedGateMul, input: usize, form: &dyn Stored) -> bool {
@@ -961,13 +988,13 @@ fn propose_strided_gate_mul(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             o_fmt,
             g_fmt,
             y_fmt,
+            tune: ap_tune(&PORT, tree, rows),
         };
         return Some(vec![Draft::new(k, [a_src, gate_src], total)]);
     }
     None
 }
 
-cuda_rule!("cuda_norm_rope", propose_norm_rope);
 cuda_rule!("cuda_norm_rope_scatter", propose_norm_rope_scatter);
 cuda_rule!("cuda_slice_scatter", propose_slice_scatter);
 cuda_rule!("cuda_strided_gate_mul", propose_strided_gate_mul);
