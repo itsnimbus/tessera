@@ -277,3 +277,145 @@ fn grid_shard_offer() {
     };
     assert_eq!(across, 8);
 }
+
+#[test]
+fn moe_extended_knobs() {
+    let mut dec = site(4, 256, 512, 256);
+    if let Site::Region { knobs, .. } = &mut dec {
+        knobs.push(("glm53_moe:fc1_chunk".into(), 2));
+        knobs.push(("glm53_moe:use_fc2_pf".into(), 1));
+        knobs.push(("glm53_moe:pf2_wtile_bufs".into(), 1));
+        knobs.push(("glm53_moe:pack_min_blocks".into(), 8));
+        knobs.push(("glm53_moe:route_gemv_rows".into(), 2));
+        knobs.push(("glm53_moe:route_tc_rm".into(), 64));
+        knobs.push(("glm53_moe:route_split_pick".into(), 1));
+        knobs.push(("glm53_moe:pick_min_blocks".into(), 6));
+    }
+    let got = offer(&dec).expect("must accept extended knobs");
+    assert_eq!(got[0].kernel, ROUTE_TC_BF16);
+    assert!(
+        got[0]
+            .defines
+            .iter()
+            .any(|(k, v)| k == "ROUTE_TC_BF16_RM" && v == "64u")
+    );
+    assert_eq!(got[1].kernel, ROUTE_PICK);
+    assert!(
+        got[1]
+            .defines
+            .iter()
+            .any(|(k, v)| k == "ROUTE_PICK_MIN_BLOCKS" && v == "6")
+    );
+    assert_eq!(got[2].kernel, FC1);
+    assert!(
+        got[2]
+            .defines
+            .iter()
+            .any(|(k, v)| k == "FC1_CHUNK" && v == "2u")
+    );
+    assert_eq!(got[3].kernel, SWIGLU_PACK);
+    assert!(
+        got[3]
+            .defines
+            .iter()
+            .any(|(k, v)| k == "PACK_MIN_BLOCKS" && v == "8")
+    );
+    assert_eq!(got[4].kernel, FC2_PF);
+    assert!(
+        got[4]
+            .defines
+            .iter()
+            .any(|(k, v)| k == "PF2_WTILE_BUFS_DEF" && v == "1u")
+    );
+    let mut bad = site(4, 256, 512, 256);
+    if let Site::Region { knobs, .. } = &mut bad {
+        knobs.push(("glm53_moe:fc1_chunk".into(), 3));
+    }
+    assert!(offer(&bad).is_none());
+    let mut force_fc2 = site(4, 256, 512, 256);
+    if let Site::Region { knobs, .. } = &mut force_fc2 {
+        knobs.push(("glm53_moe:use_fc2_pf".into(), 0));
+        knobs.push(("glm53_moe:finish_min_blocks".into(), 4));
+    }
+    let fc2_got = offer(&force_fc2).unwrap();
+    assert_eq!(fc2_got[2].kernel, FC2);
+    assert!(
+        fc2_got
+            .last()
+            .unwrap()
+            .defines
+            .iter()
+            .any(|(k, v)| k == "FINISH_MAX_THREADS" && v == "288")
+    );
+    let mut pf_fin = site(64, 256, 512, 256);
+    if let Site::Region { knobs, .. } = &mut pf_fin {
+        knobs.push(("glm53_moe:finish_min_blocks".into(), 4));
+        knobs.push(("glm53_moe:pf2_k4_bbufs".into(), 1));
+        knobs.push(("glm53_moe:inline_max_rows".into(), 32));
+        knobs.push(("glm53_moe:route_tc_max_rows".into(), 32));
+    }
+    let pf_got = offer(&pf_fin).unwrap();
+    assert_eq!(pf_got[0].kernel, ROUTE);
+    assert_eq!(pf_got[1].kernel, FC1_TURN);
+    assert!(
+        pf_got[3]
+            .defines
+            .iter()
+            .any(|(k, v)| k == "PF2_K4_BBUFS_DEF" && v == "1u")
+    );
+    assert!(
+        pf_got
+            .last()
+            .unwrap()
+            .defines
+            .iter()
+            .any(|(k, v)| k == "FINISH_MAX_THREADS" && v == "256")
+    );
+    let mut bad_bbufs = site(64, 256, 512, 256);
+    if let Site::Region { knobs, .. } = &mut bad_bbufs {
+        knobs.push(("glm53_moe:pf2_k4_bbufs".into(), 3));
+    }
+    assert!(offer(&bad_bbufs).is_none());
+}
+
+#[test]
+fn route_cutoff_agreement() {
+    type Case<'a> = (usize, &'a [(&'a str, u64)], &'a str, usize, Option<&'a str>);
+    let cases: &[Case<'_>] = &[
+        (7, &[("route_tc_max_rows", 0)], ROUTE, 32, None),
+        (
+            4,
+            &[("route_gemv_rows", 2), ("route_tc_max_rows", 0)],
+            ROUTE,
+            32,
+            Some("2u"),
+        ),
+        (
+            7,
+            &[("route_gemv_rows", 8), ("route_tc_max_rows", 0)],
+            ROUTE_GEMV,
+            128,
+            None,
+        ),
+    ];
+    for &(rows, kvs, kernel, across, gemv_def) in cases {
+        let mut s = site(rows, 256, 512, 256);
+        if let Site::Region { knobs, .. } = &mut s {
+            for &(k, v) in kvs {
+                knobs.push((format!("{NAME}:{k}"), v));
+            }
+        }
+        let got = offer(&s).expect("must accept route cutoff case");
+        assert_eq!(got[0].kernel, kernel);
+        assert!(matches!(
+            got[0].shape,
+            Shape::Grid { across: a, down: 1, threads: 256 } if a == across
+        ));
+        let found = got[0]
+            .defines
+            .iter()
+            .find(|(k, _)| k == "ROUTE_GEMV_MAX_ROWS")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(found, gemv_def);
+    }
+}

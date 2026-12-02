@@ -1,5 +1,6 @@
 use super::cover::{Cover, EDGE, Variants, fits, grid_mismatch, reads, site_label, writes};
 use super::{Home, Selected, Value};
+use crate::KnobRead;
 use crate::cost::Device;
 use crate::kernels::{AllReduce, GatherRows, ReduceScatter, moved};
 use crate::rule::{Draft, Rule, ways};
@@ -7,7 +8,7 @@ use crate::tree::T;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use tessera_engine_settings::Backend;
-use tessera_platform::Platform;
+use tessera_platform::LowerPlatform;
 use tessera_sim::ZoneKind;
 
 /// Why one candidate fast-path rule did not cover a site.
@@ -42,6 +43,8 @@ pub struct Report {
     pub offered: Vec<(tessera_graph::NodeId, Vec<&'static str>)>,
     /// Costed ways at chosen nodes with more than one.
     pub variants: Vec<Variants>,
+    /// Plain knob reads observed while lowering.
+    pub knobs: Vec<KnobRead>,
 }
 
 impl Report {
@@ -201,7 +204,7 @@ struct GroupKey {
 type Groups = BTreeMap<GroupKey, (usize, f64)>;
 
 /// Whether `rule` targets the active `kind` and `platform` backend.
-fn applicable(rule: &Rule, kind: ZoneKind, platform: &Platform) -> bool {
+fn applicable(rule: &Rule, kind: ZoneKind, platform: &LowerPlatform) -> bool {
     if kind != ZoneKind::Gpu {
         return false;
     }
@@ -575,7 +578,12 @@ pub(crate) fn scan_cover(cover: &Cover<'_>, own: &[Option<u32>]) -> Scan {
 }
 
 /// Finishes the lowering report once `selected` ops are emitted.
-pub(crate) fn finish_report(mut scan: Scan, cover: &Cover<'_>, selected: &Selected) -> Report {
+pub(crate) fn finish_report(
+    mut scan: Scan,
+    cover: &Cover<'_>,
+    selected: &Selected,
+    mut knobs: Vec<KnobRead>,
+) -> Report {
     let weight_widens = add_widens(&mut scan.groups, selected, cover.device, cover.streams);
     add_regions(
         &mut scan.groups,
@@ -605,6 +613,13 @@ pub(crate) fn finish_report(mut scan: Scan, cover: &Cover<'_>, selected: &Select
         let used = selected.ops.iter().any(|op| op.rule == favor);
         (!used).then(|| favor.to_string())
     });
+    for r in &mut knobs {
+        r.chosen = selected.ops.iter().any(|op| op.rule == r.rule);
+    }
+    knobs.sort_by(|a, b| {
+        (a.rule, &a.kernel, &a.name, a.value, a.from)
+            .cmp(&(b.rule, &b.kernel, &b.name, b.value, b.from))
+    });
     Report {
         label: String::new(),
         total_ops: selected.ops.len(),
@@ -614,5 +629,6 @@ pub(crate) fn finish_report(mut scan: Scan, cover: &Cover<'_>, selected: &Select
         findings,
         offered: scan.offered,
         variants: scan.variants,
+        knobs,
     }
 }

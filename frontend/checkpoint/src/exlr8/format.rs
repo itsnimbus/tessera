@@ -1,7 +1,9 @@
 //! exlr8 matrix formats: records and their decoders.
 
-use super::pack::{e4m3_lut, pack_blocks, pack_turned};
+use super::pack::{e4m3_lut, fp8_row_bf16, pack_blocks, pack_turned};
+use super::qheal::View;
 use crate::file::{Error, File};
+use crate::offer::narrow;
 use std::ops::Range;
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
@@ -27,24 +29,51 @@ pub(crate) struct Record {
     pub(crate) side: i64,
 }
 
-pub(crate) fn record(f: &File, name: &str) -> Result<Record, Error> {
-    let bytes = f.bytes(&format!("{name}.record"))?;
-    let field = |i: usize| i64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+pub(crate) fn record(f: View<'_>, name: &str) -> Result<Record, Error> {
+    let key = format!("{name}.record");
+    let Some(dtype) = f.dtype(&key) else {
+        return Err(Error::Missing(key));
+    };
+    if dtype != "I64" {
+        return Err(Error::Format(format!("{key}: expected I64, got {dtype}")));
+    }
+    let Some(shape) = f.shape(&key) else {
+        return Err(Error::Missing(key));
+    };
+    let bytes = f.bytes(&key)?;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    if shape.len() != 1 || shape[0] != chunks.len() || !rem.is_empty() || chunks.len() < 5 {
+        return Err(Error::Format(format!(
+            "{key}: malformed record {shape:?} ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let field = |i: usize| i64::from_le_bytes(chunks[i]);
+    let out = usize::try_from(field(1))
+        .map_err(|_| Error::Format(format!("{key}: invalid out {}", field(1))))?;
+    let inp = usize::try_from(field(2))
+        .map_err(|_| Error::Format(format!("{key}: invalid in {}", field(2))))?;
+    let k = u32::try_from(field(3))
+        .map_err(|_| Error::Format(format!("{key}: invalid width {}", field(3))))?;
+    let side = field(4);
+    if !(0..=2).contains(&side) {
+        return Err(Error::Format(format!("{key}: invalid side {side}")));
+    }
     Ok(Record {
         format: field(0),
-        out: field(1) as usize,
-        inp: field(2) as usize,
-        k: field(3) as u32,
-        side: field(4),
+        out,
+        inp,
+        k,
+        side,
     })
 }
 
-pub(crate) fn halves(f: &File, name: &str) -> Result<Vec<f32>, Error> {
+pub(crate) fn halves(f: View<'_>, name: &str) -> Result<Vec<f32>, Error> {
     Ok(F16::floats(&f.bytes(name)?))
 }
 
 /// Tensor `stem` in a known codebook, and that codebook.
-pub(crate) fn coded(f: &File, stem: &str) -> Result<(String, Codebook), Error> {
+pub(crate) fn coded(f: View<'_>, stem: &str) -> Result<(String, Codebook), Error> {
     for book in Codebook::ALL {
         let tensor = format!("{stem}{}", book.suffix());
         if f.shape(&tensor).is_some() {
@@ -56,7 +85,7 @@ pub(crate) fn coded(f: &File, stem: &str) -> Result<(String, Codebook), Error> {
 
 /// Row trellis `name`, each value through `each`.
 pub(crate) fn rows<T: Clone + Send>(
-    f: &File,
+    f: View<'_>,
     name: &str,
     r: &Record,
     each: impl Fn(&f32) -> T + Sync,
@@ -69,7 +98,7 @@ pub(crate) fn rows<T: Clone + Send>(
 }
 
 /// Trellis matrix `name` packed: a header, then its entries.
-fn packed(f: &File, name: &str, r: &Record) -> Result<Vec<u8>, Error> {
+fn packed(f: View<'_>, name: &str, r: &Record) -> Result<Vec<u8>, Error> {
     let tensor = coded(f, &format!("{name}.trellis"))?.0;
     let len = f.byte_len(&tensor)? as usize;
     let mut out = trellis::alloc_packed(r.inp, r.out, r.side as u32, len);
@@ -78,7 +107,7 @@ fn packed(f: &File, name: &str, r: &Record) -> Result<Vec<u8>, Error> {
 }
 
 /// Trellis matrix `name` as f32 `[out][in]`, before its rotations.
-fn decoded(f: &File, name: &str, r: &Record) -> Result<Vec<f32>, Error> {
+fn decoded(f: View<'_>, name: &str, r: &Record) -> Result<Vec<f32>, Error> {
     let book = coded(f, &format!("{name}.trellis"))?.1;
     let form = trellis::form_for(r.k, book)
         .ok_or_else(|| Error::DType(format!("{name}: K{} {book:?}", r.k)))?;
@@ -87,7 +116,7 @@ fn decoded(f: &File, name: &str, r: &Record) -> Result<Vec<f32>, Error> {
 }
 
 /// Matrix `name` as f32 `[out][in]`, decoded by its record.
-pub(crate) fn matrix(f: &File, name: &str) -> Result<Vec<f32>, Error> {
+pub(crate) fn matrix(f: View<'_>, name: &str) -> Result<Vec<f32>, Error> {
     let r = record(f, name)?;
     match r.format {
         TRELLIS => {
@@ -102,7 +131,7 @@ pub(crate) fn matrix(f: &File, name: &str) -> Result<Vec<f32>, Error> {
 
 /// Packed codes of `name`, or `rows` as `(first, count)`.
 pub(crate) fn codes_packed(
-    f: &File,
+    f: View<'_>,
     name: &str,
     rows: Option<(usize, usize)>,
 ) -> Result<Vec<u8>, Error> {
@@ -129,8 +158,8 @@ pub(crate) fn codes_packed(
     Ok(out)
 }
 
-/// Matrix `name` as f32 `[out][in]` before its rotations, if any.
-pub fn codes(f: &File, name: &str) -> Result<Vec<f32>, Error> {
+/// Matrix `name` as f32 `[out][in]` before rotations, with overrides.
+pub(crate) fn codes(f: View<'_>, name: &str) -> Result<Vec<f32>, Error> {
     let r = record(f, name)?;
     match r.format {
         TRELLIS => decoded(f, name, &r),
@@ -139,7 +168,11 @@ pub fn codes(f: &File, name: &str) -> Result<Vec<f32>, Error> {
 }
 
 /// A trellis matrix as a rotated file, rotations after codes.
-pub(crate) fn turned(f: &File, name: &str, rows: Option<(usize, usize)>) -> Result<Vec<u8>, Error> {
+pub(crate) fn turned(
+    f: View<'_>,
+    name: &str,
+    rows: Option<(usize, usize)>,
+) -> Result<Vec<u8>, Error> {
     let r = record(f, name)?;
     if r.format != TRELLIS {
         let what = format!("{name} is in exlr8 format {}, not trellis", r.format);
@@ -160,7 +193,7 @@ pub(crate) fn block_form(format: i64) -> Option<&'static dyn Form> {
 
 /// Rows `first..first + count` of a block form matrix.
 pub(crate) fn blocks(
-    f: &File,
+    f: View<'_>,
     name: &str,
     r: &Record,
     (first, count): (usize, usize),
@@ -212,7 +245,7 @@ pub(crate) fn blocks(
 }
 
 /// A matrix in a format other than trellis, as `[out][in]`.
-pub(crate) fn plain(f: &File, name: &str, r: &Record, format: i64) -> Result<Vec<f32>, Error> {
+pub(crate) fn plain(f: View<'_>, name: &str, r: &Record, format: i64) -> Result<Vec<f32>, Error> {
     let inp = r.inp;
     let fp8 = || f.bytes(&format!("{name}.fp8"));
     if let Some(form) = block_form(format) {
@@ -247,7 +280,343 @@ pub(crate) fn bounds(len: usize, rows: Option<(usize, usize)>, width: usize) -> 
     (first * width).min(end)..end
 }
 
+/// Packed bytes of dense tensor `local`, or `range` rows.
+pub(crate) fn packed_dense(
+    f: View<'_>,
+    local: &str,
+    range: Option<(usize, usize)>,
+) -> Result<Vec<u8>, Error> {
+    let matrix = local
+        .strip_suffix(".codes")
+        .or(local.strip_suffix(".weight"))
+        .unwrap_or(local);
+    let whole = local.ends_with(".weight");
+    match record(f, matrix) {
+        Ok(r) => {
+            f.verify_matrix(matrix)?;
+            match r.format {
+                fmt if block_form(fmt).is_some() => {
+                    blocks(f, matrix, &r, range.unwrap_or((0, r.out)))
+                }
+                BF16 | FP32 => {
+                    let (ext, width) = if r.format == BF16 {
+                        ("bf16", 2u64)
+                    } else {
+                        ("fp32", 4u64)
+                    };
+                    let tensor = format!("{matrix}.{ext}");
+                    match range {
+                        Some((first, count)) => {
+                            let stride = width * r.inp as u64;
+                            f.bytes_at(&tensor, first as u64 * stride, Some(count as u64 * stride))
+                        }
+                        None => f.bytes(&tensor),
+                    }
+                }
+                ROWS => {
+                    let mut all = rows(f, matrix, &r, narrow)?;
+                    let keep = bounds(all.len(), range, r.inp);
+                    all.truncate(keep.end);
+                    all.drain(..keep.start);
+                    Ok(all.into_flattened())
+                }
+                FP8_ROW => fp8_row_bf16(f, matrix, r.out, r.inp, range.unwrap_or((0, r.out))),
+                FP8_BLOCK => {
+                    let floats = plain(f, matrix, &r, r.format)?;
+                    Ok(span(&floats, range, r.inp)
+                        .iter()
+                        .flat_map(narrow)
+                        .collect())
+                }
+                TRELLIS if whole => turned(f, matrix, range),
+                _ => codes_packed(f, matrix, range),
+            }
+        }
+        Err(e) => {
+            if f.is_half(local) {
+                return match range {
+                    Some(r) => f.packed_rows(local, r),
+                    None => f.bytes(local),
+                };
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Rows `first..first + count` of `all`, each `width` long.
 pub(crate) fn span<T>(all: &[T], rows: Option<(usize, usize)>, width: usize) -> &[T] {
     &all[bounds(all.len(), rows, width)]
+}
+
+const XXH_P1: u64 = 0x9E37_79B1_85EB_CA87;
+const XXH_P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const XXH_P3: u64 = 0x1656_67B1_9E37_79F9;
+const XXH_P4: u64 = 0x85EB_CA77_C2B2_AE63;
+const XXH_P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+fn xxh_round(acc: u64, lane: u64) -> u64 {
+    acc.wrapping_add(lane.wrapping_mul(XXH_P2))
+        .rotate_left(31)
+        .wrapping_mul(XXH_P1)
+}
+
+fn xxh_merge(acc: u64, val: u64) -> u64 {
+    (acc ^ xxh_round(0, val))
+        .wrapping_mul(XXH_P1)
+        .wrapping_add(XXH_P4)
+}
+
+/// Streaming xxHash64 hasher with seed 0.
+pub(crate) struct Xxh64 {
+    v: [u64; 4],
+    total: u64,
+    buf: [u8; 32],
+    fill: usize,
+}
+
+impl Xxh64 {
+    pub(crate) fn new() -> Self {
+        Self {
+            v: [
+                XXH_P1.wrapping_add(XXH_P2),
+                XXH_P2,
+                0,
+                0u64.wrapping_sub(XXH_P1),
+            ],
+            total: 0,
+            buf: [0; 32],
+            fill: 0,
+        }
+    }
+
+    fn stripe(&mut self, block: &[u8; 32]) {
+        for (slot, chunk) in self.v.iter_mut().zip(block.as_chunks::<8>().0) {
+            *slot = xxh_round(*slot, u64::from_le_bytes(*chunk));
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.fill > 0 {
+            let need = 32 - self.fill;
+            if data.len() < need {
+                self.buf[self.fill..self.fill + data.len()].copy_from_slice(data);
+                self.fill += data.len();
+                return;
+            }
+            self.buf[self.fill..].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            self.stripe(&block);
+            data = &data[need..];
+            self.fill = 0;
+        }
+        let (blocks, rest) = data.as_chunks::<32>();
+        for block in blocks {
+            self.stripe(block);
+        }
+        self.buf[..rest.len()].copy_from_slice(rest);
+        self.fill = rest.len();
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        let mut h = if self.total >= 32 {
+            let mut acc = self.v[0]
+                .rotate_left(1)
+                .wrapping_add(self.v[1].rotate_left(7))
+                .wrapping_add(self.v[2].rotate_left(12))
+                .wrapping_add(self.v[3].rotate_left(18));
+            for v in self.v {
+                acc = xxh_merge(acc, v);
+            }
+            acc
+        } else {
+            XXH_P5
+        };
+        h = h.wrapping_add(self.total);
+        let mut rem = &self.buf[..self.fill];
+        while let Some((head, tail)) = rem.split_at_checked(8) {
+            let k = u64::from_le_bytes(head.try_into().expect("8 bytes"));
+            h ^= xxh_round(0, k);
+            h = h.rotate_left(27).wrapping_mul(XXH_P1).wrapping_add(XXH_P4);
+            rem = tail;
+        }
+        if let Some((head, tail)) = rem.split_at_checked(4) {
+            let k = u64::from(u32::from_le_bytes(head.try_into().expect("4 bytes")));
+            h ^= k.wrapping_mul(XXH_P1);
+            h = h.rotate_left(23).wrapping_mul(XXH_P2).wrapping_add(XXH_P3);
+            rem = tail;
+        }
+        for &b in rem {
+            h ^= u64::from(b).wrapping_mul(XXH_P5);
+            h = h.rotate_left(11).wrapping_mul(XXH_P1);
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(XXH_P2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(XXH_P3);
+        h ^ (h >> 32)
+    }
+}
+
+/// Reads and validates a `U64` checksum tensor of `want_shape`.
+pub(crate) fn read_checksums(
+    file: &File,
+    name: &str,
+    want_shape: &[usize],
+) -> Result<Vec<u64>, Error> {
+    let Some(dtype) = file.dtype(name) else {
+        return Err(Error::Format(format!("missing base checksum {name}")));
+    };
+    if dtype != "U64" {
+        return Err(Error::Format(format!("{name}: expected U64, got {dtype}")));
+    }
+    if file.shape(name) != Some(want_shape) {
+        return Err(Error::Format(format!(
+            "{name}: expected shape {want_shape:?}, got {:?}",
+            file.shape(name)
+        )));
+    }
+    let bytes = file.bytes(name)?;
+    let elems: usize = want_shape.iter().product();
+    if bytes.len() != elems * 8 {
+        return Err(Error::Format(format!("{name}: wrong byte length")));
+    }
+    Ok(bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| u64::from_le_bytes(*b))
+        .collect())
+}
+
+fn slice_dim0(file: &File, name: &str, r0: usize, r1: usize) -> Result<Vec<u8>, Error> {
+    let Some(shape) = file.shape(name) else {
+        return Err(Error::Missing(name.into()));
+    };
+    let Some(&dim0) = shape.first() else {
+        return Err(Error::Format(format!("{name}: scalar tensor")));
+    };
+    let total = file.byte_len(name)?;
+    if dim0 == 0 || !total.is_multiple_of(dim0 as u64) {
+        return Err(Error::Format(format!("{name}: bad shape {shape:?}")));
+    }
+    if r0 >= dim0 {
+        return Err(Error::Format(format!("{name}: row {r0} past {dim0}")));
+    }
+    let stride = total / dim0 as u64;
+    let end = r1.min(dim0);
+    file.bytes_at(name, r0 as u64 * stride, Some((end - r0) as u64 * stride))
+}
+
+fn check_sum(label: &str, block: usize, got: u64, want: u64) -> Result<(), Error> {
+    if got != want {
+        return Err(Error::Format(format!(
+            "{label} block {block}: base checksum {got:#x} != {want:#x}"
+        )));
+    }
+    Ok(())
+}
+
+fn hash_blocks(
+    base: &File,
+    label: &str,
+    parts: [(&str, usize); 2],
+    tail: &[u8],
+    want: &[u64],
+) -> Result<(), Error> {
+    let [(a, sa), (b, sb)] = parts;
+    for (idx, &exp) in want.iter().enumerate() {
+        let mut h = Xxh64::new();
+        h.update(&slice_dim0(base, a, sa * idx, sa * (idx + 1))?);
+        h.update(&slice_dim0(base, b, sb * idx, sb * (idx + 1))?);
+        if !tail.is_empty() {
+            h.update(tail);
+        }
+        check_sum(label, idx, h.finish(), exp)?;
+    }
+    Ok(())
+}
+
+/// Verifies stored base dense checksums before applying overrides.
+pub(crate) fn verify_dense(base: &File, shard: &str, stem: &str) -> Result<(), Error> {
+    let rec = record(View::plain(base), stem)?;
+    let label = format!("{shard}:{stem}");
+    if rec.out == 0 || rec.inp == 0 {
+        return Err(Error::Format(format!("{label}: empty matrix")));
+    }
+    let is_int8 = rec.format == 0 && base.shape(&format!("{stem}.q8")).is_some();
+    let in_side = rec.side == trellis::INPUT_SIDE as i64
+        || (is_int8
+            && base
+                .shape(&format!("{stem}.q8"))
+                .is_some_and(|s| s.len() == 3));
+    if in_side && matches!(rec.format, MXFP8 | FP8_BLOCK | FP8_ROW | BF16 | FP32 | ROWS) {
+        return Err(Error::Format(format!(
+            "{label}: invalid side=IN for format {}",
+            rec.format
+        )));
+    }
+    let dim = if in_side { rec.inp } else { rec.out };
+    let want = read_checksums(base, &format!("{stem}.checksum"), &[dim.div_ceil(128)])?;
+    let step = if in_side { 1 } else { 128 };
+    match rec.format {
+        TRELLIS => {
+            let codes = coded(View::plain(base), &format!("{stem}.trellis"))?.0;
+            let (own_s, other_s) = if in_side {
+                ("suh", "svh")
+            } else {
+                ("svh", "suh")
+            };
+            let own = format!("{stem}.{own_s}");
+            let other = base.bytes(&format!("{stem}.{other_s}"))?;
+            hash_blocks(base, &label, [(&codes, 1), (&own, 128)], &other, &want)?;
+        }
+        ROWS => {
+            let codes = coded(View::plain(base), &format!("{stem}.rows"))?.0;
+            let svh = format!("{stem}.svh");
+            let suh = base.bytes(&format!("{stem}.suh"))?;
+            hash_blocks(base, &label, [(&codes, 128), (&svh, 128)], &suh, &want)?;
+        }
+        INT4 => {
+            let (q, s) = (format!("{stem}.q4"), format!("{stem}.s4"));
+            hash_blocks(base, &label, [(&q, step), (&s, step)], &[], &want)?;
+        }
+        MXFP8 => {
+            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
+            hash_blocks(base, &label, [(&q, 128), (&s, 128)], &[], &want)?;
+        }
+        FP8_ROW => {
+            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.scale"));
+            hash_blocks(base, &label, [(&q, 128), (&s, 128)], &[], &want)?;
+        }
+        FP8_BLOCK => {
+            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.scale"));
+            hash_blocks(base, &label, [(&q, 128), (&s, 1)], &[], &want)?;
+        }
+        8 => {
+            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
+            let (sq, ss) = if in_side { (1, 1) } else { (128, 4) };
+            hash_blocks(base, &label, [(&q, sq), (&s, ss)], &[], &want)?;
+        }
+        BF16 | FP32 => {
+            let ext = if rec.format == BF16 { "bf16" } else { "fp32" };
+            let data = format!("{stem}.{ext}");
+            for (idx, &exp) in want.iter().enumerate() {
+                let mut h = Xxh64::new();
+                h.update(&slice_dim0(base, &data, 128 * idx, 128 * (idx + 1))?);
+                check_sum(&label, idx, h.finish(), exp)?;
+            }
+        }
+        0 if is_int8 => {
+            let (q, s) = (format!("{stem}.q8"), format!("{stem}.s8"));
+            hash_blocks(base, &label, [(&q, step), (&s, step)], &[], &want)?;
+        }
+        other => {
+            return Err(Error::Format(format!(
+                "{label}: unsupported checksum format {other}"
+            )));
+        }
+    }
+    Ok(())
 }

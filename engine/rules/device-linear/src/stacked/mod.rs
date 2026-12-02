@@ -15,13 +15,20 @@ use tessera_lower::{
 const STACKED: &str = include_str!("stacked.cu");
 const LANES: &str = include_str!("lanes.cu");
 
-tessera_lower::knob!("fast_stacked_wide", "tiled64_min_rows", 1, 4096);
-tessera_lower::knob!("fast_stacked_wide", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_stacked_wide", "w64_min_blocks", 1, 16);
-tessera_lower::knob!("fast_stacked_lanes", "tiled64_min_rows", 1, 4096);
-tessera_lower::knob!("fast_stacked_lanes", "min_blocks", 1, 16);
-tessera_lower::knob!("fast_stacked_lanes", "tc_min_blocks", 1, 16);
-tessera_lower::knob!("fast_stacked_lanes", "l64_min_blocks", 1, 16);
+tessera_lower::knob_table! {
+    kernel "fast_stacked_wide" as WideTune;
+    tiled64_min_rows = 17, knob 1..=4096;
+    min_blocks, knob 1..=16, unset;
+    w64_min_blocks, knob 1..=16, unset;
+}
+
+tessera_lower::knob_table! {
+    kernel "fast_stacked_lanes" as LanesTune;
+    tiled64_min_rows = 32, knob 1..=4096;
+    min_blocks, knob 1..=16, unset;
+    tc_min_blocks, knob 1..=16, unset;
+    l64_min_blocks, knob 1..=16, unset;
+}
 
 tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, crate::LOCAL));
 tessera_device::device_module!(pub(crate) lanes_source, lanes_source_with = Cuda("lanes.kernel", LANES, crate::LOCAL));
@@ -579,16 +586,11 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         None => (None, false, vec![x, leaf]),
     };
     let len = batches * rows * out_w;
-    let rule = if wide {
-        "fast_stacked_wide"
+    let tiled64_min_rows = if wide {
+        WideTune::of(&tree.knobs).tiled64_min_rows()
     } else {
-        "fast_stacked_lanes"
+        LanesTune::of(&tree.knobs).tiled64_min_rows()
     };
-    let default_t64 = if wide { 17 } else { 32 };
-    let tiled64_min_rows = tree
-        .knobs
-        .get(rule, "tiled64_min_rows")
-        .unwrap_or(default_t64);
     let mut k = FastStacked {
         len,
         batches,
@@ -609,17 +611,15 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         o_bf16,
         form,
     };
-    let blk_knob = match (wide, k.tiled_64(), k.lanes_tc()) {
-        (true, true, _) => "w64_min_blocks",
-        (false, true, _) => "l64_min_blocks",
-        (false, false, true) => "tc_min_blocks",
-        _ => "min_blocks",
-    };
-    k.min_blocks = tree
-        .knobs
-        .get(rule, blk_knob)
-        .or_else(|| tree.knobs.get(rule, "min_blocks"))
-        .map(|v| v as u32);
+    let (w, l) = (WideTune::of(&tree.knobs), LanesTune::of(&tree.knobs));
+    k.min_blocks = match (wide, k.tiled_64(), k.lanes_tc()) {
+        (true, true, _) => w.w64_min_blocks().or_else(|| w.min_blocks()),
+        (true, false, _) => w.min_blocks(),
+        (false, true, _) => l.l64_min_blocks().or_else(|| l.min_blocks()),
+        (false, false, true) => l.tc_min_blocks().or_else(|| l.min_blocks()),
+        (false, false, false) => l.min_blocks(),
+    }
+    .map(|v| v as u32);
     Some(Ok(vec![Draft::new(k, reads, len)]))
 }
 

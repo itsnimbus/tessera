@@ -1,4 +1,7 @@
-use crate::{mm::rocm_mm_source, moe::rocm_moe_source, trellis::rocm_trellis_source};
+use crate::{
+    mm::rocm_mm_source, moe::rocm_moe_source, moe_glu::rocm_glu_source,
+    softcap_test::inkling_moe_graph, trellis::rocm_trellis_source,
+};
 use tessera_device_linear::rocm_gemv_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
@@ -10,7 +13,8 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Device, Limits, Pins, Settings, Weight, explain, lower};
+use tessera_lower::module::bare_bounds;
+use tessera_lower::{Device, Knobs, Limits, Pins, Settings, Source, Weight, explain, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -150,7 +154,7 @@ fn rocm_sources_list_entries() {
         assert!(lin.contains(&format!("rocm_mm_mxfp8_r{r}")));
     }
     let moe = rocm_moe_source();
-    for k in "pmcgx_t gen grp_pmcgx_t grp_gen group prep reduce".split(' ') {
+    for k in "pmcgx_t gen grp_pmcgxt grp_gen group prep reduce".split(' ') {
         assert!(moe.contains(&format!("rocm_pick_{k}")));
     }
     for bm in [16, 32, 64, 128] {
@@ -780,6 +784,14 @@ fn rocm_gpu_parity() {
     ] {
         check_trellis_case((k_bits, book, rot, 1), [512, 512], m, &mut env);
     }
+    // Rotated K2 and K3 PMCGX small-M, split-K and direct.
+    for k_bits in [3u32, 2] {
+        for inp in [512usize, 128] {
+            for m in [1u64, 8, 16] {
+                check_trellis_case((k_bits, "_pmcgx", true, 1), [inp, 512], m, &mut env);
+            }
+        }
+    }
 
     // Fused ViT epilogues on BF16 (direct and split-K).
     let bf_base = linear(&rows, 1024, 512);
@@ -806,4 +818,155 @@ fn rocm_gpu_parity() {
             check_epi_gpu(&g, tr_pins(), m, &sh, 0.9999, &mut env);
         }
     }
+}
+
+fn fixed_text(src: Source) -> Option<&'static str> {
+    match src {
+        Source::Fixed { text, .. } => Some(text[Backend::Rocm]),
+        Source::Made(_) => None,
+    }
+}
+
+fn with_knobs(mut dev: Device, knobs: Knobs) -> Device {
+    dev.knobs = knobs;
+    dev
+}
+
+#[test]
+fn rocm_launch_bounds_knobs() {
+    for src in [
+        rocm_mm_source(),
+        rocm_trellis_source(),
+        rocm_moe_source(),
+        rocm_glu_source(),
+    ] {
+        assert_eq!(bare_bounds(src, Backend::Rocm), 0);
+    }
+
+    let mut bad = Knobs::default();
+    for spec in [
+        "rocm_mm:waves_per_eu",
+        "rocm_mm:reduce_waves_per_eu",
+        "rocm_trellis_mma:waves_per_eu",
+        "rocm_trellis_mma:prep_waves_per_eu",
+        "rocm_trellis_mma:reduce_waves_per_eu",
+        "rocm_picked_trellis:waves_per_eu",
+        "rocm_picked_trellis:prep_waves_per_eu",
+        "rocm_picked_trellis:reduce_waves_per_eu",
+        "rocm_picked_glu:waves_per_eu",
+        "rocm_picked_glu:reduce_waves_per_eu",
+    ] {
+        assert!(bad.parse(&format!("{spec}=0")).is_err(), "{spec}=0");
+        assert!(bad.parse(&format!("{spec}=17")).is_err(), "{spec}=17");
+    }
+
+    let rdna = rdna3_platform();
+    let rows = [Dim::bounded(Rows, 2048)];
+
+    // rocm_mm split-K compute and reduce defines.
+    let g_mm = linear(&rows, 4096, 128);
+    let dev_mm_base = Device::default()
+        .on(rdna.clone())
+        .pinned(Pins::all(BF16_FORM));
+    let plan_mm_base = lower(&g_mm, 0, &[(Rows, 4)], &dev_mm_base).unwrap();
+    assert!(plan_mm_base.steps.len() >= 2);
+    for s in &plan_mm_base.steps {
+        if let Some(txt) = fixed_text(s.kernel.source()) {
+            assert!(!txt.starts_with("#define ROCM_MM_"));
+        }
+    }
+    let mut k_mm = Knobs::default();
+    k_mm.parse("rocm_mm:waves_per_eu=8,rows=1..8,chip=gfx1151")
+        .unwrap();
+    k_mm.parse("rocm_mm:reduce_waves_per_eu=4,rows=1..8,chip=gfx1151")
+        .unwrap();
+    let dev_mm = with_knobs(dev_mm_base, k_mm);
+    let plan_mm = lower(&g_mm, 0, &[(Rows, 4)], &dev_mm).unwrap();
+    assert!(plan_mm.steps.iter().any(|s| {
+        fixed_text(s.kernel.source()).is_some_and(|t| t.starts_with("#define ROCM_MM_WAVES 8\n"))
+    }));
+    assert!(plan_mm.steps.iter().any(|s| {
+        fixed_text(s.kernel.source())
+            .is_some_and(|t| t.starts_with("#define ROCM_MM_RED_WAVES 4\n"))
+    }));
+    let plan_mm_miss = lower(&g_mm, 0, &[(Rows, 64)], &dev_mm).unwrap();
+    assert!(plan_mm_miss.steps.iter().all(|s| {
+        fixed_text(s.kernel.source()).is_none_or(|t| !t.starts_with("#define ROCM_MM_"))
+    }));
+
+    // rocm_trellis_mma compute, prep, and reduce defines.
+    let g_tr = turned(&rows);
+    let dev_tr_base = Device::default()
+        .on(rdna.clone())
+        .pinned(Pins::default().pin("w", named("trellis_k4_rot").unwrap()));
+    let plan_tr_base = lower(&g_tr, 0, &[(Rows, 64)], &dev_tr_base).unwrap();
+    assert!(plan_tr_base.steps.iter().all(|s| {
+        fixed_text(s.kernel.source()).is_none_or(|t| !t.starts_with("#define ROCM_DTR_"))
+    }));
+    let mut k_tr = Knobs::default();
+    k_tr.parse("rocm_trellis_mma:waves_per_eu=8,rows=33..128,chip=gfx1151")
+        .unwrap();
+    k_tr.parse("rocm_trellis_mma:prep_waves_per_eu=4,rows=33..128")
+        .unwrap();
+    k_tr.parse("rocm_trellis_mma:reduce_waves_per_eu=4")
+        .unwrap();
+    let plan_tr = lower(&g_tr, 0, &[(Rows, 64)], &with_knobs(dev_tr_base, k_tr)).unwrap();
+    assert!(plan_tr.steps.iter().any(|s| {
+        fixed_text(s.kernel.source()).is_some_and(|t| {
+            t.contains("#define ROCM_DTR_WAVES 8\n")
+                && t.contains("#define ROCM_DTR_PREP_WAVES 4\n")
+                && t.contains("#define ROCM_DTR_RED_WAVES 4\n")
+        })
+    }));
+
+    // rocm_picked_trellis decode split-K and prefill prep defines.
+    let g_moe = picked_trellis_graph([8, 4, 256, 256], true, true, 0);
+    let dev_moe_base = Device::default()
+        .on(rdna.clone())
+        .pinned(Pins::default().pin("w", named("trellis_k3_pmcgx").unwrap()));
+    let mut k_moe = Knobs::default();
+    k_moe.parse("rocm_picked_trellis:waves_per_eu=8").unwrap();
+    k_moe
+        .parse("rocm_picked_trellis:prep_waves_per_eu=4")
+        .unwrap();
+    k_moe
+        .parse("rocm_picked_trellis:reduce_waves_per_eu=4")
+        .unwrap();
+    let dev_moe = with_knobs(dev_moe_base, k_moe);
+    let plan_moe_dec = lower(&g_moe, 0, &[(Rows, 1)], &dev_moe).unwrap();
+    assert!(plan_moe_dec.steps.iter().any(|s| {
+        fixed_text(s.kernel.source()).is_some_and(|t| t.starts_with("#define ROCM_MOE_WAVES 8\n"))
+    }));
+    assert!(plan_moe_dec.steps.iter().any(|s| {
+        fixed_text(s.kernel.source())
+            .is_some_and(|t| t.starts_with("#define ROCM_MOE_RED_WAVES 4\n"))
+    }));
+    let plan_moe_pf = lower(&g_moe, 0, &[(Rows, 64)], &dev_moe).unwrap();
+    assert!(plan_moe_pf.steps.iter().any(|s| {
+        fixed_text(s.kernel.source())
+            .is_some_and(|t| t.starts_with("#define ROCM_MOE_PREP_WAVES 4\n"))
+    }));
+
+    // rocm_picked_glu compute and split-K reduce defines.
+    let g_glu = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
+    let glu_form = named("trellis_k3_pmcgx").unwrap();
+    let dev_glu_base = Device::default().on(rdna).pinned(
+        Pins::default()
+            .pin("gate_w", glu_form)
+            .pin("up_w", glu_form)
+            .pin("down_w", glu_form),
+    );
+    let mut k_glu = Knobs::default();
+    k_glu.parse("rocm_picked_glu:waves_per_eu=8").unwrap();
+    k_glu
+        .parse("rocm_picked_glu:reduce_waves_per_eu=4")
+        .unwrap();
+    let plan_glu = lower(&g_glu, 0, &[(Rows, 1)], &with_knobs(dev_glu_base, k_glu)).unwrap();
+    assert!(plan_glu.steps.iter().any(|s| {
+        fixed_text(s.kernel.source()).is_some_and(|t| t.starts_with("#define ROCM_GLU_WAVES 8\n"))
+    }));
+    assert!(plan_glu.steps.iter().any(|s| {
+        fixed_text(s.kernel.source())
+            .is_some_and(|t| t.starts_with("#define ROCM_GLU_RED_WAVES 4\n"))
+    }));
 }

@@ -3,12 +3,13 @@
 use tessera_graph::{Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree};
 
 const THREADS: usize = 128;
 const TILE_ROWS: usize = 4;
 const SMALL_N: usize = 2048;
-const MMA_SMEM: usize = (8 * 36 + 32 * 36) * 4;
+const MMA_SMEM: usize = (8 * 36 + 64 * 36) * 4;
 const SPLIT_K_MIN_K: usize = 2048;
 const SPLIT_K_MIN_BLOCKS: usize = 8;
 const SPLIT_K_MAX_TILES: usize = 96;
@@ -18,18 +19,31 @@ const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("block_metal.metal");
 const GUESS: f64 = 1.0e-13;
 
-const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
+tessera_lower::knob_table! {
+    kernel "block_metal" as BlockKnobs;
+    small_n = SMALL_N, knob 128..=8192;
+    splits, knob 1..=32, unset;
+    split_min_k = SPLIT_K_MIN_K, knob 256..=16384;
+    min_kblocks = SPLIT_K_MIN_BLOCKS, knob 1..=64;
+    max_ntiles = SPLIT_K_MAX_TILES, knob 1..=512;
+    goal_tgs = SPLIT_K_GOAL_TGS, knob 1..=2048;
+    max_splits = SPLIT_K_MAX, knob 1..=32;
+}
+
+const ENTRIES: &[(&str, [&str; 10], Option<&str>)] = &[
     (
         "mxfp8",
         [
             "bm_mxfp8_m1",
             "bm_mxfp8_m2",
-            "bm_mxfp8_m3",
-            "bm_mxfp8_m4",
+            "bm_mxfp8_mma3",
+            "bm_mxfp8_mma4",
             "bm_mxfp8_m5",
             "bm_mxfp8_m6",
             "bm_mxfp8_m7",
             "bm_mxfp8_m8",
+            "bm_mxfp8_m3",
+            "bm_mxfp8_m4",
         ],
         None,
     ),
@@ -38,12 +52,14 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         [
             "bm_q8_0_m1",
             "bm_q8_0_m2",
-            "bm_q8_0_m3",
-            "bm_q8_0_m4",
+            "bm_q8_0_mma3",
+            "bm_q8_0_mma4",
             "bm_q8_0_m5",
             "bm_q8_0_m6",
             "bm_q8_0_m7",
             "bm_q8_0_m8",
+            "bm_q8_0_m3",
+            "bm_q8_0_m4",
         ],
         None,
     ),
@@ -52,12 +68,14 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         [
             "bm_int4_g32_m1",
             "bm_int4_g32_m2",
-            "bm_int4_g32_m3",
-            "bm_int4_g32_m4",
+            "bm_int4_g32_mma3",
+            "bm_int4_g32_mma4",
             "bm_int4_g32_m5",
             "bm_int4_g32_m6",
             "bm_int4_g32_m7",
             "bm_int4_g32_m8",
+            "bm_int4_g32_m3",
+            "bm_int4_g32_m4",
         ],
         Some("bm_int4_g32_m1_c2"),
     ),
@@ -66,40 +84,49 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         [
             "bm_q4_0_m1",
             "bm_q4_0_m2",
-            "bm_q4_0_m3",
-            "bm_q4_0_m4",
+            "bm_q4_0_mma3",
+            "bm_q4_0_mma4",
             "bm_q4_0_m5",
             "bm_q4_0_m6",
             "bm_q4_0_m7",
             "bm_q4_0_m8",
+            "bm_q4_0_m3",
+            "bm_q4_0_m4",
         ],
         Some("bm_q4_0_m1_c2"),
     ),
 ];
 
 fn uses_mma(m: usize) -> bool {
-    (5..=8).contains(&m)
+    (3..=8).contains(&m)
 }
 
-fn split_k(m: usize, n: usize, k: usize) -> usize {
-    let n_tiles = n.div_ceil(32);
-    if !uses_mma(m) || k < SPLIT_K_MIN_K || n_tiles > SPLIT_K_MAX_TILES {
+fn split_k(m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
+    if !(5..=8).contains(&m) {
         return 1;
     }
-    let max_by_k = (k / 32) / SPLIT_K_MIN_BLOCKS;
-    SPLIT_K_GOAL_TGS
+    let blocks = (k / 32).max(1);
+    if let Some(forced) = cfg.splits() {
+        return forced.min(blocks).max(1);
+    }
+    let n_tiles = n.div_ceil(32);
+    if k < cfg.split_min_k() || n_tiles > cfg.max_ntiles() {
+        return 1;
+    }
+    let max_by_k = (k / 32) / cfg.min_kblocks();
+    cfg.goal_tgs()
         .div_ceil(n_tiles)
-        .min(SPLIT_K_MAX)
+        .min(cfg.max_splits())
         .min(max_by_k)
         .max(1)
 }
 
-fn cols_per_tg(form: &str, m: usize, n: usize) -> usize {
+fn cols_per_tg(form: &str, m: usize, n: usize, small_n: usize) -> usize {
     if uses_mma(m) {
-        return 32;
+        return 64;
     }
     match form {
-        "int4_g32" | "q4_0" if m == 1 && n <= SMALL_N => 8,
+        "int4_g32" | "q4_0" if m == 1 && n <= small_n => 8,
         "int4_g32" | "q4_0" if m == 1 => 32,
         _ => 16,
     }
@@ -113,19 +140,15 @@ fn row_tiles(m: usize) -> usize {
     }
 }
 
-fn entry(form: &str, m: usize, n: usize) -> Option<&'static str> {
+fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str> {
     let (_, names, small_m1) = ENTRIES.iter().find(|(name, _, _)| *name == form)?;
     if m == 1
-        && n <= SMALL_N
+        && n <= small_n
         && let Some(ent) = small_m1
     {
         return Some(ent);
     }
-    let idx = if m <= 8 {
-        m.checked_sub(1)?
-    } else {
-        TILE_ROWS - 1
-    };
+    let idx = if m <= 8 { m.checked_sub(1)? } else { 9 };
     Some(names[idx])
 }
 
@@ -148,6 +171,7 @@ struct BlockMetal {
     n: usize,
     k: usize,
     splits: usize,
+    cols: usize,
     form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -228,8 +252,7 @@ fn metal_needs(mma: bool) -> Needs {
 fn load(b: &BlockMetal, _: usize) -> Option<Load> {
     let rtiles = row_tiles(b.m);
     let down = if uses_mma(b.m) { b.splits } else { rtiles };
-    let cols = cols_per_tg(b.form.name(), b.m, b.n);
-    let groups = b.n.div_ceil(cols) * down;
+    let groups = b.n.div_ceil(b.cols) * down;
     let mut l = Load {
         threads: groups * THREADS,
         group: THREADS,
@@ -249,7 +272,6 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
 }
 
 fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
-    let cols = cols_per_tg(b.form.name(), b.m, b.n);
     let mma = uses_mma(b.m);
     let mut args = vec![
         step.read(0),
@@ -268,7 +290,7 @@ fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
-            across: b.n.div_ceil(cols),
+            across: b.n.div_ceil(b.cols),
             down,
             threads: THREADS,
         },
@@ -307,14 +329,22 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let m = tree.elements(x) / k;
-    let ent = entry(form.name(), m, n)?;
-    let splits = split_k(m, n, k);
+    let target = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let cfg = BlockKnobs::at(&tree.knobs, target);
+    let small_n = cfg.small_n();
+    let ent = entry(form.name(), m, n, small_n)?;
+    let cols = cols_per_tg(form.name(), m, n, small_n);
+    let splits = split_k(m, n, k, cfg);
     let d0 = Draft::new(
         BlockMetal {
             m,
             n,
             k,
             splits,
+            cols,
             form,
             entry: ent,
         },

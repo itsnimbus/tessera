@@ -193,7 +193,7 @@ pub fn reads(text: &str, backend: Backend, name: &str) -> bool {
 }
 
 /// Launch bounds `backend` compiles from numbers alone.
-pub(super) fn bare_bounds(text: &str, backend: Backend) -> usize {
+pub fn bare_bounds(text: &str, backend: Backend) -> usize {
     let mut found = 0;
     let mut guards = Guards::new(backend);
     for line in text.lines() {

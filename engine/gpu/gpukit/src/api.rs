@@ -255,21 +255,17 @@ pub trait Api: Sync + Sized + 'static {
     fn ticks(_ctx: &Context<Self>) -> f64 {
         1e9
     }
-    /// A loadable image of `source` for this device.
-    fn compile(ctx: &Context<Self>, name: &str, source: &str) -> Result<Vec<u8>, Error>;
-    /// Whether `compile` would find its image on disk.
-    fn cached(_ctx: &Context<Self>, _name: &str, _source: &str) -> bool {
-        false
-    }
-    /// Compiles `source` with extra compiler flags.
-    fn compile_with(
+    /// Image of `source`, and whether a pack supplied it.
+    fn compile_image(
         ctx: &Context<Self>,
         name: &str,
         source: &str,
         flags: &[&str],
-    ) -> Result<Vec<u8>, Error> {
-        let _ = flags;
-        Self::compile(ctx, name, source)
+        allow_pack: bool,
+    ) -> Result<(Vec<u8>, bool), Error>;
+    /// Whether `compile_image` would find its image on disk.
+    fn cached(_ctx: &Context<Self>, _name: &str, _source: &str) -> bool {
+        false
     }
 
     /// Fills a handle through `f`, then checks its code.
@@ -702,8 +698,15 @@ impl<A: Api> Context<A> {
         entry: &str,
         flags: &[&str],
     ) -> Result<Kernel<A>, Error> {
-        let image = A::compile_with(self, entry, source, flags)?;
-        self.load_module(&image)?.function(entry)
+        let (image, from_pack) = A::compile_image(self, entry, source, flags, flags.is_empty())?;
+        match self.load_module(&image).and_then(|m| m.function(entry)) {
+            Ok(kernel) => Ok(kernel),
+            Err(_) if from_pack => {
+                let (image, _) = A::compile_image(self, entry, source, flags, false)?;
+                self.load_module(&image)?.function(entry)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 

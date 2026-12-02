@@ -3,14 +3,14 @@
 use tessera_graph::DimName::{self, Context, Hidden, Rows, Seqs};
 use tessera_graph::{Act, Composite, DType, Dim, Graph, Stage, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, named};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, named};
 use tessera_lower::kernels::{Map, MapStage, Widen};
 use tessera_lower::sites;
 use tessera_lower::{
     Arg, Buffer, Compute, Device, Dialect, Draft, Error, Fit, Kernel, KernelRef, Pins, Plan,
     Recipe, Site, Slot, Source, Step, T, Term, Tree, Wants,
 };
-use tessera_lower::{assign, lower, peak, rules, schedule, select};
+use tessera_lower::{Home, Value, assign, lower, peak, rules, schedule, select};
 use tessera_run::testing::host;
 use tessera_run::{Held, open};
 use tessera_sim::Chip;
@@ -696,14 +696,16 @@ fn mixed_weights_pack() {
 
 #[test]
 fn subset_weights_stay() {
-    let loaded = |weight, offset| tessera_lower::Loaded {
-        weight,
-        slot: Slot {
-            offset,
-            ..Slot::floats(0, 4)
-        },
-        share: None,
-        part: None,
+    let loaded = |weight, offset| {
+        let mut slot = Slot::floats(0, 4);
+        slot.offset = offset;
+        tessera_lower::Loaded {
+            weight,
+            slot,
+            share: None,
+            part: None,
+            bytes: None,
+        }
     };
     let full = Plan {
         buffers: vec![768],
@@ -763,16 +765,8 @@ fn subset_weights_stay() {
 
 #[test]
 fn arenas_pack_zones() {
-    use tessera_lower::{Home, KeptInfo, Op, Selected, Val, Value};
-    let val = |len, home, zone, form| Value {
-        len,
-        home,
-        zone,
-        form,
-        share: None,
-        dims: 1,
-        shape: [len as u32, 0, 0, 0],
-    };
+    use tessera_lower::{KeptInfo, Op, Selected, Val};
+    let val = test_val;
     let info = KeptInfo {
         slots: 1,
         context: 16,
@@ -902,18 +896,10 @@ fn router_pinned_adds() {
 #[test]
 fn comm_overlaps_compute() {
     use tessera_lower::kernels::AllReduce;
-    use tessera_lower::{Home, KeptInfo, Op, Selected, Val, Value, assign, schedule};
+    use tessera_lower::{KeptInfo, Op, Selected, Val};
     use tessera_mem::DType;
 
-    let val = |home| Value {
-        len: 16,
-        home,
-        zone: 0,
-        form: F32_FORM,
-        dims: 1,
-        shape: [16, 0, 0, 0],
-        share: None,
-    };
+    let val = |home| test_val(16, home, 0, F32_FORM);
     let op = |kernel, reads, write| Op {
         kernel,
         rule: "test",
@@ -997,4 +983,17 @@ fn comm_overlaps_compute() {
     let cp = assign(&chain, &schedule(&chain));
     let b0 = cp.steps[0].write.buffer as usize;
     assert!(cp.steps.iter().all(|s| s.lane == 0) && cp.buffers[b0] <= 1024);
+}
+
+fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value {
+    Value {
+        len,
+        home,
+        zone,
+        form,
+        share: None,
+        dims: 1,
+        shape: [len as u32, 0, 0, 0],
+        bytes: None,
+    }
 }

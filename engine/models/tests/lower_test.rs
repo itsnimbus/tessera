@@ -720,11 +720,15 @@ fn mla_int4_runs() {
         ["tessera_mla_attend_512_int4", "tessera_mla_attend_512_int4"]
     );
 
-    // Run on CPU and Metal, checking FP32 cosine and parity.
+    // Run on CPU (32 and 64 lanes) and Metal.
     let w = weights(&g, &mut Noise(19));
     let launches = [vec![(0, 1, 0), (1, 2, 0)], vec![(0, 3, 1), (1, 4, 1)]];
     let mut cpu_logits: Vec<Vec<f32>> = Vec::new();
-    for settings in runs() {
+    let wide = Settings {
+        host_lanes: 64,
+        ..host()
+    };
+    for settings in runs().into_iter().chain([wide]) {
         let mut store = Store::default();
         let dev = Device::guess(&settings).pinned(pins.clone());
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
@@ -750,14 +754,15 @@ fn mla_int4_runs() {
             }
             let cos = dot / (ng.sqrt() * nw.sqrt());
             assert!(cos > 0.96, "{:?} step {si}: cosine={cos}", settings.backend);
-            if settings.gpu().is_none() {
+            if settings.gpu().is_none() && settings.host_lanes != 64 {
                 cpu_logits.push(g_l.to_vec());
             } else if let Some(ref_l) = cpu_logits.get(si) {
                 let peak = ref_l.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
                 let gpu_diff = tessera_testkit::max_abs_diff(g_l, ref_l);
                 assert!(
                     gpu_diff / peak.max(1.0) < 0.05,
-                    "Metal vs CPU step {si}: diff={gpu_diff} peak={peak}"
+                    "{} vs CPU step {si}: diff={gpu_diff} peak={peak}",
+                    runner.device()
                 );
             }
         }

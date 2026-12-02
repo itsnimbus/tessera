@@ -8,13 +8,14 @@ description = "CUDA kernel files and their lowering rules"
 
 [dependencies]
 tessera-device = { workspace = true }
+tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }
-tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-rocm-kernels = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }

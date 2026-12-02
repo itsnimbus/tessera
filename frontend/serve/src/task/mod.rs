@@ -9,24 +9,38 @@ use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
 use tessera_tasks::api::{GenerateImage, Info, Tokens};
 
-/// Declares each entry's module and lists its `ENTRY`.
-macro_rules! entries {
-    ($($module:ident),*; $($more:path),*) => {
-        $(pub(crate) mod $module;)*
-        /// Every entry, in the order the usage text lists flags.
-        pub static ENTRIES: &[&Entry] = &[$(&$module::ENTRY,)* $(&$more),*];
-    };
-}
-
-entries!(generate, draft, mtp, embed, klein, sprite; mtp::DUAL);
-mod tune;
-pub(crate) use tune::route as tune_route;
+pub(crate) mod draft;
+pub(crate) mod embed;
+pub(crate) mod generate;
+pub(crate) mod klein;
+pub(crate) mod mtp;
+pub(crate) mod sprite;
+pub(crate) mod tune;
 
 #[cfg(test)]
 mod generate_test;
-mod intake;
+pub(crate) mod intake;
 #[cfg(test)]
 mod intake_test;
+
+crate::gather! {
+    /// Every task entry linked into this server.
+    #[gather]
+    pub static ENTRIES: scattered_collect::ScatteredSlice<Entry>;
+}
+
+/// Registers a serve task entry.
+macro_rules! entry {
+    ($entry:expr) => {
+        const _: () = {
+            $crate::scatter! {
+                #[scatter($crate::task::ENTRIES)]
+                static ENTRY: $crate::task::Entry = $entry;
+            }
+        };
+    };
+}
+pub(crate) use entry;
 
 /// One flag an entry owns.
 pub struct Flag {
@@ -213,48 +227,59 @@ impl<'a> Load<'a> {
     }
 }
 
-/// The task names, in order, once each.
-pub fn names() -> Vec<&'static str> {
-    let mut names = Vec::new();
-    for entry in ENTRIES {
-        if !names.contains(&entry.task) {
-            names.push(entry.task);
+/// Registered entries in deterministic usage order.
+pub fn sorted() -> Vec<&'static Entry> {
+    let mut out: Vec<&'static Entry> = ENTRIES.iter().collect();
+    out.sort_by_key(|e| {
+        let pick = match e.pick {
+            Pick::Plain => (0, ""),
+            Pick::Given(flags) => (1, flags.first().copied().unwrap_or("")),
+            Pick::Class(class) => (2, class),
+        };
+        (e.task != "generate", e.task, pick)
+    });
+    out
+}
+
+/// Appends unique items by key while preserving order.
+fn unique<T>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> &'static str) -> Vec<T> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.iter().any(|x| key(x) == key(&item)) {
+            out.push(item);
         }
     }
-    names
+    out
+}
+
+/// The task names, in order, once each.
+pub fn names() -> Vec<&'static str> {
+    unique(sorted().into_iter().map(|e| e.task), |t| t)
 }
 
 /// The flag `name` that some entry owns.
 pub fn owned(name: &str) -> Option<&'static Flag> {
-    ENTRIES
-        .iter()
+    sorted()
+        .into_iter()
         .flat_map(|e| e.flags)
         .find(|f| f.name == name)
 }
 
 /// The flags of `task`'s entries.
 pub fn flags_of(task: &str) -> Vec<&'static Flag> {
-    let mut flags = Vec::new();
-    for entry in ENTRIES.iter().filter(|e| e.task == task) {
-        for flag in entry.flags {
-            if !flags.iter().any(|f: &&Flag| f.name == flag.name) {
-                flags.push(flag);
-            }
-        }
-    }
-    flags
+    let flags = sorted()
+        .into_iter()
+        .filter(|e| e.task == task)
+        .flat_map(|e| e.flags);
+    unique(flags, |f| f.name)
 }
 
 /// Usage text for `--task` and every owned flag.
 pub(crate) fn usage() -> String {
     let mut out = format!("[--task {}]", names().join("|"));
-    let mut seen = Vec::new();
-    for flag in ENTRIES.iter().flat_map(|e| e.flags) {
-        if !seen.contains(&flag.name) {
-            seen.push(flag.name);
-            out += " ";
-            out += &flag.usage();
-        }
+    for flag in unique(sorted().into_iter().flat_map(|e| e.flags), |f| f.name) {
+        out += " ";
+        out += &flag.usage();
     }
     out
 }
@@ -275,7 +300,7 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
     let mut given: Option<(&[&str], &'static Entry)> = None;
     let mut tie = None;
     let mut classes = Vec::new();
-    for entry in ENTRIES.iter().filter(|e| e.task == options.task) {
+    for entry in sorted().into_iter().filter(|e| e.task == options.task) {
         match (entry.pick, given) {
             (Pick::Given(flags), _) if !flags.iter().all(|f| options.given.contains_key(f)) => {}
             (Pick::Given(flags), Some((best, _))) if best.len() > flags.len() => {}
@@ -283,11 +308,11 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
                 tie = Some((best[0], flags[0]));
             }
             (Pick::Given(flags), _) => {
-                given = Some((flags, *entry));
+                given = Some((flags, entry));
                 tie = None;
             }
-            (Pick::Plain, _) => plain = Some(*entry),
-            (Pick::Class(class), _) => classes.push((class, *entry)),
+            (Pick::Plain, _) => plain = Some(entry),
+            (Pick::Class(class), _) => classes.push((class, entry)),
         }
     }
     if let Some((first, flag)) = tie {

@@ -1,9 +1,9 @@
 //! Grouped SYRK and deterministic expert sort kernels and CPU references.
 
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::Bf16;
-use tessera_graph::{Act, Op, Order, Select, Stage};
+use tessera_graph::{Act, Bf16, DimName, Op, Order, Select, Stage};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -125,16 +125,29 @@ pub fn syrk_dense_cpu(x: &[f32], rows: usize, dim: usize, acc: &mut [f64]) {
 
 const THREADS: usize = 256;
 const MIN_ROWS: usize = 16;
+const BM_SMALL: usize = 64;
 /// `CALIB_BK` and `CALIB_GEMM_STRIDE` in `grouped.cu`.
 const BK: usize = 32;
 const GEMM_STRIDE: usize = BK + 8;
-/// `sizeof(gemm_smem)`: two stages of A and B, then rows.
-const SMEM: usize = 2 * 2 * TILE * GEMM_STRIDE * 2 + TILE * 4;
 
-tessera_lower::knob!("picked_bf16", "min_rows", 1, 1024);
-tessera_lower::knob!("picked_bf16", "sort_blocks", 1, 1024);
-tessera_lower::knob!("picked_bf16", "min_blocks", 1, 16);
-tessera_lower::knob!("picked_bf16", "group_m", 1, 64);
+/// Static shared bytes for `gemm_smem<BM>`.
+const fn gemm_smem(tile_m: usize) -> usize {
+    2 * (tile_m + TILE) * GEMM_STRIDE * 2 + tile_m * 4
+}
+
+tessera_lower::knob_table! {
+    kernel "picked_bf16";
+    min_rows = MIN_ROWS, knob 1..=1024;
+    min_rows_per_expert = 0, knob 0..=1024;
+    sort_blocks = SORT_BLOCKS, knob 1..=1024;
+    min_blocks, knob 1..=16, unset;
+    hist_min_blocks, knob 1..=16, unset;
+    prefix_min_blocks, knob 1..=16, unset;
+    scatter_min_blocks, knob 1..=16, unset;
+    group_m, knob 1..=64, unset;
+    bm, knob 64..=128, unset;
+    bm128_rows_per_expert, knob 0..=4096, unset;
+}
 
 fn is_plain_float(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "bf16")
@@ -147,12 +160,31 @@ fn bf16_needs(group_bytes: usize, group_threads: usize) -> Needs {
     }
 }
 
-fn fixed_cuda(entry: &'static str) -> Source {
-    Source::cuda(cuda_source(), entry)
+fn sort_source(entry: &'static str, def: &'static str, min_blocks: Option<u32>) -> Source {
+    let defs = min_blocks.map(|mb| (def, mb as usize));
+    tessera_device::cuda_source_with(cuda_source(), entry, defs)
+}
+
+fn picked_target<'a>(tree: &'a Tree<'_>, fallback_rows: usize) -> Target<'a> {
+    Target {
+        rows: tree.size(DimName::Rows).unwrap_or(fallback_rows as u64),
+        chip: &tree.chip,
+    }
+}
+
+fn picked_bm(tune: Tune<'_>, rows: usize, count: usize) -> usize {
+    match tune.bm() {
+        Some(v) if v >= TILE => TILE,
+        Some(_) => BM_SMALL,
+        None => match tune.bm128_rows_per_expert() {
+            Some(ratio) if rows < count.saturating_mul(ratio) => BM_SMALL,
+            _ => TILE,
+        },
+    }
 }
 
 fn gemm_source(k: &PickedBf16) -> Source {
-    let entry = gemm_entry(k.out_form.name() == "f32", k.fused);
+    let entry = gemm_entry(k.out_form.name() == "f32", k.fused, k.tile_m);
     let mut defs = Vec::new();
     if let Some(mb) = k.min_blocks {
         defs.push(("PBF16_MIN_BLOCKS", mb as usize));
@@ -173,15 +205,16 @@ fn gemm_source(k: &PickedBf16) -> Source {
     emits = u32_only,
     needs = bf16_needs(MAX_EXPERTS * 4, THREADS),
     order = Order::PerConfig,
-    source = fixed_cuda("calib_sort_hist"),
+    source = sort_source("calib_sort_hist", "PBF16_HIST_MIN_BLOCKS", self.min_blocks),
     launches = hist_launches,
-    load = hist_load, load_key = tessera_lower::load_key((self.rows, self.count, self.sort_blocks)),
+    load = hist_load, load_key = tessera_lower::load_key((self.rows, self.count, self.sort_blocks, self.min_blocks)),
     unproven,
 )]
 struct SortHist {
     rows: usize,
     count: usize,
     sort_blocks: usize,
+    min_blocks: Option<u32>,
 }
 
 fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
@@ -247,15 +280,17 @@ fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
     emits = u32_only,
     needs = bf16_needs(MAX_EXPERTS * 4, THREADS),
     order = Order::PerConfig,
-    source = fixed_cuda("calib_sort_prefix"),
+    source = sort_source("calib_sort_prefix", "PBF16_PREFIX_MIN_BLOCKS", self.min_blocks),
     launches = prefix_launches,
-    load = prefix_load, load_key = tessera_lower::load_key((self.count, self.max_tiles, self.sort_blocks)),
+    load = prefix_load, load_key = tessera_lower::load_key((self.count, self.max_tiles, self.sort_blocks, self.tile_m, self.min_blocks)),
     unproven,
 )]
 struct SortPrefix {
     count: usize,
     max_tiles: usize,
     sort_blocks: usize,
+    tile_m: usize,
+    min_blocks: Option<u32>,
 }
 
 fn prefix_accepts(_: &SortPrefix, _: usize, form: &dyn Stored) -> bool {
@@ -292,7 +327,7 @@ fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
         Arg::at(step.write, meta_start),
         Arg::count(k.count),
         Arg::count(k.sort_blocks),
-        Arg::count(TILE),
+        Arg::count(k.tile_m),
     ];
     vec![Launch { args, shape }]
 }
@@ -307,15 +342,16 @@ fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
     emits = u32_only,
     needs = bf16_needs(MAX_EXPERTS * 4, 32),
     order = Order::PerConfig,
-    source = fixed_cuda("calib_sort_scatter"),
+    source = sort_source("calib_sort_scatter", "PBF16_SCATTER_MIN_BLOCKS", self.min_blocks),
     launches = scatter_launches,
-    load = scatter_load, load_key = tessera_lower::load_key((self.rows, self.count, self.sort_blocks)),
+    load = scatter_load, load_key = tessera_lower::load_key((self.rows, self.count, self.sort_blocks, self.min_blocks)),
     unproven,
 )]
 struct SortScatter {
     rows: usize,
     count: usize,
     sort_blocks: usize,
+    min_blocks: Option<u32>,
 }
 
 fn scatter_accepts(_: &SortScatter, _: usize, form: &dyn Stored) -> bool {
@@ -352,12 +388,16 @@ fn scatter_launches(k: &SortScatter, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn gemm_entry(out_f32: bool, fused: bool) -> &'static str {
-    match (fused, out_f32) {
-        (false, false) => "pbf16_gemm_bf16_bf16",
-        (false, true) => "pbf16_gemm_bf16_f32",
-        (true, false) => "pbf16_gu_bf16_bf16",
-        (true, true) => "pbf16_gu_bf16_f32",
+fn gemm_entry(out_f32: bool, fused: bool, tile_m: usize) -> &'static str {
+    match (fused, tile_m, out_f32) {
+        (false, BM_SMALL, false) => "pbf16_gemm_bm64_bf16_bf16",
+        (false, BM_SMALL, true) => "pbf16_gemm_bm64_bf16_f32",
+        (false, _, false) => "pbf16_gemm_bf16_bf16",
+        (false, _, true) => "pbf16_gemm_bf16_f32",
+        (true, BM_SMALL, false) => "pbf16_gu_bm64_bf16_bf16",
+        (true, BM_SMALL, true) => "pbf16_gu_bm64_bf16_f32",
+        (true, _, false) => "pbf16_gu_bf16_bf16",
+        (true, _, true) => "pbf16_gu_bf16_f32",
     }
 }
 
@@ -369,11 +409,11 @@ fn gemm_entry(out_f32: bool, fused: bool) -> &'static str {
     work = self.rows * self.n * self.k * if self.fused { 2 } else { 1 },
     accepts = gemm_accepts,
     emits = gemm_emits,
-    needs = bf16_needs(SMEM, THREADS),
+    needs = bf16_needs(gemm_smem(self.tile_m), THREADS),
     order = Order::PerConfig,
     source = gemm_source(self),
     launches = gemm_launches,
-    load = gemm_load, load_key = tessera_lower::load_key(((self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat), (self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.fused), self.out_form.name())),
+    load = gemm_load, load_key = tessera_lower::load_key(((self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat), (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.fused), self.out_form.name())),
     unproven,
 )]
 struct PickedBf16 {
@@ -384,6 +424,7 @@ struct PickedBf16 {
     stride: usize,
     offset: usize,
     repeat: usize,
+    tile_m: usize,
     max_tiles: usize,
     sort_blocks: usize,
     min_blocks: Option<u32>,
@@ -408,7 +449,7 @@ fn gemm_emits(k: &PickedBf16, form: &dyn Stored) -> bool {
 fn gemm_load(k: &PickedBf16, _: usize) -> Option<Load> {
     let n_tile = if k.fused { 64 } else { TILE };
     let active = k.count.min(k.rows);
-    let est_tiles = k.rows.div_ceil(TILE).max(active);
+    let est_tiles = k.rows.div_ceil(k.tile_m).max(active);
     let groups = (k.n / n_tile) * est_tiles;
     let w_factor = if k.fused { 2 } else { 1 };
     let reads = vec![
@@ -510,11 +551,14 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     }
     let rows = tree.elements(ids);
     let x_rows = tree.elements(x) / k;
-    let min_rows = tree
-        .knobs
-        .get("picked_bf16", "min_rows")
-        .unwrap_or(MIN_ROWS);
-    if rows < min_rows || x_rows == 0 || !rows.is_multiple_of(x_rows) {
+    let tune = Tune::at(&tree.knobs, picked_target(tree, x_rows));
+    let min_rows = tune.min_rows();
+    let per_expert = tune.min_rows_per_expert();
+    if rows < min_rows
+        || rows < count.saturating_mul(per_expert)
+        || x_rows == 0
+        || !rows.is_multiple_of(x_rows)
+    {
         return None;
     }
     Some(PickSite {
@@ -535,30 +579,33 @@ fn build_drafts(
     out_form: &'static dyn Stored,
     w_up: Option<T>,
 ) -> Vec<Draft> {
-    let sort_blocks = tree
-        .knobs
-        .get("picked_bf16", "sort_blocks")
-        .unwrap_or(SORT_BLOCKS);
-    let min_blocks = tree
-        .knobs
-        .get("picked_bf16", "min_blocks")
-        .map(|v| v as u32);
-    let group_m = tree.knobs.get("picked_bf16", "group_m").map(|v| v as u32);
-    let max_tiles = site.count + site.rows.div_ceil(TILE);
+    let tune = Tune::at(&tree.knobs, picked_target(tree, site.rows / site.repeat));
+    let sort_blocks = tune.sort_blocks();
+    let min_blocks = tune.min_blocks().map(|v| v as u32);
+    let hist_min_blocks = tune.hist_min_blocks().map(|v| v as u32);
+    let prefix_min_blocks = tune.prefix_min_blocks().map(|v| v as u32);
+    let scatter_min_blocks = tune.scatter_min_blocks().map(|v| v as u32);
+    let group_m = tune.group_m().map(|v| v as u32);
+    let tile_m = picked_bm(tune, site.rows, site.count);
+    let max_tiles = site.count + site.rows.div_ceil(tile_m);
     let hist = SortHist {
         rows: site.rows,
         count: site.count,
         sort_blocks,
+        min_blocks: hist_min_blocks,
     };
     let prefix = SortPrefix {
         count: site.count,
         max_tiles,
         sort_blocks,
+        tile_m,
+        min_blocks: prefix_min_blocks,
     };
     let scatter = SortScatter {
         rows: site.rows,
         count: site.count,
         sort_blocks,
+        min_blocks: scatter_min_blocks,
     };
     let gemm = PickedBf16 {
         rows: site.rows,
@@ -568,6 +615,7 @@ fn build_drafts(
         stride: site.n,
         offset: 0,
         repeat: site.repeat,
+        tile_m,
         max_tiles,
         sort_blocks,
         min_blocks,

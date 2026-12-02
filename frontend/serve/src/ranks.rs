@@ -1,13 +1,15 @@
 //! One served model over several ranks.
 
 use std::net::{SocketAddr, TcpListener};
+use std::time::Duration;
 use tessera_engine::DType;
 use tessera_engine::comm::{Error as CommError, Fabric, Transport};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Graph, Grid, Knobs, MoeShard, Place, Recipe, Settings};
 use tessera_frontend_comm::{
-    Sums, arx_sums, grid, join, meet, p2p, ports, resident, sockets, sum_wire_flag, sums_flag,
+    Sums, arx_sums, grid, join, meet, p2p, ports, resident, sockets, sockets_within, sum_wire_flag,
+    sums_flag,
 };
 
 /// The flags for `Ranks::flag`.
@@ -17,6 +19,9 @@ pub const FLAGS: &str = "[--rank <n> --peers <ip:port>,... [--parts <a>,<b>,...]
 
 /// Sums and control transports, and any grid.
 pub(crate) type Links = ([Box<dyn Transport>; 2], Grids);
+
+/// How long a reload waits for peers that still load.
+const REJOIN: Duration = Duration::from_secs(3600);
 
 /// A grid for the sums, or for resident steps.
 pub(crate) enum Grids {
@@ -133,6 +138,27 @@ impl Ranks {
         knobs: &Knobs,
         progress: &Progress,
     ) -> Result<Option<Links>, String> {
+        self.joined(settings, knobs, progress, None)
+    }
+
+    /// Joins again under `recipe`'s shape, waiting for slower peers.
+    pub(crate) fn rejoin(
+        &self,
+        settings: &Settings,
+        recipe: &Recipe,
+    ) -> Result<Option<Links>, String> {
+        let progress = &Progress::default();
+        self.joined(settings, &recipe.shape, progress, Some(REJOIN))
+    }
+
+    /// As `join`. A `wait` replaces the usual patience.
+    fn joined(
+        &self,
+        settings: &Settings,
+        knobs: &Knobs,
+        progress: &Progress,
+        wait: Option<Duration>,
+    ) -> Result<Option<Links>, String> {
         if self.peers.is_empty() && self.rank == 0 {
             return Ok(None);
         }
@@ -150,18 +176,38 @@ impl Ranks {
             return Ok(Some(([dry(), dry()], Grids::None)));
         }
         let joining = progress.step("join ranks", Unit::Items, None);
-        let links = self.join_peers(settings, knobs)?;
+        let links = self.join_peers(settings, knobs, wait)?;
         joining.finish();
         Ok(Some(links))
     }
 
-    fn join_peers(&self, settings: &Settings, knobs: &Knobs) -> Result<Links, String> {
-        let met = match &self.listener {
-            Some(l) => (l.try_clone().map_err(|e| e.to_string()))
-                .and_then(|l| sockets(self.rank, l, &self.peers).map_err(|e| e.to_string())),
-            None => meet(self.rank, &self.peers, None).map_err(|e| e.to_string()),
+    /// This rank's sockets to each peer, within `wait` if given.
+    fn met(&self, wait: Option<Duration>) -> Result<Box<dyn Transport>, String> {
+        let listener = match (&self.listener, wait) {
+            (None, None) => {
+                let met = meet(self.rank, &self.peers, None).map_err(|e| e.to_string())?;
+                return Ok(Box::new(met));
+            }
+            (Some(l), _) => l.try_clone(),
+            (None, Some(_)) => TcpListener::bind(self.peers[self.rank as usize]),
         };
-        let mut met: Box<dyn Transport> = Box::new(met?);
+        let addr = self.peers[self.rank as usize];
+        let listener =
+            listener.map_err(|e| format!("rank {} failed binding {addr}: {e}", self.rank))?;
+        let met = match wait {
+            Some(wait) => sockets_within(self.rank, listener, &self.peers, wait, None),
+            None => sockets(self.rank, listener, &self.peers),
+        };
+        Ok(Box::new(met.map_err(|e| e.to_string())?))
+    }
+
+    fn join_peers(
+        &self,
+        settings: &Settings,
+        knobs: &Knobs,
+        wait: Option<Duration>,
+    ) -> Result<Links, String> {
+        let mut met = self.met(wait)?;
         let grids = match (self.whole, self.sums, &self.fabric) {
             (true, _, None) | (false, Sums::Grid | Sums::Arx, None) => {
                 return Err("--sums grid, arx or whole needs --verbs or --ring".into());

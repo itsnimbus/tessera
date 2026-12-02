@@ -24,6 +24,23 @@ Darwin-arm64) platform=darwin-arm64 ;;
     ;;
 esac
 
+fetch() {
+    local max=$1 out=$2 url=$3 attempt status code pause=2
+    for attempt in 1 2 3 4 5; do
+        status=0
+        code=$(curl -fsSL --max-time "$max" -o "$out" -w '%{http_code}' "$url") || status=$?
+        [ "$status" -eq 0 ] && return 0
+        case "$status:$code" in
+        22:408 | 22:429 | 22:5?? | 22:618 | 6:* | 7:* | 28:* | 35:* | 52:* | 56:*) ;;
+        *) return 2 ;;
+        esac
+        [ "$attempt" -lt 5 ] || return 2
+        echo "stickler.sh: $url failed (curl $status, HTTP $code), retrying in ${pause}s" >&2
+        sleep "$pause"
+        pause=$((pause * 2))
+    done
+}
+
 dir="${XDG_CACHE_HOME:-$HOME/.cache}/tessera/stickler/$version"
 bin="$dir/stickler"
 if [ ! -x "$bin" ]; then
@@ -33,8 +50,8 @@ if [ ! -x "$bin" ]; then
     trap 'rm -rf "$part"' EXIT
     zip="stickler-$platform.zip"
     base="$releases/v$version"
-    curl -fsSL --max-time 300 -o "$part/$zip" "$base/$zip"
-    curl -fsSL --max-time 60 -o "$part/SHA256SUMS" "$base/SHA256SUMS"
+    fetch 300 "$part/$zip" "$base/$zip"
+    fetch 60 "$part/SHA256SUMS" "$base/SHA256SUMS"
     if command -v sha256sum >/dev/null; then
         sum=(sha256sum)
     else
@@ -47,6 +64,7 @@ if [ ! -x "$bin" ]; then
         exit 2
     }
     unzip -q "$part/$zip" -d "$part"
+    rm -f "$part/$zip"
     rm -rf "$dir"
     mv "$part" "$dir"
     trap - EXIT

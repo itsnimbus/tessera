@@ -82,7 +82,7 @@ fn mlp_splits_and_sums() {
     let g = shard(&mlp(Stage::Act(Act::Silu)), &Parts::even(2))
         .unwrap()
         .graph;
-    assert_eq!(placements(&g), [Split { axis: 0 }, Split { axis: 1 }]);
+    assert_eq!(placements(&g), [Placement::split(0), Placement::split(1)]);
     let sums = |n: &Node| n.op == Op::Row(Row(vec![Stage::AllReduce]));
     assert_eq!(g.nodes.iter().filter(|n| sums(n)).count(), 1);
     // Partial down, then whole sum and add.
@@ -103,20 +103,35 @@ fn whole_rows_stay_whole() {
 }
 
 #[test]
-fn uneven_stays_whole() {
-    // Six columns do not divide into four equal units.
+fn ragged_splits_uneven_parts() {
+    // Six columns split raggedly over [3, 1].
     let g = shard(&mlp(Stage::Act(Act::Silu)), &Parts(vec![3, 1])).unwrap();
-    assert_eq!(placements(&g.graph), [Replicated, Replicated]);
-    assert!(g.whole[0].why.contains("does not divide"), "{:?}", g.whole);
+    assert_eq!(
+        placements(&g.graph),
+        [Split { axis: 0, groups: 6 }, Split { axis: 1, groups: 6 }]
+    );
+    assert_eq!(Parts(vec![3, 1]).split_counts(6, 6), Some(vec![4, 2]));
 }
 
 #[test]
-fn cut_runs_stay_whole() {
-    // Three of six columns per rank cut blocks of two.
-    let even = |w, _: &[usize], _, count| w == 0 || count % 2 == 0;
-    let g = shard_aligned(&mlp(Stage::Act(Act::Silu)), &Parts::even(2), &even).unwrap();
+fn ragged_small_whole() {
+    // Six columns cannot fit blocks of four on two ranks.
+    let four = |w, _: &[usize], _, count| w == 0 || count % 4 == 0;
+    let g = shard_aligned(&mlp(Stage::Act(Act::Silu)), &Parts::even(2), &four).unwrap();
     assert_eq!(placements(&g.graph), [Replicated, Replicated]);
     assert!(g.whole[0].why.contains("cuts its form"), "{:?}", g.whole);
+}
+
+#[test]
+fn cut_runs_split_ragged() {
+    // Blocks of two split six columns into [2, 4].
+    let even = |w, _: &[usize], _, count| w == 0 || count % 2 == 0;
+    let g = shard_aligned(&mlp(Stage::Act(Act::Silu)), &Parts::even(2), &even).unwrap();
+    assert_eq!(
+        placements(&g.graph),
+        [Split { axis: 0, groups: 3 }, Split { axis: 1, groups: 3 }]
+    );
+    assert_eq!(Parts::even(2).split_counts(6, 3), Some(vec![2, 4]));
 }
 
 #[test]
@@ -132,7 +147,7 @@ fn gather_leaves_region() {
     });
     finish(&mut g, out);
     let g = shard(&g, &Parts::even(2)).unwrap().graph;
-    assert_eq!(placements(&g), [Split { axis: 0 }]);
+    assert_eq!(placements(&g), [Placement::split(0)]);
     let gather = NodeId(out.0 + 1);
     assert_eq!(g.node(gather).op, Op::Row(Row(vec![Stage::AllGather])));
     assert_eq!(g.entries[0].outputs[0].node, gather);
@@ -164,7 +179,7 @@ fn gathered_residual_splits() {
     assert!(sharded.whole.is_empty(), "{:?}", sharded.whole);
     assert_eq!(
         placements(&sharded.graph),
-        [Split { axis: 0 }, Split { axis: 1 }]
+        [Placement::split(0), Placement::split(1)]
     );
     let sums = |n: &Node| n.op == Op::Row(Row(vec![Stage::AllReduce]));
     assert_eq!(sharded.graph.nodes.iter().filter(|n| sums(n)).count(), 1);
@@ -231,4 +246,230 @@ fn owned_rows_mean() {
         .find(|n| n.op == Op::Mean(1))
         .expect("mean node");
     assert_eq!(mean_node.ty.placement, Owned { axis: 0 });
+}
+
+#[test]
+fn owned_rows_mix() {
+    let mut g = two_layers();
+    let out = g.entries[0].outputs[0].node;
+    let reshaped = push(
+        &mut g,
+        Op::View(View::Reshape(Shape(vec![
+            Rows.into(),
+            2u64.into(),
+            2u64.into(),
+        ]))),
+        &[out],
+    );
+    let w = push(
+        &mut g,
+        Op::View(View::Slice {
+            axis: 1,
+            start: 0u64.into(),
+            len: 2u64.into(),
+        }),
+        &[out],
+    );
+    let mixed = push(&mut g, Op::Mix(1), &[reshaped, w]);
+    g.entries[0].outputs[0].node = mixed;
+    let sharded = shard(&g, &Parts::even(2)).unwrap().graph;
+    let owned = own_rows(&sharded).unwrap();
+    let mix_node = owned
+        .nodes
+        .iter()
+        .find(|n| n.op == Op::Mix(1))
+        .expect("mix node");
+    assert_eq!(mix_node.ty.placement, Owned { axis: 0 });
+}
+
+fn row(g: &mut Graph, stages: Vec<Stage>, args: &[NodeId]) -> NodeId {
+    push(g, Op::Row(Row(stages)), args)
+}
+
+#[test]
+fn post_norm_splits() {
+    let mut g = graph(&[[Ffn, Hidden], [Hidden, Ffn]]);
+    g.weights.push(Weight {
+        path: vec![PathSeg::Index(2)],
+        ty: TensorType::new([Hidden], DType::F32),
+    });
+    let nw = push(&mut g, Op::Weight(2), &[]);
+    let [x, w1, w2] = [NodeId(0), NodeId(1), NodeId(2)];
+    let up = push(&mut g, Op::Matmul, &[x, w1]);
+    let inner = row(&mut g, vec![Stage::Act(Act::Relu)], &[up]);
+    let down = push(&mut g, Op::Matmul, &[inner, w2]);
+    let turn = row(&mut g, vec![Stage::Hadamard { block: 4 }], &[down]);
+    let norm = row(&mut g, vec![Stage::RmsNorm { eps: 1e-12 }], &[turn, nw]);
+    let out = row(&mut g, vec![Stage::Add], &[x, norm]);
+    finish(&mut g, out);
+    let s = shard(&g, &Parts::even(2)).unwrap();
+    assert!(s.whole.is_empty(), "{:?}", s.whole);
+    assert_eq!(
+        placements(&s.graph),
+        [Placement::split(0), Placement::split(1), Replicated]
+    );
+    let at = |st: Stage| {
+        let op = Op::Row(Row(vec![st]));
+        s.graph.nodes.iter().position(|n| n.op == op).unwrap()
+    };
+    assert!(at(Stage::AllReduce) < at(Stage::Hadamard { block: 4 }));
+}
+
+/// Routed MoE with post-down rotation and expert RMS norm.
+fn routed_norm() -> Graph {
+    let mut g = graph(&[]);
+    g.dims.extend([Dim::fixed(Experts, 4), Dim::fixed(TopK, 2)]);
+    let mut w = |shape: Vec<DimExpr>| {
+        let id = g.weights.len() as u32;
+        g.weights.push(Weight {
+            path: vec![PathSeg::Index(id)],
+            ty: TensorType::new(Shape(shape), DType::F32),
+        });
+        push(&mut g, Op::Weight(id), &[])
+    };
+    let router = w(vec![Experts.into(), Hidden.into()]);
+    let up = w(vec![Experts.into(), Ffn.into(), Hidden.into()]);
+    let dn = w(vec![Experts.into(), Hidden.into(), Ffn.into()]);
+    let sc = w(vec![Experts.into(), Hidden.into()]);
+    let x = NodeId(0);
+    let logits = push(&mut g, Op::Matmul, &[x, router]);
+    let ids = push(
+        &mut g,
+        Op::Select(Select::TopK { k: TopK.into() }),
+        &[logits],
+    );
+    let gates = push(&mut g, Op::Select(Select::Take), &[logits, ids]);
+    let [wu, wd, ws] = [up, dn, sc].map(|n| push(&mut g, Op::Select(Select::Gather), &[n, ids]));
+    let xk = push(
+        &mut g,
+        Op::View(View::Reshape(Shape(vec![
+            Rows.into(),
+            1u64.into(),
+            Hidden.into(),
+        ]))),
+        &[x],
+    );
+    let mut h = push(
+        &mut g,
+        Op::View(View::Expand {
+            axis: 1,
+            to: TopK.into(),
+        }),
+        &[xk],
+    );
+    h = push(&mut g, Op::Matmul, &[h, wu]);
+    h = row(&mut g, vec![Stage::Act(Act::Relu)], &[h]);
+    h = push(&mut g, Op::Matmul, &[h, wd]);
+    h = row(
+        &mut g,
+        vec![Stage::Hadamard { block: 4 }, Stage::Rms { eps: 1e-12 }],
+        &[h],
+    );
+    h = row(&mut g, vec![Stage::Mul], &[h, ws]);
+    let mixed = push(&mut g, Op::Mix(1), &[h, gates]);
+    let out = row(&mut g, vec![Stage::Add], &[x, mixed]);
+    finish(&mut g, out);
+    g
+}
+
+#[test]
+fn routed_norm_shards() {
+    let g = routed_norm();
+    for moe in [MoeShard::Ep, MoeShard::Tp] {
+        let s = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, moe).unwrap();
+        assert!(s.whole.is_empty(), "{moe:?}: {:?}", s.whole);
+        assert_eq!(
+            placements(&s.graph),
+            [
+                Replicated,
+                Placement::split(0),
+                Placement::split(0),
+                Replicated
+            ]
+        );
+        assert!(
+            s.graph
+                .nodes
+                .iter()
+                .any(|n| n.ty.placement == Routed && matches!(&n.op, Op::Row(r) if r.0.len() == 2))
+        );
+        assert_eq!(
+            s.graph
+                .nodes
+                .iter()
+                .filter(|n| n.op == Op::Row(Row(vec![Stage::AllReduce])))
+                .count(),
+            1
+        );
+    }
+}
+
+fn vec_w(g: &mut Graph, d: DimName) -> NodeId {
+    let i = g.weights.len() as u32;
+    let ty = TensorType::new([d], DType::F32);
+    g.weights.push(Weight {
+        path: vec![PathSeg::Index(i)],
+        ty,
+    });
+    push(g, Op::Weight(i), &[])
+}
+
+#[test]
+fn zero_norm_not_summed() {
+    let mut g = graph(&[[Hidden, Hidden], [Ffn, Hidden]]);
+    let [x, w0, w1] = [NodeId(0), NodeId(1), NodeId(2)];
+    let gain = vec_w(&mut g, Ffn);
+    let prev = push(&mut g, Op::Matmul, &[x, w0]);
+    let mut v = push(&mut g, Op::Matmul, &[prev, w1]);
+    for _ in 0..24 {
+        let rms = row(&mut g, vec![Stage::Rms { eps: 1e-6 }], &[v]);
+        let scaled = row(&mut g, vec![Stage::Mul], &[rms, gain]);
+        v = row(&mut g, vec![Stage::Add], &[rms, scaled]);
+    }
+    finish(&mut g, v);
+    let s = shard(&g, &Parts::even(2)).unwrap();
+    assert!(s.whole.is_empty(), "{:?}", s.whole);
+    assert_eq!(placements(&s.graph), [Replicated; 3]);
+}
+
+#[test]
+fn non_norm_gain_splits() {
+    let mut g = graph(&[[Ffn, Hidden], [Hidden, Ffn]]);
+    let [x, up, dn] = [NodeId(0), NodeId(1), NodeId(2)];
+    let gain = vec_w(&mut g, Hidden);
+    let u = push(&mut g, Op::Matmul, &[x, up]);
+    let u = row(&mut g, vec![Stage::Act(Act::Silu)], &[u]);
+    let d = push(&mut g, Op::Matmul, &[u, dn]);
+    let scaled = row(&mut g, vec![Stage::Mul], &[d, gain]);
+    let out = row(&mut g, vec![Stage::Add], &[d, scaled]);
+    finish(&mut g, out);
+    let s = shard(&g, &Parts::even(2)).unwrap();
+    assert!(s.whole.is_empty(), "{:?}", s.whole);
+    assert_eq!(
+        placements(&s.graph),
+        [Placement::split(0), Placement::split(1), Replicated]
+    );
+}
+
+#[test]
+fn rotated_input_scale_splits() {
+    let mut g = graph(&[[Hidden, Hidden], [Hidden, Hidden]]);
+    let [x, w1, w2] = [NodeId(0), NodeId(1), NodeId(2)];
+    let (su, sv) = (vec_w(&mut g, Hidden), vec_w(&mut g, Hidden));
+    let up = push(&mut g, Op::Matmul, &[x, w1]);
+    let up = row(&mut g, vec![Stage::Hadamard { block: 2 }], &[up]);
+    let up = row(&mut g, vec![Stage::Mul], &[up, sv]);
+    let up = row(&mut g, vec![Stage::Act(Act::Relu)], &[up]);
+    let shape = Shape(vec![Rows.into(), Hidden.into()]);
+    let up = push(&mut g, Op::View(View::Reshape(shape)), &[up]);
+    let dn = row(&mut g, vec![Stage::Mul], &[up, su]);
+    let dn = row(&mut g, vec![Stage::Hadamard { block: 2 }], &[dn]);
+    let dn = push(&mut g, Op::Matmul, &[dn, w2]);
+    let dn = row(&mut g, vec![Stage::Hadamard { block: 2 }], &[dn]);
+    let out = row(&mut g, vec![Stage::Add], &[x, dn]);
+    finish(&mut g, out);
+    let s = shard(&g, &Parts::even(2)).unwrap();
+    let p0 = Placement::split(0);
+    assert!(s.whole.is_empty(), "{:?}", s.whole);
+    assert_eq!(placements(&s.graph), [p0, Placement::split(1), p0, p0]);
 }

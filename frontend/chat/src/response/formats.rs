@@ -3,6 +3,7 @@
 use super::call::json_wrapper_keys;
 use super::{BlockSpec, Body, Opener, ResponseParser};
 use crate::template::Template;
+use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use std::error::Error;
 
@@ -13,23 +14,24 @@ struct Needs {
     requires: Vec<String>,
 }
 
-macro_rules! formats {
-    ($($name:literal),*) => {
-        &[$(($name, include_str!(concat!($name, ".json")))),*]
-    };
-}
-
-/// Built-in formats by name, with their JSON.
-const FORMATS: &[(&str, &str)] = formats![
-    "deepseek", "gemma4", "glm53", "granite", "inkling2", "qwen3", "qwen35", "smollm2"
-];
+/// One JSON file per built-in format, keyed by file stem.
+static FORMATS: Dir = include_dir!("$CARGO_MANIFEST_DIR/formats");
 
 /// The first format `chat` writes. Longer `requires` lists go first.
 pub(super) fn pick(
     chat: &Template,
 ) -> Result<Option<(&'static str, ResponseParser)>, Box<dyn Error + Send + Sync>> {
-    let mut formats = Vec::with_capacity(FORMATS.len());
-    for &(name, json) in FORMATS {
+    let mut formats = Vec::new();
+    for file in FORMATS.files() {
+        let Some(name) = file.path().file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file.path().extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let json = file
+            .contents_utf8()
+            .ok_or_else(|| format!("formats/{}: not utf-8", file.path().display()))?;
         let needs: Needs = serde_json::from_str(json)?;
         formats.push((needs.requires, name, json));
     }

@@ -904,3 +904,44 @@ pub(crate) fn expand_images(
     }
     Ok((out, spans))
 }
+
+fn encode_qwen35(
+    tower: &tower::VisionTower,
+    raw_images: &[Vec<u8>],
+) -> Result<tower::EncodedBatch, Error> {
+    let mut prepped = Vec::with_capacity(raw_images.len());
+    for bytes in raw_images {
+        let im = decode_image(bytes)?;
+        let enc = encode_image(&im, tower.min_pixels, tower.max_pixels, tower.pos_grid)?;
+        let merged = enc.tokens();
+        if merged > tower.max_merged {
+            return Err(format!(
+                "image needs {merged} merged tokens (max {})",
+                tower.max_merged
+            )
+            .into());
+        }
+        prepped.push(enc);
+    }
+    tower.run_chunks(
+        &prepped,
+        |p| (p.vit_h / MERGE, p.vit_w / MERGE),
+        |slice| {
+            let images = slice.to_vec();
+            Box::new(move || {
+                let refs: Vec<&EncodedImage> = images.iter().collect();
+                pack_vision(&refs)
+            })
+        },
+    )
+}
+
+tower::codec!(tower::VisionCodec {
+    kind: "qwen35",
+    model_name: "qwen35",
+    image_marks: Some((
+        "<|image_pad|>",
+        "<|vision_start|><|image_pad|><|vision_end|>",
+    )),
+    encode: encode_qwen35,
+});

@@ -376,7 +376,7 @@ fn cuda_gate_mm_parity() {
     }
     let plat_sm121 = cuda_plat("sm_121", "NVIDIA GB10", 96, 48, 273.0);
     let pins_bf16 = Pins::all(BF16_FORM);
-    let pins_f32_norm = Pins::all(BF16_FORM).pin("norm.weight", F32_FORM);
+    let pins_f32_norm = Pins::all(BF16_FORM).pin("norm", F32_FORM);
     let dev_bf16 = Device::guess(&Settings::default())
         .on(plat_sm121.clone())
         .with_compute(Compute::Bf16)
@@ -395,6 +395,51 @@ fn cuda_gate_mm_parity() {
         let g = gate_mm_norm_graph(width, rank, slots, q);
         let d = if w_bf16 { &dev_bf16 } else { &dev_f32_norm };
         gate_mm_plan(&g, rows, rank, d);
+    }
+
+    let graph = gate_mm_norm_graph(192, 64, 0, 0);
+    for (profile, cols) in [("gate_mm:profile=1", 128), ("gate_mm:profile=2", 64)] {
+        for (device, weight) in [(&dev_bf16, "bf16"), (&dev_f32_norm, "f32")] {
+            let dev = tuned(device, &[profile, "gate_mm:min_rows=32"]);
+            skips(&graph, 31, &dev, "below tuned minimum");
+            let plan = lower(&graph, 0, &[(Rows, 33)], &dev).unwrap();
+            let [step] = plan.steps.as_slice() else {
+                panic!("expected fused gate")
+            };
+            let Source::Fixed { entry, .. } = step.kernel.source() else {
+                panic!("expected CUDA")
+            };
+            assert_eq!(entry, format!("cuda_gate_mm_r4_c{cols}_{weight}_64_k"));
+            assert!(matches!(
+                step.kernel.launches(step)[0].shape,
+                Shape::Grid {
+                    across: 9,
+                    down: 1,
+                    threads: 128
+                }
+            ));
+        }
+    }
+    // Row and chip scoping + out-of-range knob rejection.
+    let scoped = tuned(
+        &dev_bf16,
+        &[
+            "gate_mm:min_rows=32,rows=33..33",
+            "gate_mm:profile=2,chip=sm_121",
+        ],
+    );
+    skips(&graph, 40, &scoped, "outside scoped rows");
+    let plan = lower(&graph, 0, &[(Rows, 33)], &scoped).unwrap();
+    let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+        panic!("expected CUDA")
+    };
+    assert_eq!(entry, "cuda_gate_mm_r4_c64_bf16_64_k");
+    for bad in [
+        "gate_mm:min_rows=31",
+        "gate_mm:min_rows=8193",
+        "gate_mm:profile=3",
+    ] {
+        assert!(dev_bf16.clone().knobs.parse(bad).is_err(), "{bad}");
     }
 
     // Losing shapes below 2048 rows skip the fused kernel.
@@ -449,18 +494,30 @@ fn gate_mm_live(settings: &Settings, live_bf16: &Device, live_f32_norm: &Device)
         let n: usize = shape.iter().product();
         Tensor::f32(shape, (0..n).map(|_| r.draw() * 0.25).collect())
     };
-    for (rows, width, rank, slots, q, w_bf16) in [
-        (2054usize, 256usize, 32usize, 0usize, 0usize, true),
-        (2057, 256, 32, 4, 2, false),
-        (2048, 2304, 64, 0, 0, true),
-        (2053, 192, 64, 4, 2, true),
-        (2057, 256, 64, 4, 2, false),
-        (2064, 256, 128, 4, 1, true),
-        (2054, 256, 128, 0, 0, false),
-    ] {
+    let mut run_case = |rows: usize,
+                        width: usize,
+                        rank: usize,
+                        slots: usize,
+                        q: usize,
+                        w_bf16: bool,
+                        specs: &[&str],
+                        want_entry: &str| {
         let g = gate_mm_norm_graph(width as u64, rank as u64, slots as u64, q as u64);
-        let d = if w_bf16 { live_bf16 } else { live_f32_norm };
-        let plan = gate_mm_plan(&g, rows as u64, rank as u64, d);
+        let base = if w_bf16 { live_bf16 } else { live_f32_norm };
+        let d = tuned(base, specs);
+        let plan = if specs.is_empty() {
+            gate_mm_plan(&g, rows as u64, rank as u64, &d)
+        } else {
+            let p = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
+            let [step] = p.steps.as_slice() else {
+                panic!("expected fused gate for specs={specs:?}")
+            };
+            let Source::Fixed { entry, .. } = step.kernel.source() else {
+                panic!("expected CUDA")
+            };
+            assert_eq!(entry, want_entry);
+            p
+        };
         let msg_in = if slots > 0 {
             draw(vec![rows, slots, width], &mut rng)
         } else {
@@ -489,7 +546,71 @@ fn gate_mm_live(settings: &Settings, live_bf16: &Device, live_f32_norm: &Device)
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(
             diff < 2e-2,
-            "cuda_gate_mm_norm rows={rows} w={width} r={rank} slots={slots} w_bf16={w_bf16} diff={diff}"
+            "cuda_gate_mm_norm rows={rows} w={width} r={rank} slots={slots} w_bf16={w_bf16} specs={specs:?} diff={diff}"
+        );
+    };
+    for (rows, width, rank, slots, q, w_bf16) in [
+        (2054usize, 256usize, 32usize, 0usize, 0usize, true),
+        (2057, 256, 32, 4, 2, false),
+        (2048, 2304, 64, 0, 0, true),
+        (2053, 192, 64, 4, 2, true),
+        (2057, 256, 64, 4, 2, false),
+        (2064, 256, 128, 4, 1, true),
+        (2054, 256, 128, 0, 0, false),
+    ] {
+        run_case(rows, width, rank, slots, q, w_bf16, &[], "");
+    }
+    for (rows, width, rank, slots, q, w_bf16, profile, want_entry) in [
+        (
+            33usize,
+            192usize,
+            32usize,
+            0usize,
+            0usize,
+            true,
+            "gate_mm:profile=1",
+            "cuda_gate_mm_r4_c128_bf16_32_k",
+        ),
+        (
+            37,
+            192,
+            64,
+            4,
+            2,
+            false,
+            "gate_mm:profile=1",
+            "cuda_gate_mm_r4_c128_f32_64_k",
+        ),
+        (
+            33,
+            192,
+            64,
+            4,
+            1,
+            true,
+            "gate_mm:profile=2",
+            "cuda_gate_mm_r4_c64_bf16_64_k",
+        ),
+        (
+            37,
+            256,
+            128,
+            0,
+            0,
+            false,
+            "gate_mm:profile=2",
+            "cuda_gate_mm_r4_c64_f32_128_k",
+        ),
+    ] {
+        run_case(
+            rows,
+            width,
+            rank,
+            slots,
+            q,
+            w_bf16,
+            &[profile, "gate_mm:min_rows=32"],
+            want_entry,
         );
     }
 }

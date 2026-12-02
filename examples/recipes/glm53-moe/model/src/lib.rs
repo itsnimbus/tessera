@@ -186,11 +186,31 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let ibs = hidden / 128;
     let prefill_rows = r.knob(NAME, "prefill").unwrap_or(32);
     let prefill = rows > prefill_rows;
-    let use_fc2_pf = !prefill && r.knob(NAME, "ns2").is_none();
+    let use_fc2_pf = !prefill
+        && r.knob(NAME, "use_fc2_pf")
+            .map(|v| v != 0)
+            .unwrap_or(r.knob(NAME, "ns2").is_none());
+    let fc1_chunk = match r.knob(NAME, "fc1_chunk") {
+        Some(v) if matches!(v, 1 | 2 | 4 | 8) => Some(v),
+        Some(_) => return None,
+        None => None,
+    };
+    let pf2_wtile_bufs = match r.knob(NAME, "pf2_wtile_bufs") {
+        Some(v) if matches!(v, 1 | 2) => Some(v),
+        Some(_) => return None,
+        None => None,
+    };
+    let pf2_k4_bbufs = match r.knob(NAME, "pf2_k4_bbufs") {
+        Some(v) if matches!(v, 1 | 2) => Some(v),
+        Some(_) => return None,
+        None => None,
+    };
+    let inline_max_rows = r.knob(NAME, "inline_max_rows").unwrap_or(64);
+    let inline_max_chunks = r.knob(NAME, "inline_max_chunks").unwrap_or(4);
     let inline_turn = prefill
         && r.knob(NAME, "inline_turn")
             .map(|v| v != 0)
-            .unwrap_or(rows <= 64 && chunks <= 4);
+            .unwrap_or(rows <= inline_max_rows && chunks <= inline_max_chunks);
     let slot_cap = match r.knob(NAME, "slot_cap") {
         Some(v) => {
             let valid = if prefill {
@@ -216,11 +236,13 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         }
     };
     let z_chunks = if prefill || use_fc2_pf { 0 } else { chunks };
+    let fc1_tiny_goal = r.knob(NAME, "fc1_tiny_goal").unwrap_or(64);
+    let fc2_tiny_goal = r.knob(NAME, "fc2_tiny_goal").unwrap_or(64);
     let ks1_want = r.knob(NAME, "ks1").unwrap_or_else(|| {
         if rows == 1 {
             8
         } else if rows <= 4 {
-            64usize.div_ceil(chunks * 2).max(4)
+            fc1_tiny_goal.div_ceil(chunks * 2).max(4)
         } else if rows >= 24 {
             2
         } else {
@@ -229,9 +251,9 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     });
     let ns2_want = r.knob(NAME, "ns2").unwrap_or_else(|| {
         if rows == 1 {
-            64usize.div_ceil(chunks).max(8)
+            fc2_tiny_goal.div_ceil(chunks).max(8)
         } else if rows <= 4 {
-            64usize.div_ceil(chunks).clamp(3, 16)
+            fc2_tiny_goal.div_ceil(chunks).clamp(3, 16)
         } else {
             32usize.div_ceil(chunks).clamp(3, 8)
         }
@@ -248,9 +270,11 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     let total_slots = n_sh + max_routed;
     let max_col = rows.min(8);
     let pf64_rows = r.knob(NAME, "route_pf64_rows").unwrap_or(512);
-    let use_gemv = rows <= 6 && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0;
+    let gemv_rows = r.knob(NAME, "route_gemv_rows").unwrap_or(6).min(8);
+    let tc_max_rows = r.knob(NAME, "route_tc_max_rows").unwrap_or(64).min(64);
+    let use_gemv = rows <= gemv_rows && bf16 == 1 && experts % 2 == 0 && hidden % 8 == 0;
     let use_tc_bf16 = !use_gemv
-        && rows <= 64
+        && rows <= tc_max_rows
         && bf16 == 1
         && count <= 256
         && experts % 32 == 0
@@ -262,7 +286,20 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     } else {
         ROUTE
     };
-    let tc_rm = if rows > 32 { 64 } else { 32 };
+    let tc_rm = match r.knob(NAME, "route_tc_rm") {
+        Some(v) if matches!(v, 32 | 64) => v,
+        Some(_) => return None,
+        None => {
+            if rows > 32 {
+                64
+            } else {
+                32
+            }
+        }
+    };
+    let route_tc_goal = r.knob(NAME, "route_tc_goal").unwrap_or(144);
+    let route_pf_goal = r.knob(NAME, "route_pf_goal").unwrap_or(192);
+    let route_goal = r.knob(NAME, "route_goal").unwrap_or(128);
     let (route_x, route_y, rks) = if use_gemv {
         (experts / 2, 1, 1)
     } else if use_tc_bf16 {
@@ -270,7 +307,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         let rtiles = rows.div_ceil(tc_rm);
         let want = r
             .knob(NAME, "rks")
-            .unwrap_or_else(|| 144usize.div_ceil(nb * rtiles).clamp(1, 12));
+            .unwrap_or_else(|| route_tc_goal.div_ceil(nb * rtiles).clamp(1, 12));
         let rks = split_dim(hidden / 64, want);
         (nb * rks, rtiles, rks)
     } else if rows >= 64 && bf16 == 1 && experts == 256 && hidden % 64 == 0 {
@@ -281,7 +318,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         let rtiles = rows.div_ceil(rm);
         let want = r
             .knob(NAME, "rks")
-            .unwrap_or_else(|| 192usize.div_ceil(nb * rtiles).clamp(1, 8));
+            .unwrap_or_else(|| route_pf_goal.div_ceil(nb * rtiles).clamp(1, 8));
         let rks = split_dim(hidden / 32, want);
         (nb * rks, rtiles, rks)
     } else if rows > 1 && experts % 16 == 0 && hidden % 256 == 0 {
@@ -289,7 +326,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         let rtiles = rows.div_ceil(16);
         let want = r
             .knob(NAME, "rks")
-            .unwrap_or_else(|| 128usize.div_ceil(nb * rtiles).max(1));
+            .unwrap_or_else(|| route_goal.div_ceil(nb * rtiles).max(1));
         let rks = split_dim(hidden / 256, want);
         (nb * rks, rtiles, rks)
     } else {
@@ -328,12 +365,20 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         r.knob(NAME, "route_min_blocks")
             .map(|v| ("ROUTE_MIN_BLOCKS", v)),
     );
+    if route_kernel == ROUTE && r.knob(NAME, "route_gemv_rows").is_some() {
+        route_defs.push(("ROUTE_GEMV_MAX_ROWS".into(), format!("{gemv_rows}u")));
+    }
     if route_kernel == ROUTE_GEMV
         && let Some(v) = r.knob(NAME, "route_min_blocks")
     {
         route_defs.push(("ROUTE_GEMV_MIN_BLOCKS".into(), v.to_string()));
     }
-    let split_pick = use_tc_bf16 && rows >= 12 && experts == 256 && picks == PICKS;
+    let split_pick = use_tc_bf16
+        && experts == 256
+        && picks == PICKS
+        && r.knob(NAME, "route_split_pick")
+            .map(|v| v != 0)
+            .unwrap_or(rows >= 12);
     if route_kernel == ROUTE_TC_BF16 {
         if tc_rm == 64 {
             route_defs.push(("ROUTE_TC_BF16_RM".into(), "64u".into()));
@@ -368,7 +413,10 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             &[rows, experts, picks, first, count, rks],
             (rows.div_ceil(8), 1),
             rows * experts * rks,
-            defs_with(None),
+            defs_with(
+                r.knob(NAME, "pick_min_blocks")
+                    .map(|v| ("ROUTE_PICK_MIN_BLOCKS", v)),
+            ),
         ));
     }
     let plan = Place::Draft {
@@ -395,6 +443,12 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             r.knob(NAME, "pf2_min_blocks")
                 .map(|v| ("FC2_PF_MIN_BLOCKS", v)),
         );
+        if let Some(bufs) = pf2_wtile_bufs {
+            defs.push(("PF2_WTILE_BUFS_DEF".into(), format!("{bufs}u")));
+        }
+        if let Some(bbufs) = pf2_k4_bbufs {
+            defs.push(("PF2_K4_BBUFS_DEF".into(), format!("{bbufs}u")));
+        }
         if slot_cap <= 8 {
             defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
         } else if slot_cap <= 32 {
@@ -510,6 +564,14 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 .concat(),
         );
         let gpart = Place::Draft { draft: steps.len() };
+        let mut fc1_defs = fc_defs(
+            codes1,
+            r.knob(NAME, "fc1_min_blocks")
+                .map(|v| ("FC1_MIN_BLOCKS", v)),
+        );
+        if let Some(chunk) = fc1_chunk {
+            fc1_defs.push(("FC1_CHUNK".into(), format!("{chunk}u")));
+        }
         steps.push(grid_offer(
             FC1,
             r1,
@@ -517,11 +579,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             &c1,
             (chunks * 2 * ks1, total_slots),
             total_slots * 2 * hidden * ffn,
-            fc_defs(
-                codes1,
-                r.knob(NAME, "fc1_min_blocks")
-                    .map(|v| ("FC1_MIN_BLOCKS", v)),
-            ),
+            fc1_defs,
         ));
         if use_fc2_pf {
             let act_out = Place::Draft { draft: steps.len() };
@@ -531,7 +589,10 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             let mut r_pack = vec![plan, gpart];
             r_pack.extend([gate_sv, up_sv, down_su].map(|f| f.read()));
             r_pack.extend([shared_gate.part(2), shared_up.part(2), shared_down.part(1)]);
-            let mut pack_defs = defs_with(None);
+            let mut pack_defs = defs_with(
+                r.knob(NAME, "pack_min_blocks")
+                    .map(|v| ("PACK_MIN_BLOCKS", v)),
+            );
             pack_defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
             steps.extend([
                 grid_offer(
@@ -568,11 +629,20 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             z
         }
     };
+    let finish_threads = if z_chunks == 0 { 256 } else { (picks + 1) * 32 };
     let finish_shape = if z_chunks == 0 {
-        Shape::grid(hidden / 128, rows.div_ceil(8), 256)
+        Shape::grid(hidden / 128, rows.div_ceil(8), finish_threads)
     } else {
-        Shape::grid(hidden / 128, rows, (picks + 1) * 32)
+        Shape::grid(hidden / 128, rows, finish_threads)
     };
+    let finish_min = r.knob(NAME, "finish_min_blocks");
+    if finish_min == Some(0) {
+        return None;
+    }
+    let mut finish_defs = defs_with(finish_min.map(|v| ("FINISH_MIN_BLOCKS", v)));
+    if finish_min.is_some() {
+        finish_defs.push(("FINISH_MAX_THREADS".into(), finish_threads.to_string()));
+    }
     steps.push(Offer {
         kernel: FINISH,
         reads: vec![
@@ -586,10 +656,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         counts: fixed(&[rows, hidden, ffn, picks, wide, z_chunks]),
         shape: finish_shape,
         work: len as f64,
-        defines: defs_with(
-            r.knob(NAME, "finish_min_blocks")
-                .map(|v| ("FINISH_MIN_BLOCKS", v)),
-        ),
+        defines: finish_defs,
         ..Offer::default()
     });
     Some(steps)
@@ -628,12 +695,29 @@ tessera_guest::exports! {
         (NAME, "ns2", 1, 48),
         (NAME, "rks", 1, 32),
         (NAME, "route_pf64_rows", 64, 2048),
+        (NAME, "route_gemv_rows", 0, 8),
+        (NAME, "route_tc_max_rows", 0, 64),
+        (NAME, "route_tc_rm", 32, 64),
+        (NAME, "route_split_pick", 0, 1),
+        (NAME, "route_tc_goal", 1, 512),
+        (NAME, "route_pf_goal", 1, 512),
+        (NAME, "route_goal", 1, 512),
+        (NAME, "fc1_tiny_goal", 1, 512),
+        (NAME, "fc2_tiny_goal", 1, 512),
         (NAME, "max_rows", 1, 2048),
         (NAME, "max_slots", 1, 2048),
         (NAME, "use_mx8", 0, 1),
+        (NAME, "use_fc2_pf", 0, 1),
+        (NAME, "fc1_chunk", 1, 8),
+        (NAME, "pf2_wtile_bufs", 1, 2),
+        (NAME, "pf2_k4_bbufs", 1, 2),
         (NAME, "inline_turn", 0, 1),
+        (NAME, "inline_max_rows", 0, 2048),
+        (NAME, "inline_max_chunks", 0, 64),
         (NAME, "route_min_blocks", 1, 16),
+        (NAME, "pick_min_blocks", 1, 16),
         (NAME, "fc1_min_blocks", 1, 16),
+        (NAME, "pack_min_blocks", 1, 16),
         (NAME, "fc2_min_blocks", 1, 16),
         (NAME, "turn_min_blocks", 1, 16),
         (NAME, "pf1_min_blocks", 1, 16),

@@ -825,6 +825,27 @@ impl Started {
     }
 }
 
+crate::endpoint!("POST", "/v1/responses", "tessera:response_requests_total", "Requests to /v1/responses." => |ctx| create(ctx.slot, ctx.responses.clone(), ctx.request));
+crate::endpoint!(prefix "/v1/responses/" => |ctx| route_stored(&**ctx.responses, &ctx.request.method, &ctx.request.path));
+
+/// Routes stored `/v1/responses/{id}` read and delete requests.
+fn route_stored(store: &dyn ResponseStore, method: &str, path: &str) -> Option<Response> {
+    type Handler = fn(&dyn ResponseStore, &str) -> Response;
+    let rest = path.strip_prefix("/v1/responses/")?;
+    let (raw, run): (&str, Handler) = match method {
+        "GET" => rest
+            .strip_suffix("/input_items")
+            .map_or((rest, get), |r| (r, input_items)),
+        "DELETE" => (rest, delete),
+        _ => return None,
+    };
+    let id = crate::decode_id(raw);
+    if id.is_empty() || raw.contains('/') {
+        return Some(refuse(404, "no such route", None).into());
+    }
+    Some(run(store, &id))
+}
+
 /// Handles `POST /v1/responses`.
 pub(crate) fn create(slot: &Slot, store: Arc<dyn ResponseStore>, request: &Request) -> Response {
     let started = with_model(slot, |m| start(m, store, &request.body, ask(m, request)?));
@@ -834,51 +855,47 @@ pub(crate) fn create(slot: &Slot, store: Arc<dyn ResponseStore>, request: &Reque
     }
 }
 
-/// Handles `GET /v1/responses/{id}`.
-pub(crate) fn get(store: &dyn ResponseStore, id: &str) -> Response {
-    match store.get(id) {
-        Ok(Some(rec)) => Response::json(200, &rec.response),
+fn stored<T>(
+    id: &str,
+    got: Result<Option<T>, StoreError>,
+    ok: impl FnOnce(T) -> Response,
+) -> Response {
+    match got {
+        Ok(Some(v)) => ok(v),
         Ok(None) => refuse(404, format!("Response with id `{id}` not found."), None).into(),
         Err(e) => refuse(500, format!("store error: {e}"), None).into(),
     }
+}
+
+/// Handles `GET /v1/responses/{id}`.
+pub(crate) fn get(store: &dyn ResponseStore, id: &str) -> Response {
+    stored(id, store.get(id), |rec| Response::json(200, &rec.response))
 }
 
 /// Handles `DELETE /v1/responses/{id}`.
 pub(crate) fn delete(store: &dyn ResponseStore, id: &str) -> Response {
-    match store.delete(id) {
-        Ok(true) => Response::json(
+    let found = store.delete(id).map(|b| b.then_some(()));
+    stored(id, found, |()| {
+        Response::json(
             200,
             &json!({"id": id, "object": "response.deleted", "deleted": true}),
-        ),
-        Ok(false) => refuse(404, format!("Response with id `{id}` not found."), None).into(),
-        Err(e) => refuse(500, format!("store error: {e}"), None).into(),
-    }
+        )
+    })
 }
 
 /// Handles `GET /v1/responses/{id}/input_items`.
 pub(crate) fn input_items(store: &dyn ResponseStore, id: &str) -> Response {
-    match store.get(id) {
-        Ok(Some(rec)) => {
-            let first_id = rec
-                .input_items
-                .first()
-                .and_then(|v| v.get("id"))
-                .and_then(Value::as_str);
-            let last_id = rec
-                .input_items
-                .last()
-                .and_then(|v| v.get("id"))
-                .and_then(Value::as_str);
-            let body = json!({
-                "object": "list",
-                "data": rec.input_items,
-                "first_id": first_id,
-                "last_id": last_id,
-                "has_more": false,
-            });
-            Response::json(200, &body)
-        }
-        Ok(None) => refuse(404, format!("Response with id `{id}` not found."), None).into(),
-        Err(e) => refuse(500, format!("store error: {e}"), None).into(),
+    fn item_id(v: Option<&Value>) -> Option<&str> {
+        v.and_then(|v| v.get("id")).and_then(Value::as_str)
     }
+    stored(id, store.get(id), |rec| {
+        let body = json!({
+            "object": "list",
+            "data": rec.input_items,
+            "first_id": item_id(rec.input_items.first()),
+            "last_id": item_id(rec.input_items.last()),
+            "has_more": false,
+        });
+        Response::json(200, &body)
+    })
 }

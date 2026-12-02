@@ -3,23 +3,25 @@
 mod experts;
 mod format;
 mod pack;
+mod qheal;
+#[cfg(test)]
+mod qheal_test;
 mod shard;
 
 use crate::file::{Error, File};
-use crate::offer::{Offer, Slice, Stored, narrow};
-pub use format::codes;
-use format::{
-    BF16, FP8_BLOCK, FP8_ROW, FP32, ROWS, TRELLIS, block_form, blocks, bounds, coded, codes_packed,
-    halves, matrix, plain, record, rows, span, turned,
-};
-use pack::{fp8_row_bf16, open_local};
+use crate::offer::{Offer, Slice, Stored};
+#[cfg(test)]
+pub(crate) use format::Xxh64;
+use format::{BF16, FP32, ROWS, block_form, coded, codes, halves, matrix, packed_dense, record};
+use pack::open_local;
+use qheal::{QHeal, View};
 use shard::{Dense, Groups, Shard, layer_prefix, past};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tessera_engine::trellis::Codebook;
 pub use tessera_engine::trellis::rotated;
-use tessera_engine::{F16, trellis};
+use tessera_engine::{F16, Reads, trellis};
 
 /// How a release lays out its dense shards.
 enum Layout {
@@ -47,6 +49,10 @@ pub struct Release {
     layout: Layout,
     /// Fallback trellis width for routed experts without a manifest.
     width: u32,
+    /// Disk read mode for local shard files.
+    reads: Reads,
+    /// Optional qheal tensor overrides from a safetensors manifest.
+    qheal: Option<QHeal>,
 }
 
 /// The `dense/` layout's vocabulary file. Its presence marks the layout.
@@ -67,7 +73,12 @@ pub fn is_release(dir: &Path) -> bool {
 
 /// Opens an exlr8 release, picking `name` or its sole manifest.
 pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
-    let release = Release::open(dir);
+    open_with(dir, name, tessera_frontend_settings::current_reads())
+}
+
+/// As `open_manifest`, using `reads` for local shard reads.
+pub fn open_with(dir: &Path, name: Option<&str>, reads: Reads) -> Result<Release, Error> {
+    let release = Release::open_with(dir, reads);
     let all = release.manifests();
     let picked = match (name, all.as_slice()) {
         (Some(name), _) => name.to_string(),
@@ -85,7 +96,12 @@ pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
 
 impl Release {
     pub fn open(dir: &Path) -> Self {
-        Self::new(Where::Dir(dir.to_path_buf()))
+        Self::open_with(dir, tessera_frontend_settings::current_reads())
+    }
+
+    /// Opens `dir` using `reads` for local shard reads.
+    pub fn open_with(dir: &Path, reads: Reads) -> Self {
+        Self::new(Where::Dir(dir.to_path_buf()), reads)
     }
 
     /// Streams `owner/name` on Hugging Face at `revision`.
@@ -100,16 +116,18 @@ impl Release {
         if !url.ends_with('/') {
             url.push('/');
         }
-        Self::new(Where::Url(url))
+        Self::new(Where::Url(url), Reads::Cached)
     }
 
-    fn new(at: Where) -> Self {
+    fn new(at: Where, reads: Reads) -> Self {
         let mut release = Self {
             at,
             files: Mutex::new(HashMap::new()),
             slices: Mutex::new(None),
             layout: Layout::Groups(Groups::fallback()),
             width: 3,
+            reads,
+            qheal: None,
         };
         release.layout = release.detect_layout();
         release
@@ -173,10 +191,10 @@ impl Release {
         ];
         let (hf, full_names) = self.with(VOCAB, |f| {
             let hf = f.meta("hf_names").map(String::from);
-            let full = f
-                .slices()
-                .iter()
-                .any(|s| s.name.starts_with("model.") || s.name == "lm_head.weight");
+            let full = f.slices().iter().any(|s| {
+                s.name.starts_with("model.")
+                    || matches!(s.name.as_str(), "lm_head.weight" | "tok_embeddings.weight")
+            });
             Ok((hf, full))
         })?;
         let vocab = match hf {
@@ -233,79 +251,47 @@ impl Release {
 
     /// The manifests a local release holds, by name.
     pub fn manifests(&self) -> Vec<String> {
-        let Where::Dir(dir) = &self.at else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir.join("manifests"))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(n) = name
-                .strip_prefix("exlr8-manifest-")
-                .and_then(|n| n.strip_suffix(".json"))
-            {
-                out.push(n.to_string());
-            }
+        match &self.at {
+            Where::Dir(dir) => qheal::list_manifests(dir),
+            Where::Url(_) => Vec::new(),
         }
-        out.sort();
-        out
     }
 
     /// Matrices and experts at the widths manifest `name` picks.
     pub fn manifest(mut self, name: &str) -> Result<Self, Error> {
-        let rel = format!("manifests/exlr8-manifest-{name}.json");
-        let (source, text) = match &self.at {
-            Where::Dir(dir) => {
-                let path = dir.join(&rel);
-                (path.display().to_string(), std::fs::read_to_string(&path)?)
-            }
-            Where::Url(base) => {
-                let url = format!("{base}{rel}");
-                let resp = ureq::get(&url)
-                    .call()
-                    .map_err(|e| Error::Net(format!("{url}: {e}")))?;
-                let text = resp
-                    .into_string()
-                    .map_err(|e| Error::Net(format!("{url}: {e}")))?;
-                (url, text)
-            }
+        let opened = match &self.at {
+            Where::Dir(dir) => qheal::open_dir(dir, name, self.reads)?,
+            Where::Url(base) => qheal::open_url(base, name)?,
         };
-        let bad = |why: String| Error::DType(format!("{source}: {why}"));
-        let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
-        let needs = m["requires"]["trellis"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for need in needs {
-            let need = need.as_str().unwrap_or_default();
-            let known = need.split_once(' ').is_some_and(|(width, book)| {
-                let k = width.strip_prefix('k').and_then(|k| k.parse().ok());
-                let found = k.zip(Codebook::named(book));
-                found.is_some_and(|(k, book)| trellis::form_for(k, book).is_some())
-            });
-            if !known {
-                return Err(bad(format!("needs trellis {need}: this engine lacks it")));
-            }
-        }
+        let (source, m, safe) = qheal::decode_opened(opened)?;
         let dense = self
             .dense_mut()
-            .ok_or_else(|| bad("no dense/ files".into()))?;
-        dense.widths.clear();
-        dense.experts.clear();
-        let layers = m["dense"].as_object().cloned().unwrap_or_default();
-        for (layer, matrices) in layers {
-            let layer: usize = layer.parse().map_err(|_| bad(format!("layer {layer}")))?;
-            for (matrix, k) in matrices.as_object().cloned().unwrap_or_default() {
-                let k = k
-                    .as_u64()
-                    .ok_or_else(|| bad(format!("{layer}.{matrix} width")))?;
-                dense.widths.insert((layer, matrix), k as u32);
+            .ok_or_else(|| Error::DType(format!("{source}: no dense/ files")))?;
+        qheal::apply_meta(&m, &source, dense)?;
+        self.qheal = None;
+        if let Some(file) = safe {
+            let local = matches!(self.at, Where::Dir(_));
+            let built = {
+                let dense = self.dense_mut().expect("dense layout");
+                let built = QHeal::build(file, &source, dense, local)?;
+                for extra in &built.extras {
+                    if !dense.extras.contains(extra) {
+                        dense.extras.push(extra.clone());
+                    }
+                }
+                dense.extras.sort();
+                built
+            };
+            let names: Vec<&str> = built.targets.iter().map(|(s, _)| s.as_str()).collect();
+            self.open_names(&names);
+            let dense = self.dense().expect("dense layout");
+            for (shard, kind) in built.targets {
+                self.with(&shard, |base| {
+                    built.qheal.check_shard(&shard, base, kind, dense)
+                })?;
             }
+            self.qheal = Some(built.qheal);
         }
-        dense.experts.parse(&m["layers"]).map_err(bad)?;
         *self.slices.lock().expect("exlr8 slices") = None;
         Ok(self)
     }
@@ -317,30 +303,48 @@ impl Release {
         self
     }
 
-    /// Trellis width for one layer's expert projection.
+    /// Half-bit trellis width (`2*k`) for one layer's expert projection.
     fn expert_width(&self, layer: usize, shared: bool, proj: experts::Proj) -> u32 {
+        let fallback = self.width * 2;
         match self.dense() {
-            Some(d) => d.experts.get(layer, shared, proj, self.width),
-            None if shared => experts::shared_width(self.width),
-            None => self.width,
+            Some(d) => d.experts.get(layer, shared, proj, fallback),
+            None if shared => experts::shared_width(fallback),
+            None => fallback,
         }
     }
 
-    /// Each routed expert's width, where a projection mixes them.
+    /// Each routed expert's half-bit width, where a projection mixes them.
     fn expert_mix(&self, layer: usize, proj: experts::Proj) -> Option<&[u32]> {
         self.dense()?.experts.mixed(layer, proj)
+    }
+
+    /// Projections present in `layer`'s expert index.
+    fn expert_projs(&self, layer: usize) -> &'static [experts::Proj] {
+        let index = experts::index_file(layer);
+        match self.with(&index, |f| Ok(experts::has_gate(f))) {
+            Ok(false) => &experts::Proj::NO_GATE,
+            _ => &experts::Proj::ALL,
+        }
+    }
+
+    fn probe_widths(&self, layer: usize) -> (u32, u32) {
+        let p = self.expert_projs(layer)[0];
+        (
+            self.expert_width(layer, false, p),
+            self.expert_width(layer, true, p),
+        )
     }
 
     /// Trellis forms for one routed layer's projections.
     fn expert_forms(&self, layer: usize) -> Result<experts::Forms, String> {
         let index = experts::index_file(layer);
-        let mut routed = Vec::with_capacity(3);
-        let mut shared = Vec::with_capacity(3);
-        for p in experts::Proj::ALL {
+        let projs = self.expert_projs(layer);
+        let (mut routed, mut shared, mut shared_n) = ([None; 3], [None; 3], 0usize);
+        for &p in projs {
             let kr = self.expert_width(layer, false, p);
             let ks = self.expert_width(layer, true, p);
-            let book = |k: u32| -> Result<Codebook, String> {
-                let file = experts::codes_file(layer, k);
+            let book = |k2: u32| -> Result<Codebook, String> {
+                let file = experts::codes_file(layer, k2);
                 if !self.exists(&file) {
                     return Err(format!(
                         "layer {layer}: {index}.safetensors has no {file}.safetensors"
@@ -349,52 +353,100 @@ impl Release {
                 let book = self
                     .with(&file, |f| experts::codebook(f, false, p))
                     .map_err(|e| format!("layer {layer}: {file}.safetensors: {e}"))?;
-                trellis::form_for(k, book)
+                let tag = experts::width_tag(k2);
+                trellis::form_for_half(k2, book)
                     .map(|_| book)
-                    .ok_or_else(|| format!("layer {layer}: {file}.safetensors lacks k{k} {book:?}"))
+                    .ok_or_else(|| {
+                        format!("layer {layer}: {file}.safetensors lacks {tag} {book:?}")
+                    })
             };
             let rbook = book(kr)?;
-            routed.push(match self.expert_mix(layer, p) {
+            routed[p as usize] = Some(match self.expert_mix(layer, p) {
                 // Every width's file must use one codebook.
                 Some(each) => {
-                    for k in experts::distinct(each) {
-                        if book(k)? != rbook {
+                    for k2 in experts::distinct(each) {
+                        if !k2.is_multiple_of(2) {
+                            let tag = experts::width_tag(k2);
+                            return Err(format!(
+                                "layer {layer}: mixed {} {tag} unsupported",
+                                p.name()
+                            ));
+                        }
+                        if book(k2)? != rbook {
                             return Err(format!("layer {layer}: mixed {} codebooks", p.name()));
                         }
                     }
                     trellis::mixed_for(rbook)
                         .ok_or_else(|| format!("layer {layer}: mixed {rbook:?} unsupported"))?
                 }
-                None => trellis::form_for(kr, rbook)
-                    .ok_or_else(|| format!("layer {layer}: k{kr} {rbook:?} unsupported"))?,
+                None => trellis::form_for_half(kr, rbook).ok_or_else(|| {
+                    let tag = experts::width_tag(kr);
+                    format!("layer {layer}: {tag} {rbook:?} unsupported")
+                })?,
             });
             let sform = self
                 .with(&experts::codes_file(layer, ks), |f| {
                     experts::codebook(f, true, p)
                 })
                 .ok()
-                .and_then(|book| trellis::turned_for(ks, book));
+                .and_then(|book| trellis::turned_for_half(ks, book));
             if let Some(f) = sform {
-                shared.push(f);
+                shared[p as usize] = Some(f);
+                shared_n += 1;
             }
         }
         Ok(experts::Forms {
-            routed: routed
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("three projections")),
-            shared: shared.try_into().ok(),
+            routed,
+            shared: (shared_n == projs.len()).then_some(shared),
         })
+    }
+
+    /// Verifies unmodified base expert checksums when qheal targets them.
+    fn check_expert(
+        &self,
+        layer: usize,
+        shared: bool,
+        proj: experts::Proj,
+        width: u32,
+        mix: Option<&[u32]>,
+    ) -> Result<(), Error> {
+        let Some(qheal) = &self.qheal else {
+            return Ok(());
+        };
+        let widths = match mix {
+            Some(each) => experts::distinct(each),
+            None => vec![width],
+        };
+        let index = experts::index_file(layer);
+        for k in widths {
+            let spec = experts::Spec {
+                layer,
+                shared,
+                k,
+                proj,
+            };
+            if !qheal.needs_expert(spec) {
+                continue;
+            }
+            let codes = experts::codes_file(layer, k);
+            self.with(&index, |idx| {
+                self.with(&codes, |c| qheal.check_expert(spec, mix, idx, c))
+            })?;
+        }
+        Ok(())
     }
 
     /// Packed expert codes, optionally sliced along axes.
     fn expert_codes(&self, layer: usize, local: &str, cut: experts::Cut) -> Result<Vec<u8>, Error> {
         let (shared, proj) = experts::target(local).ok_or_else(|| Error::Missing(local.into()))?;
         let width = self.expert_width(layer, shared, proj);
-        let gate_k = self.expert_width(layer, false, experts::Proj::Gate);
+        let (probe_k, shared_k) = self.probe_widths(layer);
         let sizes = self.with(&experts::index_file(layer), |f| {
-            experts::sizes(f, gate_k).ok_or_else(|| Error::Missing(local.into()))
+            experts::sizes(f, probe_k, shared_k).ok_or_else(|| Error::Missing(local.into()))
         })?;
-        if let Some(each) = self.expert_mix(layer, proj).filter(|_| !shared) {
+        let mix = self.expert_mix(layer, proj).filter(|_| !shared);
+        self.check_expert(layer, shared, proj, width, mix)?;
+        if let Some(each) = mix {
             let mut set = experts::Mixed::new(local, sizes, each, cut)?;
             for k in experts::distinct(each) {
                 self.with(&experts::codes_file(layer, k), |f| set.fill(f, k))?;
@@ -410,7 +462,7 @@ impl Release {
             let index = experts::index_file(layer);
             for end in ["suh", "svh"] {
                 let name = format!("{stem}.{end}");
-                let v = self.with(&index, |f| experts::floats(f, &name, width))?;
+                let v = self.view(&index, |f| experts::floats(f, &name, width))?;
                 bytes.extend(v.iter().flat_map(|x| F16::from(*x).0.to_le_bytes()));
             }
         }
@@ -452,7 +504,7 @@ impl Release {
             None => {
                 let name = format!("{file}.safetensors");
                 let fresh = Arc::new(match &self.at {
-                    Where::Dir(dir) => File::open(&dir.join(name))?,
+                    Where::Dir(dir) => File::open_with(&dir.join(name), self.reads)?,
                     Where::Url(base) => File::remote(&format!("{base}{name}"))?,
                 });
                 let mut files = self.files.lock().expect("exlr8 files");
@@ -460,6 +512,14 @@ impl Release {
             }
         };
         read(&f)
+    }
+
+    fn view<T>(
+        &self,
+        file: &str,
+        read: impl FnOnce(View<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.with(file, |f| read(View::with(f, self.qheal.as_ref(), file)))
     }
 
     /// Whether release file `file` opens.
@@ -471,19 +531,22 @@ impl Release {
     pub fn raw_location(&self, name: &str) -> Result<Option<RawSpan>, Error> {
         let (file, local) = self.place(name);
         let matrix = local.strip_suffix(".weight").unwrap_or(&local).to_string();
-        let opened = self.with(&file, |f| {
-            let find = |tensor: &str| {
-                let (path, offset, _) = f.location(tensor)?;
-                let dtype = f.dtype(tensor)?;
-                let shape = f.shape(tensor)?;
-                Some(RawSpan {
+        let opened = self.view(&file, |f| {
+            let find = |tensor: &str| -> Result<Option<RawSpan>, Error> {
+                let Some((path, offset, _)) = f.location(tensor)? else {
+                    return Ok(None);
+                };
+                let (Some(dtype), Some(shape)) = (f.dtype(tensor), f.shape(tensor)) else {
+                    return Ok(None);
+                };
+                Ok(Some(RawSpan {
                     path: path.to_path_buf(),
                     offset,
                     dtype: dtype.to_string(),
                     shape: shape.to_vec(),
-                })
+                }))
             };
-            if let Some(found) = find(&local) {
+            if let Some(found) = find(&local)? {
                 return Ok(Some(found));
             }
             if let Ok(r) = record(f, &matrix) {
@@ -493,7 +556,7 @@ impl Release {
                     _ => None,
                 };
                 if let Some(ext) = suffix
-                    && let Some(found) = find(&format!("{matrix}.{ext}"))
+                    && let Some(found) = find(&format!("{matrix}.{ext}"))?
                 {
                     return Ok(Some(found));
                 }
@@ -517,54 +580,7 @@ impl Release {
             return self.expert_codes(layer, local, cut);
         }
         let (file, local) = self.place(name);
-        let matrix = local
-            .strip_suffix(".codes")
-            .or(local.strip_suffix(".weight"));
-        let matrix = matrix.unwrap_or(&local).to_string();
-        let whole = local.ends_with(".weight");
-        self.with(&file, |f| match record(f, &matrix) {
-            Ok(r) if block_form(r.format).is_some() => {
-                blocks(f, &matrix, &r, range.unwrap_or((0, r.out)))
-            }
-            Ok(r) if r.format == BF16 => {
-                let tensor = format!("{matrix}.bf16");
-                match range {
-                    Some((first, count)) => {
-                        let stride = 2 * r.inp as u64;
-                        f.bytes_at(&tensor, first as u64 * stride, Some(count as u64 * stride))
-                    }
-                    None => f.bytes(&tensor),
-                }
-            }
-            Ok(r) if r.format == ROWS => {
-                let mut all = rows(f, &matrix, &r, narrow)?;
-                let keep = bounds(all.len(), range, r.inp);
-                all.truncate(keep.end);
-                all.drain(..keep.start);
-                Ok(all.into_flattened())
-            }
-            Ok(r) if r.format == FP8_ROW => {
-                fp8_row_bf16(f, &matrix, r.out, r.inp, range.unwrap_or((0, r.out)))
-            }
-            Ok(r) if r.format == FP8_BLOCK => {
-                let floats = plain(f, &matrix, &r, r.format)?;
-                Ok(span(&floats, range, r.inp)
-                    .iter()
-                    .flat_map(narrow)
-                    .collect())
-            }
-            Ok(r) if r.format == TRELLIS && whole => turned(f, &matrix, range),
-            Ok(_) => codes_packed(f, &matrix, range),
-            Err(e) => {
-                if f.is_half(&local) {
-                    return match range {
-                        Some(r) => f.packed_rows(&local, r),
-                        None => f.bytes(&local),
-                    };
-                }
-                Err(e)
-            }
-        })
+        self.view(&file, |f| packed_dense(f, &local, range))
     }
 
     /// Tensor `name` as f32. `M.codes`, `M.suh`, `M.svh`: unrotated parts.
@@ -573,18 +589,21 @@ impl Release {
             let target = experts::target(local);
             let k = target
                 .map(|(shared, proj)| self.expert_width(layer, shared, proj))
-                .unwrap_or(self.width);
+                .unwrap_or(self.width * 2);
             let mix = target.and_then(|(shared, proj)| match shared {
                 true => None,
                 false => self.expert_mix(layer, proj),
             });
-            return self.with(&experts::index_file(layer), |f| match mix {
+            if let Some((shared, proj)) = target {
+                self.check_expert(layer, shared, proj, k, mix)?;
+            }
+            return self.view(&experts::index_file(layer), |f| match mix {
                 Some(each) => experts::mixed_floats(f, local, each),
                 None => experts::floats(f, local, k),
             });
         }
         let (file, local) = self.place(name);
-        self.with(&file, |f| {
+        self.view(&file, |f| {
             let (matrix_name, part) = match local.rsplit_once('.') {
                 Some((m, part)) if ["weight", "codes", "suh", "svh"].contains(&part) => (m, part),
                 _ => (local.as_str(), "weight"),
@@ -592,6 +611,7 @@ impl Release {
             if f.shape(&format!("{matrix_name}.record")).is_none() {
                 return f.floats(&local);
             }
+            f.verify_matrix(matrix_name)?;
             match part {
                 "codes" => codes(f, matrix_name),
                 "suh" | "svh" => halves(f, &format!("{matrix_name}.{part}")),
@@ -641,26 +661,31 @@ impl Release {
     }
 
     /// Opens unopened local shards in parallel.
-    fn open_shards(&self, shards: &[Shard]) {
+    fn open_names(&self, names: &[&str]) {
         let Where::Dir(dir) = &self.at else {
             return;
         };
         let missing: Vec<&str> = {
             let files = self.files.lock().expect("exlr8 files");
-            shards
+            names
                 .iter()
-                .map(|s| s.file.as_str())
+                .copied()
                 .filter(|f| !files.contains_key(*f))
                 .collect()
         };
         if missing.len() <= 1 {
             return;
         }
-        let opened = open_local(dir, &missing);
+        let opened = open_local(dir, &missing, self.reads);
         let mut files = self.files.lock().expect("exlr8 files");
         for (name, f) in opened {
             files.entry(name).or_insert(f);
         }
+    }
+
+    fn open_shards(&self, shards: &[Shard]) {
+        let names: Vec<&str> = shards.iter().map(|s| s.file.as_str()).collect();
+        self.open_names(&names);
     }
 
     /// Every shard, and how its names become HF names.
@@ -710,7 +735,8 @@ impl Release {
                 continue;
             };
             let name = |part: &str| shard.name(&format!("{matrix}.{part}"));
-            let r = record(f, stem);
+            let plain = View::plain(f);
+            let r = record(plain, stem);
             let rows = r.as_ref().is_ok_and(|r| r.format == ROWS);
             let side = |s: &str| f.shape(&format!("{stem}.{s}")).filter(|_| !rows);
             let (Some(suh), Some(svh)) = (side("suh"), side("svh")) else {
@@ -729,7 +755,7 @@ impl Release {
                 continue;
             };
             let (inp, outp) = (suh[0], svh[0]);
-            let Ok((tensor, book)) = coded(f, &format!("{stem}.trellis")) else {
+            let Ok((tensor, book)) = coded(plain, &format!("{stem}.trellis")) else {
                 continue;
             };
             let Some(entries) = f.shape(&tensor) else {
@@ -851,15 +877,23 @@ impl Release {
                     continue;
                 }
             };
-            let gate_k = self.expert_width(layer, false, experts::Proj::Gate);
+            let (probe_k, shared_k) = self.probe_widths(layer);
             let found = self
                 .with(&index, |f| {
-                    Ok(experts::offered(f, &dense.prefix, layer, gate_k, forms))
+                    Ok(experts::offered(
+                        f,
+                        &dense.prefix,
+                        layer,
+                        probe_k,
+                        shared_k,
+                        forms,
+                    ))
                 })
                 .unwrap_or_default();
             if found.is_empty() {
+                let tag = experts::width_tag(probe_k);
                 notes.push(format!(
-                    "layer {layer}: {index}.safetensors lacks k{gate_k} metadata"
+                    "layer {layer}: {index}.safetensors lacks {tag} metadata"
                 ));
             }
             out.extend(found);
@@ -871,6 +905,16 @@ impl Release {
 }
 
 impl Offer for Release {
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        let prefix = self.dense()?.prefix.as_str();
+        let (layer, local) = experts::split(name, prefix)?;
+        let (shared, proj) = experts::target(local)?;
+        (!shared && local.ends_with(".weight")).then(|| {
+            self.expert_mix(layer, proj)
+                .map(|w| w.iter().map(|k2| k2 / 2).collect())
+        })?
+    }
+
     fn slices(&self) -> Vec<Slice> {
         self.scan().0
     }
@@ -885,7 +929,7 @@ impl Offer for Release {
 
     fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
         let (file, local) = self.place(name);
-        self.with(&file, |f| f.i64s(&local))
+        self.view(&file, |f| f.i64s(&local))
     }
 
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {

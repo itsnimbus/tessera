@@ -130,6 +130,8 @@ fn side(size: Option<&str>, s: Sizes) -> Result<usize, Refusal> {
     }
 }
 
+crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
+
 pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| {
         let paint = m

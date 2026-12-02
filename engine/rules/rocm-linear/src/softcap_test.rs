@@ -20,7 +20,7 @@ fn softcap_node(g: &mut Graph, x: NodeId, cap: f32, ty: &TensorType) -> NodeId {
     row_stage(g, Stage::Scale(cap), vec![th], ty.clone())
 }
 
-fn inkling_moe_graph(dims: [u64; 4], gcap: f32, ucap: f32) -> Graph {
+pub(crate) fn inkling_moe_graph(dims: [u64; 4], gcap: f32, ucap: f32) -> Graph {
     let [_, top_k, hidden, ffn] = dims;
     let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
     let [row, tk, h_d, f_d] = [

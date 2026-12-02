@@ -6,10 +6,8 @@ mod route_test;
 
 pub use route::run as route;
 
-use crate::fetch::Fetch;
-use crate::machine::Machine;
-use crate::serve::Serve;
 use crate::source::{Origin, Source, Stop};
+pub(crate) use scattered_collect::declarative::{gather, scatter};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use tessera_engine::progress::Progress;
@@ -60,7 +58,7 @@ impl Entry {
     }
 }
 
-const fn entry<T: Task, O: Target<T>>(group: &'static str, stays: bool) -> Entry {
+pub(crate) const fn entry<T: Task, O: Target<T>>(group: &'static str, stays: bool) -> Entry {
     Entry {
         group,
         name: T::NAME,
@@ -78,17 +76,38 @@ const fn entry<T: Task, O: Target<T>>(group: &'static str, stays: bool) -> Entry
     }
 }
 
-/// Commands first, then tasks. The router keeps this order.
-pub static ENTRIES: [Entry; 8] = [
-    entry::<Serve, OnSource>("", true),
-    entry::<Fetch, OnSource>("", false),
-    entry::<Machine, OnMachine>("", false),
-    entry::<Ask, OnModel<false>>(TASK, false),
-    entry::<Chat, OnModel<true>>(TASK, false),
-    entry::<Image, OnModel<false>>(TASK, false),
-    entry::<Embed, OnModel<false>>(TASK, false),
-    entry::<Tag, OnTagger>(TASK, false),
-];
+gather! {
+    /// Every command and task entry registered in this CLI.
+    #[gather]
+    pub static ENTRIES: scattered_collect::ScatteredSlice<Entry>;
+}
+
+/// Registers a command or task entry.
+macro_rules! register {
+    ($task:ty, $target:ty, $group:expr, $stays:expr) => {
+        const _: () = {
+            $crate::task::scatter! {
+                #[scatter($crate::task::ENTRIES)]
+                static ENTRY: $crate::task::Entry =
+                    $crate::task::entry::<$task, $target>($group, $stays);
+            }
+        };
+    };
+}
+pub(crate) use register;
+
+register!(Ask, OnModel<false>, TASK, false);
+register!(Chat, OnModel<true>, TASK, false);
+register!(Embed, OnModel<false>, TASK, false);
+register!(Image, OnModel<false>, TASK, false);
+register!(Tag, OnTagger, TASK, false);
+
+/// Commands first, then tasks, in deterministic order.
+pub fn entries() -> Vec<&'static Entry> {
+    let mut out: Vec<&'static Entry> = ENTRIES.iter().collect();
+    out.sort_by_key(|e| (e.group, !e.stays, e.name));
+    out
+}
 
 /// The entry that `group` and `name` name.
 pub fn find(group: &str, name: &str) -> Option<&'static Entry> {
@@ -96,7 +115,7 @@ pub fn find(group: &str, name: &str) -> Option<&'static Entry> {
 }
 
 /// A task's run target, and how the CLI opens one.
-trait Target<T: Task> {
+pub(crate) trait Target<T: Task> {
     /// Whether it opens a recipe or model.
     const SOURCE: bool = true;
     /// Whether extra `flag` takes a value. `None` refuses the flag.
@@ -166,7 +185,7 @@ impl<T: Task + for<'a> Run<&'a mut Tagger>> Target<T> for OnTagger {
 }
 
 /// No model, for commands about this machine.
-struct OnMachine;
+pub(crate) struct OnMachine;
 
 impl<T: Task + Run<()>> Target<T> for OnMachine {
     const SOURCE: bool = false;
@@ -189,7 +208,7 @@ impl<T: Task + Run<()>> Target<T> for OnMachine {
 }
 
 /// The opened recipe or model, for commands.
-struct OnSource;
+pub(crate) struct OnSource;
 
 impl<T: Task + Run<Source>> Target<T> for OnSource {
     fn takes(flag: &str) -> Option<bool> {
@@ -247,7 +266,7 @@ pub fn describe(stop: &Stop) -> String {
 /// Every command and task: its usage and what it does.
 pub fn list() -> String {
     let mut out = String::from("commands and tasks:");
-    for e in &ENTRIES {
+    for e in entries() {
         let mut words = e.words();
         words.pop();
         words.push((e.usage)());

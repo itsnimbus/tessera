@@ -25,8 +25,8 @@ pub use cost::{ASKERS, Ask, Device, UNPROVEN};
 pub use error::{Size, Uncovered, Unsupported};
 pub use form::{Filed, Pins, Site, Weight};
 pub use recipe::{
-    Compute, Dtype, KNOBS, Knob, Knobs, Launching, Recipe, SITES, Scoped, Wires, find_knob,
-    knob_faults, knobs, labels, register_knob,
+    Compute, Dtype, KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, Launching, Recipe, SITES,
+    Scoped, Wires, find_knob, idle_knobs, knob_faults, knobs, labels, register_knob,
 };
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, rules};
 pub use schedule::{peak, schedule, schedule_waves};
@@ -37,7 +37,7 @@ pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
 pub use tessera_mem::{Buffer, DType, Tensor, View};
-pub use tessera_platform::{Limits, Platform};
+pub use tessera_platform::{Limits, LowerPlatform, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Zone, ZoneKind};
 pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, Launch, Loaded,
@@ -49,7 +49,7 @@ pub use tree::{
     RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack,
 };
 
-use tessera_graph::{DimName, Graph};
+use tessera_graph::{DimName, Graph, Size as DimSize};
 use tessera_steps::pack_shape;
 
 /// Selects kernels, orders them, then assigns buffers.
@@ -62,12 +62,39 @@ pub fn lower(
     lower_upto(g, entry, Wants::ALL, sizes, &[], device)
 }
 
-fn pack(picked: &Selected, device: &Device) -> Plan {
-    if Backend::named(&device.platform.backend) == Some(Backend::Metal) {
+fn plan_rows(g: &Graph, sizes: &[(DimName, u64)], upto: &[DimName]) -> Option<u64> {
+    match g
+        .dims
+        .iter()
+        .find(|d| d.name == DimName::Rows)
+        .map(|d| d.size)
+    {
+        None => Some(0),
+        Some(DimSize::Fixed(n)) => Some(n),
+        Some(_) if upto.contains(&DimName::Rows) => None,
+        Some(_) => Some(
+            sizes
+                .iter()
+                .find(|(d, _)| *d == DimName::Rows)
+                .map_or(0, |(_, n)| *n),
+        ),
+    }
+}
+
+fn pack(
+    g: &Graph,
+    picked: &Selected,
+    device: &Device,
+    sizes: &[(DimName, u64)],
+    upto: &[DimName],
+) -> Plan {
+    let mut plan = if Backend::named(&device.platform.backend) == Some(Backend::Metal) {
         assign_waves(picked, &schedule_waves(picked))
     } else {
         assign(picked, &schedule(picked))
-    }
+    };
+    plan.batch_rows = plan_rows(g, sizes, upto);
+    plan
 }
 
 /// The same, with `upto` dimensions read at launch.
@@ -80,7 +107,7 @@ pub(crate) fn lower_upto(
     device: &Device,
 ) -> Result<Plan, Error> {
     let picked = select::select_upto(g, entry, wants, sizes, upto, device)?;
-    Ok(pack(&picked, device))
+    Ok(pack(g, &picked, device, sizes, upto))
 }
 
 /// Lowers `entry` and returns a fast-path diagnostic report.
@@ -103,7 +130,7 @@ pub(crate) fn explain_upto(
     device: &Device,
 ) -> Result<(Plan, Report), Error> {
     let (picked, report) = select::select_report(g, entry, wants, sizes, upto, device)?;
-    let plan = pack(&picked, device);
+    let plan = pack(g, &picked, device, sizes, upto);
     Ok((plan, report))
 }
 

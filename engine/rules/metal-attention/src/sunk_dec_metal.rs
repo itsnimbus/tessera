@@ -1,12 +1,21 @@
 //! Metal shared-KV split-K multi-row decode attention with sinks.
 
-use crate::sunk_metal::peel_rel;
+use crate::sunk_metal::{peel_rel, sunk_kept_params, sunk_kv_fmt};
 use tessera_attention::flash::sunk::sited;
 use tessera_attention::listed::Sizes;
 use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
+
+tessera_lower::knob_table! {
+    kernel "sunk_dec_metal";
+    splits, knob 1..=32, unset;
+    target_groups = TARGET_GROUPS, knob 1..=256;
+    min_keys = MIN_KEYS, knob 64..=4096;
+    bq32, knob 0..=1, unset;
+}
 
 const LACKS: &[Backend] = Backend::Metal.others();
 const WIDTH: usize = 128;
@@ -16,7 +25,10 @@ const MAX_ROWS: usize = 32;
 const MIN_KEYS: usize = 256;
 const REDUCE_THREADS: usize = WIDTH;
 const TARGET_GROUPS: usize = 40;
-const SOURCE: &str = include_str!("sunk_dec_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("kv.metal"),
+    include_str!("sunk_dec_metal.metal")
+);
 /// Low default guess so Metal prefers shared-KV decode over `listed_split`.
 const GUESS: f64 = 1.0e-13;
 
@@ -26,7 +38,7 @@ struct Spec {
     bq: usize,
     splits: usize,
     rel_mode: u32,
-    kv_bf16: u32,
+    kv_fmt: u32,
 }
 
 /// Power-of-two row group aligned to whole rows.
@@ -152,6 +164,13 @@ fn dec_launches(k: &SunkDecMetal, step: &Step) -> Vec<Launch> {
     let sz = &s.sizes;
     let across = sz.kv_heads * s.q_blocks() * s.splits;
     let (back, ahead) = sz.window;
+    let (kept_mode, kept_param, page_shift, page_mask) =
+        sunk_kept_params(sz.kept, sz.context).expect("checked kept layout");
+    let page_table = step
+        .kept(sz.kept)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| step.read(3));
     let mut args: Vec<Arg> = (0..8).map(|i| step.read(i)).collect();
     args.push(step.out());
     args.push(Arg::value(&sz.scale));
@@ -167,10 +186,16 @@ fn dec_launches(k: &SunkDecMetal, step: &Step) -> Vec<Launch> {
         sz.context,
         s.rel_mode as usize,
         s.splits,
-        s.kv_bf16 as usize,
+        s.kv_fmt as usize,
         s.q_step(),
     ];
     args.extend(counts.into_iter().map(Arg::count));
+    args.push(page_table);
+    args.extend(
+        [kept_mode, kept_param, page_shift, page_mask]
+            .into_iter()
+            .map(Arg::count),
+    );
     vec![Launch {
         args,
         shape: Shape::Grid {
@@ -251,18 +276,16 @@ fn reduce_launches(k: &SunkDecReduce, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn fits(s: &Sizes) -> Option<u32> {
+fn fits(s: &Sizes, min_keys: usize) -> Option<u32> {
     if !s.ragged || s.from_list || s.width != WIDTH {
         return None;
     }
-    if !["dense", "ring"].contains(&s.kept.name()) || s.context == 0 {
-        return None;
-    }
+    sunk_kept_params(s.kept, s.context)?;
     if s.heads == 0 || s.kv_heads == 0 || !s.heads.is_multiple_of(s.kv_heads) {
         return None;
     }
     let rows = (s.len / s.width) / s.heads;
-    if !(MIN_ROWS..=MAX_ROWS).contains(&rows) || s.keys.most() < MIN_KEYS {
+    if !(MIN_ROWS..=MAX_ROWS).contains(&rows) || s.keys.most() < min_keys {
         return None;
     }
     if s.q_form.name() != F32_FORM.name() || s.out_form.name() != F32_FORM.name() {
@@ -271,19 +294,20 @@ fn fits(s: &Sizes) -> Option<u32> {
     if s.k_form.name() != s.v_form.name() {
         return None;
     }
-    if s.k_form.name() == F32_FORM.name() {
-        Some(0)
-    } else if s.k_form.name() == BF16_FORM.name() {
-        Some(1)
-    } else {
-        None
-    }
+    sunk_kv_fmt(s.k_form)
 }
 
 pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (sunk, reads) = sited(tree, at, |s| fits(s).is_some())?;
+    let (sunk, reads) = sited(tree, at, |s| fits(s, 64).is_some())?;
     let sizes = sunk.0;
-    let kv_bf16 = fits(&sizes)?;
+    let lists = sizes.len / sizes.width;
+    let rows = lists / sizes.heads;
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = Tune::at(&tree.knobs, target);
+    let kv_fmt = fits(&sizes, tune.min_keys())?;
     let [q, k, v, slots, pos, sinks, rel] = reads;
     let (rel_a, rel_b, rel_mode) = match rel {
         Read::Node(t) => match peel_rel(tree, &sizes, t) {
@@ -292,25 +316,29 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         },
         _ => (rel, rel, 0),
     };
-    let lists = sizes.len / sizes.width;
-    let rows = lists / sizes.heads;
     let gqa = sizes.heads / sizes.kv_heads;
     let q_tot = rows * gqa;
-    let bq = if q_tot <= 16 || (sizes.seqs > 1 && rows > 8 && rows <= 16 && 4 * gqa <= 16) {
-        16
-    } else {
-        32
+    let bq = match tune.bq32() {
+        Some(0) => 16,
+        Some(_) => 32,
+        None if q_tot <= 16 || (sizes.seqs > 1 && rows > 8 && rows <= 16 && 4 * gqa <= 16) => 16,
+        None => 32,
     };
     let q_step = q_step_for(bq, gqa);
     let base_groups = sizes.kv_heads * q_tot.div_ceil(q_step);
-    let cap = (sizes.keys.most() / 64).clamp(1, 8);
-    let splits = TARGET_GROUPS.div_ceil(base_groups).clamp(1, cap);
+    let target_groups = tune.target_groups();
+    let splits = if let Some(s) = tune.splits() {
+        s.clamp(1, (sizes.keys.most() / 32).clamp(1, 32))
+    } else {
+        let cap = (sizes.keys.most() / 64).clamp(1, 8);
+        target_groups.div_ceil(base_groups).clamp(1, cap)
+    };
     let spec = Spec {
         sizes,
         bq,
         splits,
         rel_mode,
-        kv_bf16,
+        kv_fmt,
     };
     let dec_reads = [q, k, v, slots, pos, sinks, rel_a, rel_b];
     if splits == 1 {

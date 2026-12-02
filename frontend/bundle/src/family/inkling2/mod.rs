@@ -338,4 +338,8 @@ impl Offer for Inkling2Offer {
     fn notes(&self) -> Vec<String> {
         self.inner.notes()
     }
+
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        self.inner.mixed_widths(name)
+    }
 }

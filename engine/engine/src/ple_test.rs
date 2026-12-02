@@ -175,16 +175,16 @@ fn ple_parallel_spans() {
     let cfg = PleConfig::direct(f32_path, 0, PleRowFormat::F32, vocab as usize, 4, 16);
     let c0: Vec<Row> = (0..64u32).map(|p| row(0, p * 300 + 1, p)).collect();
     let c1: Vec<Row> = (0..64u32).map(|p| row(0, p * 300 + 101, 64 + p)).collect();
-    let mut store = PleStore::open(cfg.clone()).unwrap();
-    let out0 = store.fill(&c0, 64).unwrap();
-    let v0 = out0.floats().unwrap();
-    for p in 0..64usize {
-        let tok = (p as u32) * 300 + 1;
-        for d in 0..4usize {
-            assert_eq!(v0[p * 4 + d], (tok * 7 + d as u32) as f32);
+    let check = |vals: &[f32], add: u32| {
+        for p in 0..64usize {
+            let tok = (p as u32) * 300 + add;
+            for d in 0..4usize {
+                assert_eq!(vals[p * 4 + d], (tok * 7 + d as u32) as f32);
+            }
         }
-    }
-    // Calling hash_token while prefetch is active must not panic.
+    };
+    let mut store = PleStore::open(cfg.clone()).unwrap();
+    check(store.fill(&c0, 64).unwrap().floats().unwrap(), 1);
     let mut want_id = [0u64; 1];
     PleStore::open(cfg)
         .unwrap()
@@ -194,16 +194,14 @@ fn ple_parallel_spans() {
     let mut got_id = [0u64; 1];
     store.hash_token(&[1234], &mut got_id);
     assert_eq!(got_id, want_id);
-    let out1 = store.fill(&c1, 64).unwrap();
-    let v1 = out1.floats().unwrap();
-    for p in 0..64usize {
-        let tok = (p as u32) * 300 + 101;
-        for d in 0..4usize {
-            assert_eq!(v1[p * 4 + d], (tok * 7 + d as u32) as f32);
-        }
-    }
+    check(store.fill(&c1, 64).unwrap().floats().unwrap(), 101);
     store.hash_token(&[1234], &mut got_id);
     assert_eq!(got_id, want_id);
+    assert!(store.fill(&[row(0, vocab - 1, 128)], 1).is_ok());
+    let short_path = dir.join("short.bin");
+    std::fs::write(&short_path, vec![0u8; 32]).unwrap();
+    let short_cfg = PleConfig::direct(short_path, 0, PleRowFormat::F32, vocab as usize, 4, 16);
+    assert!(PleStore::open(short_cfg).unwrap().fill(&c0, 64).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

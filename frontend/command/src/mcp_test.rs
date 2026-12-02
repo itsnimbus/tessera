@@ -30,7 +30,7 @@ fn answers_the_protocol() {
     assert_eq!(
         names,
         [
-            "serve", "fetch", "machine", "ask", "image", "embed", "tag", "stop"
+            "serve", "fetch", "machine", "ask", "embed", "image", "tag", "stop"
         ]
     );
     assert!(tools[0]["inputSchema"]["properties"]["recipe"].is_object());

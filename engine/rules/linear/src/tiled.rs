@@ -6,14 +6,18 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored, plain};
 use tessera_lower::kernels::finish;
+use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
-use tessera_lower::{
-    Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, knob,
-};
+use tessera_lower::{Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
-knob!("tiled", "band", 1, 64);
-knob!("tiled", "block_m", 32, 128);
-knob!("tiled", "block_n", 32, 128);
+tessera_lower::knob_table! {
+    kernel "tiled";
+    band = BAND as usize, knob 1..=64;
+    block_m, knob 32..=128, unset;
+    block_n, knob 32..=128, unset;
+    block_m = 64, rows 256..=u64::MAX, chip "apple9";
+    block_n = 64, rows 256..=u64::MAX, chip "apple9";
+}
 
 /// How a block of the output is computed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -740,11 +744,19 @@ fn tiled_needs(schedule: &Schedule, parts: u32, lanes: usize) -> Needs {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.tile_lanes == 0 {
+        return None;
+    }
     let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none())?;
-    let band = tree.knobs.get("tiled", "band").map_or(BAND, |v| v as u32);
+    let target = Target {
+        rows: product.m as u64,
+        chip: &tree.chip,
+    };
+    let tune = Tune::at(&tree.knobs, target);
+    let band = tune.band() as u32;
     let lanes = tree.tile_lanes;
-    let block_m = tree.knobs.get("tiled", "block_m");
-    let block_n = tree.knobs.get("tiled", "block_n");
+    let block_m = tune.block_m();
+    let block_n = tune.block_n();
     let matches_block = |s: &Schedule| {
         block_m.is_none_or(|m| s.block.0 == m) && block_n.is_none_or(|n| s.block.1 == n)
     };

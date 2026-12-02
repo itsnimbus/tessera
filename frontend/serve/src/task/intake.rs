@@ -2,9 +2,10 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use tessera_engine::turns::Asker;
 
 /// Chooses the jobs a model starts before each step.
-pub(super) trait Intake<J> {
+pub(crate) trait Intake<J> {
     /// `job` entered the queue.
     fn arrived(&mut self, job: J);
     /// Jobs to start now. `busy`: the model has work.
@@ -12,7 +13,7 @@ pub(super) trait Intake<J> {
 }
 
 /// Starts every job in arrival order.
-pub(super) struct Arrival<J>(VecDeque<J>);
+pub(crate) struct Arrival<J>(VecDeque<J>);
 
 impl<J> Default for Arrival<J> {
     fn default() -> Self {
@@ -43,8 +44,25 @@ impl Wake {
     }
 }
 
+/// Wakes a model's loop through its seat, else its feed.
+#[derive(Clone)]
+pub(super) enum Waker {
+    Seat(Asker),
+    Feed(Wake),
+}
+
+impl Waker {
+    /// Work or a flush is waiting for the loop.
+    pub fn asked(&self) {
+        match self {
+            Self::Seat(asker) => asker.asked(),
+            Self::Feed(wake) => wake.notify(),
+        }
+    }
+}
+
 /// A job queue read through an intake policy.
-pub(super) struct Feed<J> {
+pub(crate) struct Feed<J> {
     jobs: mpsc::Receiver<J>,
     intake: Box<dyn Intake<J>>,
     wake: Option<Wake>,
@@ -59,7 +77,11 @@ impl<J> Feed<J> {
         }
     }
 
-    pub fn with_wake(jobs: mpsc::Receiver<J>, intake: Box<dyn Intake<J>>, wake: Wake) -> Self {
+    pub(super) fn with_wake(
+        jobs: mpsc::Receiver<J>,
+        intake: Box<dyn Intake<J>>,
+        wake: Wake,
+    ) -> Self {
         Self {
             jobs,
             intake,

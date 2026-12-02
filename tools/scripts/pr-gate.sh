@@ -41,7 +41,6 @@ if [ -n "$REVIEW" ]; then
     for label in $REVIEW; do
         printf '%s\n' "$known" | grep -qxF "$label" && continue
         echo "A new size limit breach needs the $label label from CI and a review."
-        echo "CI cannot label fork PRs. Push the branch to this repository."
         status=1
     done
 fi

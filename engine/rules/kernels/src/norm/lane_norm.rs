@@ -10,24 +10,6 @@ use tessera_lower::{
 
 pub(crate) use super::{CACHE_TRIPS, MAX_WARPS, RowCfg, WARPS};
 
-/// Declares row-norm tuning knobs for one kernel rule.
-macro_rules! norm_knobs {
-    ($k:literal) => {
-        $crate::__knob!($k, "warps", 1, 32);
-        $crate::__knob!($k, "wide_warps", 1, 32);
-        $crate::__knob!($k, "block_min", 32, 65536);
-        $crate::__knob!($k, "wide_block_min", 32, 65536);
-        $crate::__knob!($k, "wide_warps_min", 32, 131072);
-        $crate::__knob!($k, "block_rows", 1, 65536);
-        $crate::__knob!($k, "wide_block_rows", 1, 65536);
-        $crate::__knob!($k, "cache_trips", 0, 32);
-        $crate::__knob!($k, "ahead", 1, 16);
-    };
-}
-
-pub(crate) use norm_knobs;
-norm_knobs!("lane_norm");
-
 /// Thread count in block mode for `warps`.
 pub(crate) fn block_threads(warps: u32, lanes: usize) -> u32 {
     warps * lanes as u32

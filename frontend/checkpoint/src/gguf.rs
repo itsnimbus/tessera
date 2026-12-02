@@ -335,6 +335,7 @@ impl Gguf {
             .ok_or_else(|| format("truncated GGUF data"))?;
         let file = reader.file.into_inner();
         check_layout(&file, (end, data, available, alignment), &entries)?;
+        crate::disk::evict_cache(&file);
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -428,6 +429,7 @@ impl Gguf {
         self.file
             .read_exact_at(&mut bytes, self.data + entry.offset)
             .map_err(format)?;
+        crate::disk::evict_cache(&self.file);
         Ok((entry.ty, entry.elements, bytes))
     }
 
@@ -443,6 +445,7 @@ impl Gguf {
         const CHUNK: usize = 64 << 10;
         let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
         let mut off = 0usize;
+        let mut same = true;
         while off < ea.bytes {
             let n = CHUNK.min(ea.bytes - off);
             let at = self.data + off as u64;
@@ -453,11 +456,13 @@ impl Gguf {
                 .read_exact_at(&mut bb[..n], at + eb.offset)
                 .map_err(format)?;
             if ba[..n] != bb[..n] {
-                return Ok(false);
+                same = false;
+                break;
             }
             off += n;
         }
-        Ok(true)
+        crate::disk::evict_cache(&self.file);
+        Ok(same)
     }
 
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
@@ -518,3 +523,14 @@ impl Offer for Gguf {
         Some(self.path.display().to_string())
     }
 }
+
+fn open_gguf(
+    path: &Path,
+    _: Option<&str>,
+    _: tessera_engine::Reads,
+) -> Option<Result<Box<dyn Offer>, Error>> {
+    path.is_file()
+        .then(|| Ok(Box::new(Gguf::open(path)?) as Box<dyn Offer>))
+}
+
+crate::loader!(crate::FALLBACK, open_gguf);

@@ -2,120 +2,20 @@
 
 pub use crate::spec_len::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::{D2dCopy, SpecReq, fill_d2d, run_speculate, spec_entry};
+pub(crate) use crate::spec_loop::SharedSum;
+use crate::spec_loop::{D2dCopy, SharedTransport, SpecReq, fill_d2d, run_speculate, spec_entry};
 use std::cell::RefCell;
 use std::rc::Rc;
-use tessera_engine_comm::{Error as CommError, Transport};
+use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{
     Error, Event, Hooks, Lanes, Place, TapsIn, context_bucket, open_rank, stored_device,
 };
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
-use tessera_graph::{DType, Graph, Role};
+use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
 use tessera_models::dflash;
-use tessera_run::{AddNorm, Error as RunError, Run, Sum, open};
-
-/// One transport shared by target and drafter in alternation.
-struct SharedTransport(Rc<RefCell<Box<dyn Transport>>>);
-
-impl Transport for SharedTransport {
-    fn rank(&self) -> u32 {
-        self.0.borrow().rank()
-    }
-
-    fn ranks(&self) -> u32 {
-        self.0.borrow().ranks()
-    }
-
-    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
-        self.0.borrow_mut().exchange(mine)
-    }
-}
-
-/// One persistent sum grid shared by target and drafter.
-pub(crate) struct SharedSum(pub(crate) Rc<RefCell<Box<dyn Sum>>>);
-
-impl Sum for SharedSum {
-    fn sum(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<(), RunError> {
-        self.0.borrow_mut().sum(from, to, len, wire)
-    }
-
-    fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, RunError> {
-        self.0.borrow_mut().sum_add_norm(args)
-    }
-
-    fn wire(&self) -> DType {
-        self.0.borrow().wire()
-    }
-
-    fn carries(&self, wire: DType) -> bool {
-        self.0.borrow().carries(wire)
-    }
-
-    fn shares_bus(&self) -> bool {
-        self.0.borrow().shares_bus()
-    }
-
-    fn gather(
-        &mut self,
-        from: u64,
-        to: u64,
-        part: usize,
-        total: usize,
-        rows: usize,
-    ) -> Result<bool, RunError> {
-        self.0.borrow_mut().gather(from, to, part, total, rows)
-    }
-
-    fn reduce_scatter(
-        &mut self,
-        from: u64,
-        to: u64,
-        start: usize,
-        len: usize,
-        total: usize,
-        wire: DType,
-    ) -> Result<bool, RunError> {
-        self.0
-            .borrow_mut()
-            .reduce_scatter(from, to, start, len, total, wire)
-    }
-
-    fn gather_rows(
-        &mut self,
-        from: u64,
-        to: u64,
-        start: usize,
-        part: usize,
-        total: usize,
-        wire: DType,
-    ) -> Result<bool, RunError> {
-        self.0
-            .borrow_mut()
-            .gather_rows(from, to, start, part, total, wire)
-    }
-
-    fn capturable(&self) -> bool {
-        self.0.borrow().capturable()
-    }
-
-    fn pause(&mut self) -> Result<(), RunError> {
-        self.0.borrow_mut().pause()
-    }
-
-    fn check(&mut self) -> Result<(), RunError> {
-        self.0.borrow_mut().check()
-    }
-
-    fn timing(&mut self, on: bool) {
-        self.0.borrow_mut().timing(on);
-    }
-
-    fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
-        self.0.borrow_mut().spent()
-    }
-}
+use tessera_run::{Error as RunError, Run, Sum, open};
 
 /// Greedy walk returning tokens and softmax log-probs.
 fn walk_lattice(cands: &[u32], scores: &[f32], n: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
@@ -162,6 +62,7 @@ pub(crate) struct DraftCore {
     pub profile: Option<u64>,
     pub launches: u64,
     pub label: &'static str,
+    pub disk: Option<tessera_kv::DiskKv>,
 }
 
 impl DraftCore {
@@ -227,6 +128,7 @@ impl DraftCore {
             profile: settings.profile,
             launches: 0,
             label,
+            disk: None,
         })
     }
 
@@ -423,26 +325,45 @@ pub(crate) use draft_methods;
 pub struct Drafter {
     core: DraftCore,
     block: usize,
+    draft_k: usize,
     tap_width: usize,
     mask_token: u32,
     causal: bool,
     selector_k: Option<usize>,
+    has_conf: bool,
     sliding_window: Option<usize>,
+    tap_rows: u64,
+    max_tap_end: usize,
 }
 
 draft_methods!(Drafter);
 
-fn selector_top_k(graph: &Graph, block: usize) -> Option<usize> {
-    let entry = graph.entries.first()?;
-    let out = entry.outputs.iter().find(|o| o.role == Role::Candidates)?;
-    let n = block.checked_sub(1)?;
-    let total = graph.nodes[out.node.0 as usize]
-        .ty
-        .shape
-        .0
-        .first()?
-        .value(&graph.dims, &|d| (d == Picks).then_some(1))? as usize;
-    (n > 0 && total.is_multiple_of(n)).then_some(total / n)
+fn draft_outputs(graph: &Graph, block: usize) -> (usize, Option<usize>, bool) {
+    let Some(entry) = graph.entries.first() else {
+        return (block.saturating_sub(1), None, false);
+    };
+    let len_of = |node: tessera_graph::NodeId| {
+        graph.nodes[node.0 as usize]
+            .ty
+            .shape
+            .0
+            .first()
+            .and_then(|d| d.value(&graph.dims, &|name| (name == Picks).then_some(1)))
+            .map(|v| v as usize)
+    };
+    if let Some(out) = entry.outputs.iter().find(|o| o.role == Role::Candidates) {
+        let n = block.saturating_sub(1);
+        let k = len_of(out.node).and_then(|t| (n > 0 && t.is_multiple_of(n)).then_some(t / n));
+        return (n, k, false);
+    }
+    let n = entry
+        .outputs
+        .iter()
+        .find(|o| o.role == Role::Tokens)
+        .and_then(|o| len_of(o.node))
+        .unwrap_or_else(|| block.saturating_sub(1));
+    let has_conf = entry.outputs.iter().any(|o| o.role == Role::Taps);
+    (n, None, has_conf)
 }
 
 /// Drafted token ids and optional selector log-probabilities for one slot.
@@ -535,7 +456,7 @@ impl Drafter {
         place: Option<&Place>,
         run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
     ) -> Result<Self, Error> {
-        if block < 2 || block > context {
+        if block == 0 || block > context {
             return Err(Error::Rows);
         }
         tessera_run::configure(settings);
@@ -553,7 +474,10 @@ impl Drafter {
             .find(|d| d.name == Embedding)
             .map(|d| d.size.max() as usize)
             .ok_or(Error::Taps)?;
-        let selector_k = selector_top_k(&graph, block);
+        let (draft_k, selector_k, has_conf) = draft_outputs(&graph, block);
+        if draft_k == 0 {
+            return Err(Error::Rows);
+        }
         let sliding_window = graph.nodes.iter().find_map(|n| {
             let tessera_graph::Op::Attend(a) = &n.op else {
                 return None;
@@ -563,9 +487,12 @@ impl Drafter {
             };
             Some(w as usize + 1)
         });
-        let wants = match selector_k {
-            Some(_) => Wants::roles(&graph, 0, &[Role::Candidates, Role::Taps]),
-            None => Wants::role(&graph, 0, Role::Tokens),
+        let wants = if selector_k.is_some() {
+            Wants::roles(&graph, 0, &[Role::Candidates, Role::Taps])
+        } else if has_conf {
+            Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps])
+        } else {
+            Wants::role(&graph, 0, Role::Tokens)
         };
         let core = DraftCore::open(
             graph,
@@ -581,11 +508,15 @@ impl Drafter {
         Ok(Self {
             core,
             block,
+            draft_k,
             tap_width,
             mask_token,
             causal: false,
             selector_k,
+            has_conf,
             sliding_window,
+            tap_rows: 0,
+            max_tap_end: 0,
         })
     }
 
@@ -596,6 +527,11 @@ impl Drafter {
 
     pub fn block(&self) -> usize {
         self.block
+    }
+
+    /// Draft tokens predicted per block (`block` or `block - 1`).
+    pub fn draft_k(&self) -> usize {
+        self.draft_k
     }
 
     pub fn tap_width(&self) -> usize {
@@ -610,6 +546,11 @@ impl Drafter {
     /// Number of drafter launches executed so far.
     pub fn launches(&self) -> u64 {
         self.core.launches
+    }
+
+    /// Total ingested tap rows and peak drafter context end position.
+    pub fn tap_stats(&self) -> (u64, usize) {
+        (self.tap_rows, self.max_tap_end)
     }
 
     fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
@@ -678,9 +619,12 @@ impl Drafter {
     }
 
     pub(crate) fn draft_wants(&self) -> Wants {
-        match self.selector_k {
-            Some(_) => Wants::roles(&self.core.graph, 0, &[Role::Candidates, Role::Taps]),
-            None => Wants::role(&self.core.graph, 0, Role::Tokens),
+        if self.selector_k.is_some() {
+            Wants::roles(&self.core.graph, 0, &[Role::Candidates, Role::Taps])
+        } else if self.has_conf {
+            Wants::roles(&self.core.graph, 0, &[Role::Tokens, Role::Taps])
+        } else {
+            Wants::role(&self.core.graph, 0, Role::Tokens)
         }
     }
 
@@ -693,7 +637,7 @@ impl Drafter {
         outputs: &[Slot],
         count: usize,
     ) -> Result<Vec<DraftOut>, Error> {
-        let n = self.block - 1;
+        let n = self.draft_k;
         if let Some(k) = self.selector_k {
             let cands = self.core.runner.ids(outputs[0])?;
             let raw = self.core.runner.read(outputs[1])?;
@@ -708,9 +652,21 @@ impl Drafter {
             return Ok(out);
         }
         let ids = self.core.runner.ids(outputs[0])?;
+        let probs = if self.has_conf {
+            let raw = self.core.runner.read(outputs[1])?;
+            Some(raw.floats().map_err(tessera_run::Error::from)?.to_vec())
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            out.push((ids[i * n..(i + 1) * n].to_vec(), None));
+            let lp = probs.as_ref().map(|p| {
+                p[i * n..(i + 1) * n]
+                    .iter()
+                    .map(|&v| v.clamp(1e-6, 1.0).ln())
+                    .collect()
+            });
+            out.push((ids[i * n..(i + 1) * n].to_vec(), lp));
         }
         Ok(out)
     }
@@ -744,6 +700,7 @@ impl Drafter {
         }
         let mut total_new = 0usize;
         let mut max_end = 0usize;
+        let mut max_start = 0usize;
         for job in jobs {
             let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
             if n_new == 0 {
@@ -753,6 +710,7 @@ impl Drafter {
                 return Err(Error::RowPlace);
             }
             total_new += n_new;
+            max_start = max_start.max(job.start);
             max_end = max_end.max(job.start + self.block);
         }
         let max_rows = self.core.context.max(self.core.slots * self.block);
@@ -814,7 +772,10 @@ impl Drafter {
             (Segments, jobs.len() as u64),
             (Picks, jobs.len() as u64),
         ];
-        self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)
+        let slots = self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)?;
+        self.tap_rows += total_new as u64;
+        self.max_tap_end = self.max_tap_end.max(max_start);
+        Ok(slots)
     }
 
     fn pack_taps(
@@ -896,7 +857,7 @@ impl<'a> Speculate<'a> {
         if width != drafter.tap_width() {
             return Err(Error::Rows);
         }
-        let spec_len = SpecLen::fixed(drafter.block() - 1).with_cost(CostModel::dflash());
+        let spec_len = SpecLen::fixed(drafter.draft_k()).with_cost(CostModel::dflash());
         Ok(Self {
             target,
             drafter,

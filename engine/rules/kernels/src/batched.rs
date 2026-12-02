@@ -117,14 +117,6 @@ const fn required(_: &Port) -> &'static [&'static str] {
     ]
 }
 
-/// The text's value of the define `name`.
-macro_rules! read {
-    ($tune:expr, $name:literal) => {{
-        const SLOT: usize = tessera_lower::module::at(&DEFINES, $name);
-        $tune.0[SLOT].expect("the text reads each define")
-    }};
-}
-
 /// Decode rows or tiles, in one backend's file.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -162,9 +154,9 @@ impl Ported {
 
     fn threads(&self) -> usize {
         if self.tiled {
-            read!(self.tune, "threads")
+            self.tune.threads()
         } else {
-            read!(self.tune, "warps") * GROUP
+            self.tune.warps() * GROUP
         }
     }
 
@@ -173,8 +165,8 @@ impl Ported {
         if !self.tiled {
             return 0;
         }
-        let (tile, depth) = (read!(self.tune, "tile"), read!(self.tune, "depth"));
-        let (a, b) = (read!(self.tune, "a_pitch"), read!(self.tune, "b_pitch"));
+        let (tile, depth) = (self.tune.tile(), self.tune.depth());
+        let (a, b) = (self.tune.a_pitch(), self.tune.b_pitch());
         4 * (tile * a + depth * b + tile * tile)
     }
 
@@ -188,15 +180,15 @@ impl Ported {
     /// Groups across the columns and down one batch's rows.
     fn grid(&self) -> (usize, usize) {
         if self.tiled {
-            let tile = read!(self.tune, "tile");
+            let tile = self.tune.tile();
             return (self.n.div_ceil(tile), self.m.div_ceil(tile));
         }
         let cols = if (2..=4).contains(&self.mt) {
-            read!(self.tune, "cols_mid")
+            self.tune.cols_mid()
         } else {
-            read!(self.tune, "cols")
+            self.tune.cols()
         };
-        let across = self.n.div_ceil(read!(self.tune, "warps") * cols);
+        let across = self.n.div_ceil(self.tune.warps() * cols);
         (across, self.m.div_ceil(self.mt))
     }
 }
@@ -204,9 +196,9 @@ impl Ported {
 fn ported_load(k: &Ported, _: usize) -> Option<Load> {
     let (across, down) = k.grid();
     let step = if k.tiled {
-        read!(k.tune, "tile")
+        k.tune.tile()
     } else {
-        read!(k.tune, "step")
+        k.tune.step()
     };
     let threads = k.threads();
     let x_rows = (k.batches * k.m) / k.x_div.max(1);

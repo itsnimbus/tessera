@@ -33,9 +33,11 @@ fn pool_group(
         out[d] = v;
         sq += v * v;
     }
-    let inv = (sq / dim as f32 + gi.eps).sqrt().recip();
-    for d in 0..dim {
-        out[d] = out[d] * inv * kn[d];
+    if gi.eps >= 0.0 {
+        let inv = (sq / dim as f32 + gi.eps).sqrt().recip();
+        for d in 0..dim {
+            out[d] = out[d] * inv * kn[d];
+        }
     }
     let rope = (gi.rope as usize).min(dim);
     let start = dim - rope;

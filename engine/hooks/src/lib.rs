@@ -24,7 +24,7 @@ mod taps;
 pub mod visual;
 
 pub use guide::{Allowed, Edit, Guide, Rules};
-pub use kept::Kept;
+pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
 pub use place::{Place, open_rank, stored_device};
 pub use sample::Sampler;
@@ -116,9 +116,46 @@ pub struct Request {
     /// Sampling parameters. Default is greedy argmax.
     #[serde(default)]
     pub sampling: sample::Sampling,
+    /// Top alternative logprobs per generated token. `None` disables logprobs.
+    #[serde(default)]
+    pub logprobs: Option<usize>,
     /// Pre-encoded visual embeddings and M-RoPE spans.
     #[serde(skip)]
     pub visual: Option<VisualPrompt>,
+}
+
+/// Chunks `n` prompt tokens within `chunk`, holding non-greedy finals.
+pub fn prefill_len(n: usize, pos: usize, chunk: usize, greedy: bool) -> usize {
+    let mut len = (n - pos).min(chunk);
+    if !greedy && pos + len == n && len > 1 {
+        len = n - 1 - pos;
+    }
+    len
+}
+
+/// Removes items matching `slots` and returns them.
+pub fn retire_from<T>(items: &mut Vec<T>, slots: &[u32], slot_of: impl Fn(&T) -> u32) -> Vec<T> {
+    items
+        .extract_if(.., |t| slots.contains(&slot_of(t)))
+        .collect()
+}
+
+/// Removes items marked true in `finished` and returns them.
+pub fn retire_finished<T>(items: &mut Vec<T>, finished: &[bool]) -> Vec<T> {
+    let mut orig = 0;
+    items
+        .extract_if(.., |_| {
+            orig += 1;
+            finished[orig - 1]
+        })
+        .collect()
+}
+
+impl Request {
+    /// True when fast argmax without logits satisfies the request.
+    pub fn fast_greedy(&self) -> bool {
+        self.sampling.greedy() && self.logprobs.is_none()
+    }
 }
 
 /// The logits after prompt row `row`, over `ids`.
@@ -139,11 +176,21 @@ pub enum Reason {
     Guide,
 }
 
+/// Log-probability data for one generated token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    pub token: u32,
+    pub logprob: f32,
+    pub top: Vec<(u32, f32)>,
+}
+
 /// One decoded token, or the end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     /// Prompt rows that kept rows cover. Sent before any token.
     Kept(usize),
+    /// Log-probabilities for the next taken token.
+    Logprob(TokenLogprob),
     Token(u32),
     /// Each read's logits, in the request's order.
     Scores(Vec<Vec<f32>>),
@@ -255,10 +302,20 @@ pub trait Hooks {
     fn exact_tail_slack(&self) -> usize {
         usize::MAX
     }
-    /// Saves (`save`) or restores `slot`'s recurrent kept state.
-    fn copy_state(&mut self, _slot: u32, _save: bool) -> Result<bool, Error> {
+    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
+    fn copy_state(&mut self, _slot: u32, _snap: u32, _save: bool) -> Result<bool, Error> {
         Ok(false)
     }
+    /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
+    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+        if dst_slot == src_slot {
+            self.copy_state(dst_slot, snap, false)
+        } else {
+            Ok(false)
+        }
+    }
+    /// Drops host-backed landmark snapshots owned by `slot`.
+    fn clear_state_snaps(&mut self, _slot: u32) {}
     /// Seeds `slot`'s PLE token history after prefix adoption.
     fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
     /// Floats per tapped row, if the full entry emits taps.
@@ -330,6 +387,12 @@ pub trait Hooks {
     fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;
     /// Sets or clears visual embeddings for `slot` across ranks.
     fn set_slot_visual(&mut self, _slot: u32, _visual: Option<VisualPrompt>) {}
+    /// Sets visual embeddings for `slot` on this rank only.
+    fn set_slot_visual_local(&mut self, _slot: u32, _visual: Option<VisualPrompt>) {}
+    /// Takes visual embeddings for `slot` on this rank only.
+    fn take_slot_visual_local(&mut self, _slot: u32) -> Option<VisualPrompt> {
+        None
+    }
     /// Clears visual embeddings for `slot` on this rank only.
     fn clear_slot_visual_local(&mut self, _slot: u32) {}
     /// Whether `slot` currently holds a visual prompt.
@@ -373,6 +436,24 @@ pub trait Hooks {
     ) -> Result<usize, Error>;
     /// Writes a finished slot's pages to the KV store.
     fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool);
+    /// Synchronizes the minimum of `value` across all ranks.
+    fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        Ok(value)
+    }
+    /// Local KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
+    fn kv_prefix_local(&self, _tokens: &[u32], _skip: usize) -> Option<(usize, usize)> {
+        None
+    }
+    /// Loads `count` KV pages past `vram` into `pages`.
+    fn load_kv_pages(
+        &mut self,
+        _pages: &[u32],
+        _tokens: &[u32],
+        _vram: usize,
+        _count: usize,
+    ) -> Result<usize, Error> {
+        Ok(0)
+    }
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
     /// Whether this target carries a host PLE store.
@@ -389,6 +470,22 @@ pub trait Hooks {
         rows: &[Row],
         sampling: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error>;
+    /// Picks the final prefill anchor with optional logprobs.
+    fn pick_anchor(
+        &mut self,
+        rows: &[Row],
+        sampler: &mut Sampler,
+        top_n: Option<usize>,
+    ) -> Result<(u32, Option<TokenLogprob>, TapsBuf), Error> {
+        if top_n.is_none() {
+            let (id, taps) = self.prefill_pick(rows, sampler)?;
+            return Ok((id, None, taps));
+        }
+        let last = [rows.len() as u32 - 1];
+        let (mut logits, _, taps) = self.logits_local(rows, &last, true, false)?;
+        let (id, lp) = sampler.draw_lp(&mut logits, None, &[], top_n);
+        Ok((id, lp, taps.expect("taps requested")))
+    }
     /// Picks the final prefill anchor and taps.
     fn prefill_pick(
         &mut self,

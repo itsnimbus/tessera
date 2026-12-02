@@ -1,0 +1,103 @@
+name: CI gate
+
+# Runs PR metadata checks on pull_request_target, posts stickler PR
+# comments and size-review labels on workflow_run, and reports the
+# `success` check run through the tessera-ci-gate GitHub App.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI workflow run ID to evaluate
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: ci-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # Draft PRs skip. Of added labels, only a held-* label changes the result.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+        (github.event.workflow_run.event == 'pull_request' ||
+         github.event.workflow_run.event == 'merge_group' ||
+         github.event.workflow_run.event == 'push')) ||
+      (github.event_name == 'pull_request_target' &&
+        github.event.pull_request.draft != true &&
+        (github.event.action != 'labeled' || startsWith(github.event.label.name, 'held-')))
+    runs-on: orble-1
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          WR_ID: ${{ github.event.workflow_run.id }}
+          WR_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          WR_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: tools/scripts/ci-gate-meta.sh >> "$GITHUB_OUTPUT"
+      # Mint a GitHub App token so rulesets accept the posted check run.
+      - id: app-token
+        if: steps.meta.outputs.ci_run_id != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.CI_GATE_APP_ID }}
+          private-key: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
+      - if: steps.meta.outputs.post_comment == 'true'
+        uses: kindlingai/tessera-stickler@v0.4.20
+        with:
+          include: none
+      - if: steps.meta.outputs.post_comment == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.meta.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          pattern: checks-*
+          path: ${{ runner.temp }}/checks
+          merge-multiple: true
+      - if: steps.meta.outputs.ci_run_id != '' && steps.meta.outputs.ci_event == 'pull_request' && steps.meta.outputs.pr != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.meta.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          pattern: stickler-review
+          path: ${{ runner.temp }}/review
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKS_TOKEN: ${{ steps.app-token.outputs.token }}
+          GATE_RUN_ID: ${{ github.run_id }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr }}
+          PR_ACTION: ${{ steps.meta.outputs.pr_action }}
+          POST_COMMENT: ${{ steps.meta.outputs.post_comment }}
+          CI_RUN_ID: ${{ steps.meta.outputs.ci_run_id }}
+          CI_RUN_ATTEMPT: ${{ steps.meta.outputs.ci_attempt }}
+          CI_EVENT: ${{ steps.meta.outputs.ci_event }}
+          CI_SHA: ${{ steps.meta.outputs.sha }}
+          CHECKS_DIR: ${{ runner.temp }}/checks
+          REVIEW_FILE: ${{ runner.temp }}/review/review.txt
+          CHECK_NAME: success
+        run: tools/scripts/ci-gate.sh

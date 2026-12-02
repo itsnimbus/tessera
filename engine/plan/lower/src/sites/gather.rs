@@ -1,5 +1,5 @@
 use super::Pattern;
-use crate::form::{F32_FORM, Load};
+use crate::form::Load;
 use crate::tree::{T, Term, Tree};
 use tessera_codegen::kept::Layout;
 use tessera_graph::{Op, Select};
@@ -45,7 +45,8 @@ impl Pattern for Gather {
             }
             _ => None,
         };
-        let plain = tree.node(table).form.name() == F32_FORM.name() && !tree.weighed(table);
+        let plain =
+            !tree.weighed(table) && matches!(tree.node(table).form.name(), "f32" | "bf16" | "f16");
         let table_rows = match tree.node(table).shape[..] {
             [rows, _] => rows,
             [rows, _, ..] if kept.is_some() || plain => rows,

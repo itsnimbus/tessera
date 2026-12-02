@@ -671,13 +671,35 @@ TESSERA_FN void rocm_mm_f32_run(const float* x, const float* w, const float* oth
 
 }  // namespace
 
+#define ROCM_MM_MV_THREADS 64
+#define ROCM_MM_K128_THREADS 128
+#define ROCM_MM_F32_THREADS 128
+#define ROCM_MM_RED_THREADS 256
+#ifdef ROCM_MM_WAVES
+#define ROCM_MM_BOUNDS(NT) \
+    __launch_bounds__(NT) __attribute__((amdgpu_waves_per_eu(ROCM_MM_WAVES, 16)))
+#define ROCM_MM_BF16_BOUNDS(NT, MINW) \
+    __launch_bounds__(NT) __attribute__((amdgpu_waves_per_eu(ROCM_MM_WAVES, 16)))
+#else
+#define ROCM_MM_BOUNDS(NT) __launch_bounds__(NT)
+#define ROCM_MM_BF16_BOUNDS(NT, MINW) \
+    __launch_bounds__(NT) __attribute__((amdgpu_waves_per_eu(MINW, 16)))
+#endif
+#ifdef ROCM_MM_RED_WAVES
+#define ROCM_MM_RED_BOUNDS                                                                   \
+    __launch_bounds__(ROCM_MM_RED_THREADS)                                                   \
+        __attribute__((amdgpu_waves_per_eu(ROCM_MM_RED_WAVES, 16)))
+#else
+#define ROCM_MM_RED_BOUNDS __launch_bounds__(ROCM_MM_RED_THREADS)
+#endif
+
 #define ROCM_MM_BF16_MV_PAIR(NAME, SK_NAME, MT, RN)                                          \
-    extern "C" __global__ __launch_bounds__(64) void NAME(                                   \
+    extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_MV_THREADS) void NAME(                      \
         const float* x, const u16* w, const float* other, const u8* bias_p, float* y, u32 m, \
         u32 n, u32 k, u32 mode, u32 ks) {                                                    \
         rocm_mm_bf16_mv_run<MT, RN, false>(x, w, other, bias_p, y, m, n, k, mode, ks);       \
     }                                                                                        \
-    extern "C" __global__ __launch_bounds__(64) void SK_NAME(                                \
+    extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_MV_THREADS) void SK_NAME(                   \
         const float* x, const u16* w, const float* other, const u8* bias_p, float* y, u32 m, \
         u32 n, u32 k, u32 mode, u32 ks) {                                                    \
         rocm_mm_bf16_mv_run<MT, RN, true>(x, w, other, bias_p, y, m, n, k, mode, ks);        \
@@ -689,10 +711,9 @@ ROCM_MM_BF16_MV_PAIR(rocm_mm_bf16_mv4, rocm_mm_bf16_mv4_sk, 4u, 2u)
 #undef ROCM_MM_BF16_MV_PAIR
 
 #define ROCM_MM_BF16_DEF(NAME, BM, BN, BK, NT, SPLIT, DBUF, MINW)                             \
-    extern "C" __global__ __launch_bounds__(NT)                                               \
-        __attribute__((amdgpu_waves_per_eu(MINW, 16))) void NAME(                             \
-            const float* x, const u16* w, const float* other, const u8* bias_p, float* y,     \
-            u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                          \
+    extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                            \
+        const float* x, const u16* w, const float* other, const u8* bias_p, float* y, u32 m,  \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                     \
         rocm_mm_bf16_run<BM, BN, BK, NT, SPLIT, DBUF>(x, w, other, bias_p, y, m, n, k, mode,  \
                                                       ks);                                    \
     }
@@ -710,7 +731,7 @@ ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_sk, 128u, 128u, 64u, 256u, true, false, 4)
 #undef ROCM_MM_BF16_DEF
 
 #define ROCM_MM_BLK_DEF(NAME, MX8, BM, BN, NT, SPLIT, Q4_0)                               \
-    extern "C" __global__ __launch_bounds__(NT) void NAME(                                \
+    extern "C" __global__ ROCM_MM_BOUNDS(NT) void NAME(                                   \
         const float* x, const u8* w, const float* other, const u8* bias_p, float* y,      \
         u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                          \
         rocm_mm_blk_run<MX8, BM, BN, NT, SPLIT, Q4_0>(x, w, other, bias_p, y, m, n, k,    \
@@ -718,7 +739,7 @@ ROCM_MM_BF16_DEF(rocm_mm_bf16_r128_sk, 128u, 128u, 64u, 256u, true, false, 4)
     }
 
 #define ROCM_MM_INT4_K128_DEF(NAME, BM, SPLIT, Q4_0)                                         \
-    extern "C" __global__ __launch_bounds__(128) void NAME(                                  \
+    extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_K128_THREADS) void NAME(                    \
         const float* x, const u8* w, const float* other, const u8* bias_p, float* y, u32 m,  \
         u32 n, u32 k, u32 mode, u32 ks) {                                                    \
         rocm_mm_int4_k128_run<BM, SPLIT, Q4_0>(x, w, other, bias_p, y, m, n, k, mode, ks);   \
@@ -747,19 +768,19 @@ ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r128, true, 128u, 64u, 256u, false, false)
 ROCM_MM_BLK_DEF(rocm_mm_mxfp8_r128_sk, true, 128u, 64u, 256u, true, false)
 #undef ROCM_MM_BLK_DEF
 
-extern "C" __global__ __launch_bounds__(128) void rocm_mm_f32(
+extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_F32_THREADS) void rocm_mm_f32(
     const float* x, const float* w, const float* other, const u8* bias_p, float* y, u32 m, u32 n,
     u32 k, u32 mode, u32 ks) {
     rocm_mm_f32_run<false>(x, w, other, bias_p, y, m, n, k, mode, ks);
 }
 
-extern "C" __global__ __launch_bounds__(128) void rocm_mm_f32_sk(
+extern "C" __global__ ROCM_MM_BOUNDS(ROCM_MM_F32_THREADS) void rocm_mm_f32_sk(
     const float* x, const float* w, const float* other, const u8* bias_p, float* y, u32 m, u32 n,
     u32 k, u32 mode, u32 ks) {
     rocm_mm_f32_run<true>(x, w, other, bias_p, y, m, n, k, mode, ks);
 }
 
-extern "C" __global__ __launch_bounds__(256) void rocm_mm_reduce(
+extern "C" __global__ ROCM_MM_RED_BOUNDS void rocm_mm_reduce(
     const float* part, const float* other, const u8* bias_p, float* y, u32 m, u32 n, u32 ks,
     u32 mode) {
     u64 idx = u64(blockIdx.x) * 256u + threadIdx.x;
@@ -770,5 +791,13 @@ extern "C" __global__ __launch_bounds__(256) void rocm_mm_reduce(
     u32 col = static_cast<u32>(idx % n);
     y[idx] = apply_mm_act(sum, mode, other, bias_p, idx, col);
 }
+
+#undef ROCM_MM_BOUNDS
+#undef ROCM_MM_BF16_BOUNDS
+#undef ROCM_MM_RED_BOUNDS
+#undef ROCM_MM_MV_THREADS
+#undef ROCM_MM_K128_THREADS
+#undef ROCM_MM_F32_THREADS
+#undef ROCM_MM_RED_THREADS
 
 #endif

@@ -21,7 +21,7 @@ pub(crate) fn select(
 fn whole(t: &TensorType, axes: usize) -> bool {
     match t.placement {
         Placement::Replicated => true,
-        Placement::Split { axis }
+        Placement::Split { axis, .. }
         | Placement::Owned { axis }
         | Placement::Group {
             axis,
@@ -53,27 +53,32 @@ fn gather(table: &TensorType, ids: &TensorType) -> Result<TensorType, TypeError>
     let placement = match table.placement {
         Replicated => Replicated,
         // Ranks without the row hold zeros.
-        Split { axis: 0 } => Routed,
-        Split { axis } => Split {
+        Split { axis: 0, .. } => Routed,
+        Split { axis, groups } => Split {
             axis: axis - 1 + lead,
+            groups,
         },
         Group {
             axis,
             tp,
             outer: Outer::Split,
+            groups,
         } if axis > 0 => Group {
             axis: axis - 1 + lead,
             tp,
             outer: Outer::Routed,
+            groups,
         },
         Group {
             axis,
             tp,
             outer: Outer::Replicated,
+            groups,
         } if axis > 0 => Group {
             axis: axis - 1 + lead,
             tp,
             outer: Outer::Replicated,
+            groups,
         },
         Partial | Routed | Owned { .. } | Group { .. } => {
             return Err(ErrorKind::Placement
@@ -100,16 +105,24 @@ fn take(dims: &[Dim], x: &TensorType, ids: &TensorType) -> Result<TensorType, Ty
     need(ids.dtype.is_int(), ErrorKind::DType, || {
         format!("take indices must be integers, got {:?}", ids.dtype)
     })?;
+    let last_split = matches!(
+        (x.placement, ids.placement),
+        (
+            Placement::Split { axis: ax, .. },
+            Placement::Split { axis: ai, .. }
+        ) if ax == lead as u32 && ai == lead as u32
+    );
     need(
-        matches!(x.placement, Placement::Replicated | Placement::Split { .. })
-            && ids.placement == x.placement,
+        (matches!(x.placement, Placement::Replicated | Placement::Split { .. })
+            && ids.placement == x.placement)
+            || last_split,
         ErrorKind::Placement,
         || format!("take cannot read {:?} at {:?}", x.placement, ids.placement),
     )?;
     Ok(TensorType {
         shape: ids.shape.clone(),
         dtype: x.dtype,
-        placement: x.placement,
+        placement: ids.placement,
     })
 }
 
@@ -130,10 +143,15 @@ fn top_k(dims: &[Dim], k: &DimExpr, x: &TensorType) -> Result<TensorType, TypeEr
     )?;
     let mut shape = x.shape.0.clone();
     *shape.last_mut().expect("rank checked") = k.clone();
+    let last = x.rank() as u32 - 1;
+    let placement = match x.placement {
+        Placement::Split { axis, .. } if axis == last => Placement::split(axis),
+        other => other,
+    };
     Ok(TensorType {
         shape: Shape(shape),
         dtype: DType::U32,
-        placement: x.placement,
+        placement,
     })
 }
 
@@ -172,13 +190,14 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                 ErrorKind::Shape,
                 || format!("reshape {} to {s} changes the element count", x.shape),
             )?;
-            if let Placement::Split { axis } = x.placement {
+            if let Placement::Split { axis, groups } = x.placement {
                 let to = moved_axis(dims, &x.shape, s, axis)?;
                 need(to.is_some(), ErrorKind::Placement, || {
                     format!("reshape {} to {s} breaks split axis {axis}", x.shape)
                 })?;
                 out.placement = Placement::Split {
                     axis: to.expect("checked"),
+                    groups,
                 };
             } else if let Placement::Owned { axis } = x.placement {
                 let to = moved_axis(dims, &x.shape, s, axis)?;
@@ -192,7 +211,13 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                 out.placement = Placement::Owned {
                     axis: to.expect("checked"),
                 };
-            } else if let Placement::Group { axis, tp, outer } = x.placement {
+            } else if let Placement::Group {
+                axis,
+                tp,
+                outer,
+                groups,
+            } = x.placement
+            {
                 need(outer != Outer::Split, ErrorKind::Placement, || {
                     format!("reshape {} to {s} breaks 2D group split", x.shape)
                 })?;
@@ -204,6 +229,7 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                     axis: to.expect("checked"),
                     tp,
                     outer,
+                    groups,
                 };
             }
             out.shape = s.clone();
@@ -233,7 +259,7 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
             need(
                 !matches!(
                     x.placement,
-                    Placement::Split { axis: p }
+                    Placement::Split { axis: p, .. }
                         | Placement::Owned { axis: p }
                         | Placement::Group { axis: p, .. } if p == *axis
                 ) && !matches!(
@@ -276,13 +302,22 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                     .map(|&i| x.shape.0[i as usize].clone())
                     .collect(),
             );
-            if let Placement::Split { axis } = x.placement {
+            if let Placement::Split { axis, groups } = x.placement {
                 let to = perm.iter().position(|&i| i == axis).expect("checked");
-                out.placement = Placement::Split { axis: to as u32 };
+                out.placement = Placement::Split {
+                    axis: to as u32,
+                    groups,
+                };
             } else if let Placement::Owned { axis } = x.placement {
                 let to = perm.iter().position(|&i| i == axis).expect("checked");
                 out.placement = Placement::Owned { axis: to as u32 };
-            } else if let Placement::Group { axis, tp, outer } = x.placement {
+            } else if let Placement::Group {
+                axis,
+                tp,
+                outer,
+                groups,
+            } = x.placement
+            {
                 need(
                     outer != Outer::Split || perm.first() == Some(&0),
                     ErrorKind::Placement,
@@ -293,6 +328,7 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                     axis: to as u32,
                     tp,
                     outer,
+                    groups,
                 };
             }
         }
@@ -317,7 +353,7 @@ pub(crate) fn concat(
     })?;
     let on_last = matches!(
         a.placement,
-        Placement::Split { axis }
+        Placement::Split { axis, .. }
             | Placement::Owned { axis }
             | Placement::Group { axis, .. } if axis == lead as u32
     );

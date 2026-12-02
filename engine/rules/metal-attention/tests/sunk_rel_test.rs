@@ -4,10 +4,11 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 
+use tessera_codegen::kept;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, PathSeg, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Limits, Pins, Plan, Platform, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
@@ -199,13 +200,12 @@ fn sunk_fuses_rel_proj() {
         }
     }
 
-    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+    let Some(settings) = runs().into_iter().find(|s| {
+        let plat = Device::guess(s).platform;
+        s.gpu().is_some() && plat.backend == "metal" && plat.limits.msl_bfloat
+    }) else {
         return;
     };
-    let plat = Device::guess(&settings).platform;
-    if plat.backend != "metal" || !plat.limits.msl_bfloat {
-        return;
-    }
     let mut draws = Noise(109);
     for c in cases {
         let g = fused_rel_graph(c);
@@ -218,39 +218,74 @@ fn sunk_fuses_rel_proj() {
                     raw_w.floats().unwrap().to_vec()
                 };
                 let weights = [Tensor::f32(vec![c.win, 16], w_data)];
-                let (mut store, mut runner): (Store, Option<Box<dyn Run>>) =
-                    (Store::default(), None);
-                for launch in LAUNCHES {
-                    let inputs = feeds(c, launch, &mut draws);
-                    let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
-                    let device = Device::guess(&settings)
-                        .favoring(METAL)
-                        .pinned(Pins::all(form).kept(kv_form));
-                    let plan = lower(&g, 0, &sizes(launch), &device).unwrap();
-                    assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
-                    let r = match runner.as_mut() {
-                        Some(r) => {
-                            r.replan(&plan).unwrap();
-                            r
-                        }
-                        None => {
-                            let mut opened = open(plan, &settings).unwrap();
-                            opened.load(0, weights[0].view()).unwrap();
-                            runner.insert(opened)
-                        }
-                    };
-                    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                    let got = r.run(&views).unwrap().remove(0);
-                    let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-                    assert!(
-                        cos > 0.9999,
-                        "{c:?} w={} kv={} on {launch:?}: cos {cos}",
-                        form.name(),
-                        kv_form.name()
-                    );
-                }
+                run_rel_launches(
+                    Device::guess(&settings),
+                    &|p| open(p, &settings).unwrap(),
+                    &g,
+                    c,
+                    &weights,
+                    form,
+                    kv_form,
+                    None,
+                    0.9999,
+                    &mut draws,
+                );
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rel_launches(
+    mut base_device: Device,
+    open_plan: &dyn Fn(Plan) -> Box<dyn Run>,
+    g: &Graph,
+    c: RelCase,
+    weights: &[Tensor],
+    form: &'static dyn tessera_lower::form::Load,
+    kv_form: &'static dyn tessera_lower::form::Load,
+    layout: Option<&'static dyn kept::Layout>,
+    min_cos: f32,
+    draws: &mut Noise,
+) {
+    base_device = base_device
+        .favoring(METAL)
+        .pinned(Pins::all(form).kept(kv_form));
+    if let Some(l) = layout {
+        base_device.kept = l;
+    }
+    let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+    for launch in LAUNCHES {
+        let inputs = feeds(c, launch, draws);
+        let want = run_kept(g, weights, &mut store, 0, &inputs).unwrap();
+        let plan = lower(g, 0, &sizes(launch), &base_device).unwrap();
+        assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
+        let r = match runner.as_mut() {
+            Some(r) => {
+                r.replan(&plan).unwrap();
+                r
+            }
+            None => {
+                let table = plan.table;
+                let mut opened = open_plan(plan);
+                opened.load(0, weights[0].view()).unwrap();
+                if layout.is_some()
+                    && let Some(t) = table
+                {
+                    let ps: Vec<u8> = (0..t.len as u32).rev().flat_map(u32::to_le_bytes).collect();
+                    opened.held_mut().upload(t, &ps).unwrap();
+                }
+                runner.insert(opened)
+            }
+        };
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        let got = r.run(&views).unwrap().remove(0);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(
+            cos > min_cos,
+            "{c:?} {} {launch:?}: cos {cos}",
+            kv_form.name()
+        );
     }
 }
 
@@ -304,4 +339,38 @@ fn sunk_bf16_odd_nan() {
     for i in 1..c.width {
         assert!((got_last[i] - want_last[i]).abs() < 2e-2, "col {i}");
     }
+}
+
+/// Paged FP8 KV with reversed page table matches interpreter.
+#[test]
+fn sunk_paged_fp8() {
+    let Some(settings) = runs().into_iter().find(|s| {
+        let plat = Device::guess(s).platform;
+        s.gpu().is_some() && plat.backend == "metal" && plat.limits.msl_bfloat
+    }) else {
+        return;
+    };
+    let mut draws = Noise(131);
+    let c = RelCase {
+        mask: Mask::Causal,
+        heads: 4,
+        kv_heads: 2,
+        width: 128,
+        sinks: 1,
+        win: 48,
+    };
+    let g = fused_rel_graph(c);
+    let weights = [noise(vec![c.win, 16], &mut draws)];
+    run_rel_launches(
+        Device::guess(&settings),
+        &|p| open(p, &settings).unwrap(),
+        &g,
+        c,
+        &weights,
+        F32_FORM,
+        FP8_FORM,
+        kept::named("paged"),
+        0.995,
+        &mut draws,
+    );
 }

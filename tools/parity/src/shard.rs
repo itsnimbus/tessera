@@ -58,7 +58,7 @@ pub fn shards(spec: &Spec) {
     let inputs: Vec<Tensor> = g.entries[0].inputs.iter().map(|p| draw(&p.ty)).collect();
     // Each rank holds its own matrices of every set.
     for w in sharded.weights.iter().filter(|w| w.ty.rank() == 3) {
-        assert_eq!(w.ty.placement, Placement::Split { axis: 0 }, "{:?}", w.path);
+        assert_eq!(w.ty.placement, Placement::split(0), "{:?}", w.path);
     }
     let want = run(&g, &weights, 0, &inputs).unwrap();
     let two = run_ranks(&sharded, &weights, 0, &inputs, RANKS).unwrap();

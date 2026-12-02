@@ -7,15 +7,18 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Mask, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Attn, Draft, Kernel, Launch, Load, Needs, Read, Source, Step, T, Tree, knob,
-    module::LANES, sites,
+    Arg, Attn, Draft, Kernel, Launch, Load, Needs, Read, Source, Step, T, Tree, module::LANES,
+    sites,
 };
 
 pub mod sunk;
 use sunk::{fold_tiles, fold_tiles_inline, restore, restore_inline};
 
-knob!("flash", "bk", 16, 32);
-knob!("flash", "held", 0, 1);
+tessera_lower::knob_table! {
+    kernel "flash";
+    bk, knob 16..=32, unset;
+    held, knob 0..=1, unset;
+}
 
 /// Queries one group handles.
 pub(crate) const BQ: u32 = 32;
@@ -959,20 +962,17 @@ fn check_flash(site: &sites::Attend) -> Result<(), String> {
 
 /// Scale the queries, then attend by tiles.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Attend = tree.site(at)?;
-    if site.packed.is_some() {
-        return None;
-    }
+    let site = tree
+        .site::<sites::Attend>(at)
+        .filter(|s| s.packed.is_none())?;
     check_flash(&site).ok()?;
     let w = site.sizes.width;
     if site.rows.is_some() {
         return site.ragged(crate::flash_rows::FlashRows(site.sizes));
     }
-    let want_bk = tree.knobs.get("flash", "bk").map(|v| v as u32);
-    if want_bk.is_some_and(|bk| bk != 16 && bk != 32) {
-        return None;
-    }
-    let want_held = tree.knobs.get("flash", "held").map(|v| v != 0);
+    let tune = Tune::of(&tree.knobs);
+    let want_bk = tune.bk().map(|v| v as u32);
+    let want_held = tune.held().map(|v| v != 0);
     // Each way: scaling, then flash. Held queries need one slice.
     let mut drafts = Vec::new();
     let ways = WAYS.into_iter().filter(|&(bk, held)| {
@@ -990,10 +990,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 fn why_not(tree: &Tree, at: T) -> Option<String> {
-    let site: sites::Attend = tree.site(at)?;
-    if site.packed.is_some() {
-        return None;
-    }
+    let site = tree
+        .site::<sites::Attend>(at)
+        .filter(|s| s.packed.is_none())?;
     check_flash(&site).err()
 }
 

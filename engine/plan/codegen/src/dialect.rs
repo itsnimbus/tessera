@@ -41,6 +41,8 @@ pub struct Text {
     /// Functions the body calls, each once.
     pub headers: Vec<String>,
     pub body: String,
+    /// Lanes per SIMD group, to pick the tile layout.
+    pub lanes: usize,
 }
 
 /// A pointer to a buffer's bytes.
@@ -556,7 +558,7 @@ impl Text {
             }
             Dialect::Cuda => {
                 let index = "    f_pdl_wait();\n    f_pdl_go();\n    u32 gid = blockIdx.x * blockDim.x + threadIdx.x;\n    u32 lid = threadIdx.x;\n";
-                let head = format!("{}{}", head(dialect), crate::tile::cuda());
+                let head = format!("{}{}", head(dialect), crate::tile::cuda(self.lanes));
                 let kind = match group {
                     Some(n) => format!("extern \"C\" __global__ void __launch_bounds__({n})"),
                     None => "extern \"C\" __global__ void".into(),
@@ -564,7 +566,7 @@ impl Text {
                 (head, kind, index)
             }
             Dialect::OpenCl => (
-                head(dialect),
+                format!("{}{}", head(dialect), crate::tile::OPENCL),
                 "__attribute__((intel_reqd_sub_group_size(32))) kernel void".into(),
                 "    u32 gid = get_global_id(0);\n    u32 lid = get_local_id(0);\n",
             ),

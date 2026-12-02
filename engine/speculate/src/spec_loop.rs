@@ -1,15 +1,18 @@
 //! Shared SPMD speculative decode loop and device tap helpers.
 
 use crate::spec_len::SpecStats;
-use tessera_engine_comm::{Reader, Writer};
+use std::cell::RefCell;
+use std::rc::Rc;
+use tessera_engine_comm::{Error as CommError, Reader, Transport, Writer};
 use tessera_engine_hooks::guide::{MinTokens, Rules, Stacked, settle, walk};
 use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
-use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, take};
+use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, take_lp};
 use tessera_engine_hooks::{
-    Allowed, Error, Event, Guide, Head, Hooks, Reason, Request, Row, TapsBuf,
+    Allowed, Error, Event, Guide, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob,
 };
+use tessera_graph::DType;
 use tessera_lower::Slot;
-use tessera_run::{Error as RunError, Run};
+use tessera_run::{AddNorm, Error as RunError, Run, Sum};
 
 /// Wire tag identifying an SPMD speculative request header.
 const SPEC_REQ_TAG: u32 = 1;
@@ -17,16 +20,7 @@ const SPEC_REQ_TAG: u32 = 1;
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;
 
-/// Device-to-device copy descriptor for one drafter input span.
-#[derive(Clone, Copy)]
-pub(crate) struct D2dCopy {
-    pub input: usize,
-    pub src: u64,
-    pub dst_row: usize,
-    pub rows: usize,
-    pub pad_to: usize,
-    pub width: usize,
-}
+pub(crate) use tessera_engine_hooks::dfly::DflyCopy as D2dCopy;
 
 /// Copies `rows` at `dst_row` and pads tail to `pad_to`.
 pub(crate) fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: D2dCopy) -> Result<(), Error> {
@@ -262,32 +256,6 @@ pub(crate) fn span(
     }
 }
 
-fn prompt_rows(tokens: &[u32], pos: usize) -> Vec<Row> {
-    let mut rows = Vec::with_capacity(tokens.len());
-    span(&mut rows, 0, pos, tokens.iter().copied());
-    rows
-}
-
-fn accept_token(
-    request: &Request,
-    st: &mut LoopState,
-    id: u32,
-    lead: bool,
-    emit: &mut dyn FnMut(Event) -> bool,
-) -> Option<Reason> {
-    let LoopState { stats, stopped, .. } = st;
-    take(request, &mut st.sim_emitted, id, || {
-        if lead && !*stopped {
-            stats.emitted += 1;
-            if !emit(Event::Token(id)) {
-                *stopped = true;
-                let _ = emit(Event::Done(Reason::Stop));
-            }
-        }
-        true
-    })
-}
-
 /// Shared SPMD greedy speculative decode loop for all drafters.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_speculate<D, S>(
@@ -327,7 +295,7 @@ pub(crate) fn run_speculate<D, S>(
     };
     let mut request = spec_req.request;
     let mut sampler = Sampler::new(request.sampling);
-    let sampling = !sampler.greedy();
+    let sampling = !request.fast_greedy();
     let mut prompt = std::mem::take(&mut request.tokens);
     let mut guide = request.guide.take();
     if request.min_tokens > 0 && !request.stop.is_empty() {
@@ -372,7 +340,8 @@ pub(crate) fn run_speculate<D, S>(
         let mut pos = 0usize;
         while pos < end {
             let len = step.min(end - pos);
-            let rows = prompt_rows(&prompt[pos..pos + len], pos);
+            let mut rows = Vec::with_capacity(len);
+            span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
             if need_taps {
                 let taps = target.step_taps_only(&rows)?;
                 on_chunk(target, drafter, pos, &prompt, len, taps)?;
@@ -381,16 +350,17 @@ pub(crate) fn run_speculate<D, S>(
             }
             pos += len;
         }
-        let last_rows = prompt_rows(&prompt[pos..], pos);
-        let (mut anchor, taps) = if sampling {
+        let mut last_rows = Vec::with_capacity(n - pos);
+        span(&mut last_rows, 0, pos, prompt[pos..].iter().copied());
+        let (mut anchor, anchor_lp, taps) = if sampling {
             let (mut logits, _, taps) = target.logits_local(&last_rows, &[0], need_taps, false)?;
-            let (allowed, edits) = match &guided {
-                Some(g) => (Some(&g.next.0), g.next.1.as_slice()),
-                None => (None, &[][..]),
-            };
-            (sampler.draw_row(&mut logits, allowed, edits), taps)
+            let (allowed, edits) = guided
+                .as_ref()
+                .map_or((None, &[][..]), |g| (Some(&g.next.0), &g.next.1[..]));
+            let (id, lp) = sampler.draw_lp(&mut logits, allowed, edits, request.logprobs);
+            (id, lp, taps)
         } else {
-            match &guided {
+            let (id, taps) = match &guided {
                 Some(g) => target.pick_last(&last_rows, &g.next, need_taps)?,
                 None => {
                     let last = [last_rows.len() as u32 - 1];
@@ -403,10 +373,18 @@ pub(crate) fn run_speculate<D, S>(
                     )?;
                     (ids[0], taps)
                 }
-            }
+            };
+            (id, None, taps)
         };
         fnv_u32(&mut st.hash, anchor);
-        if let Some(reason) = take_one(&mut guided, &request, &mut st, anchor, lead, emit) {
+        if let Some(reason) = take_one(
+            &mut guided,
+            &request,
+            &mut st,
+            (anchor, anchor_lp),
+            lead,
+            emit,
+        ) {
             break 'run Some(reason);
         }
         if !ranked && st.stopped {
@@ -441,25 +419,35 @@ pub(crate) fn run_speculate<D, S>(
                 [anchor].into_iter().chain(block.iter().copied()),
             );
             // A drafted round also reads taps.
-            let (accepted, bonus, posterior, block_taps) = if sampling {
+            let (accepted, bonus, posterior, block_taps, mut step_lps) = if sampling {
                 match &guided {
                     Some(g) if !drafted => {
                         let last = [verify.len() as u32 - 1];
                         let (mut logits, _, _) =
                             target.logits_local(&verify, &last, false, false)?;
-                        let id = sampler.draw_row(&mut logits, Some(&g.next.0), &g.next.1);
+                        let (id, lp) = sampler.draw_lp(
+                            &mut logits,
+                            Some(&g.next.0),
+                            &g.next.1,
+                            request.logprobs,
+                        );
                         let post = block.iter().copied().chain([id]).collect();
-                        (block.len(), id, post, None)
+                        (block.len(), id, post, None, vec![lp])
                     }
                     _ => {
                         let all: Vec<u32> = (0..verify.len() as u32).collect();
-                        // A drafted verify leaves its state for `commit`.
                         let (mut logits, vocab, taps) =
                             target.logits_local(&verify, &all, drafted, drafted)?;
-                        let (acc, bonus) =
-                            sampler.verify(&block, &mut logits, vocab, &rules, fixed);
+                        let (acc, bonus, lps) = sampler.verify_lps(
+                            &block,
+                            &mut logits,
+                            vocab,
+                            &rules,
+                            fixed,
+                            request.logprobs,
+                        );
                         let post = block[..acc].iter().copied().chain([bonus]).collect();
-                        (acc, bonus, post, taps)
+                        (acc, bonus, post, taps, lps)
                     }
                 }
             } else {
@@ -471,13 +459,12 @@ pub(crate) fn run_speculate<D, S>(
                     _ => {
                         let all: Vec<u32> = (0..verify.len() as u32).collect();
                         let head = target.head_of(&rules)?;
-                        // A drafted verify leaves its state for `commit`.
                         target.launch_local(&verify, &all, head, drafted, drafted)?
                     }
                 };
                 post[..fixed].copy_from_slice(&block[..fixed]);
                 let (acc, bonus) = accept(&block, Target::Ids(&post));
-                (acc, bonus, post, taps)
+                (acc, bonus, post, taps, Vec::new())
             };
             if drafted {
                 target.commit(accepted + 1)?;
@@ -498,8 +485,14 @@ pub(crate) fn run_speculate<D, S>(
                 g.queue.clear();
             }
             let mut ended = None;
-            for id in block[fixed..accepted].iter().copied().chain([bonus]) {
-                ended = take_one(&mut guided, &request, &mut st, id, lead, emit);
+            for (idx, id) in block[fixed..accepted]
+                .iter()
+                .copied()
+                .chain([bonus])
+                .enumerate()
+            {
+                let lp = step_lps.get_mut(idx).and_then(Option::take);
+                ended = take_one(&mut guided, &request, &mut st, (id, lp), lead, emit);
                 if ended.is_some() {
                     break;
                 }
@@ -568,7 +561,16 @@ impl Guided {
     ) -> Option<Reason> {
         let queue = &mut self.queue;
         let out = settle(&mut *self.guide, |id| {
-            let reason = accept_token(request, st, id, lead, emit);
+            let lp = request.logprobs.map(|n| TokenLogprob::forced(id, n));
+            let reason = take_lp(
+                request,
+                &mut st.sim_emitted,
+                (&mut st.stats.emitted, &mut st.stopped),
+                id,
+                lp,
+                lead,
+                emit,
+            );
             if reason.is_none() {
                 queue.push(id);
             }
@@ -609,15 +611,133 @@ fn take_one(
     guided: &mut Option<Guided>,
     request: &Request,
     st: &mut LoopState,
-    id: u32,
+    (id, lp): (u32, Option<TokenLogprob>),
     lead: bool,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Option<Reason> {
     let Some(g) = guided else {
-        return accept_token(request, st, id, lead, emit);
+        return take_lp(
+            request,
+            &mut st.sim_emitted,
+            (&mut st.stats.emitted, &mut st.stopped),
+            id,
+            lp,
+            lead,
+            emit,
+        );
     };
     if g.guide.accept(id).is_err() {
         return Some(Reason::Guide);
     }
-    accept_token(request, st, id, lead, emit).or_else(|| g.settle(request, st, lead, emit))
+    take_lp(
+        request,
+        &mut st.sim_emitted,
+        (&mut st.stats.emitted, &mut st.stopped),
+        id,
+        lp,
+        lead,
+        emit,
+    )
+    .or_else(|| g.settle(request, st, lead, emit))
+}
+
+/// One transport shared by target and drafter in alternation.
+pub(crate) struct SharedTransport(pub(crate) Rc<RefCell<Box<dyn Transport>>>);
+
+impl Transport for SharedTransport {
+    fn rank(&self) -> u32 {
+        self.0.borrow().rank()
+    }
+
+    fn ranks(&self) -> u32 {
+        self.0.borrow().ranks()
+    }
+
+    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
+        self.0.borrow_mut().exchange(mine)
+    }
+}
+
+/// One persistent sum grid shared by target and drafter.
+pub(crate) struct SharedSum(pub(crate) Rc<RefCell<Box<dyn Sum>>>);
+
+impl Sum for SharedSum {
+    fn sum(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<(), RunError> {
+        self.0.borrow_mut().sum(from, to, len, wire)
+    }
+
+    fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, RunError> {
+        self.0.borrow_mut().sum_add_norm(args)
+    }
+
+    fn wire(&self) -> DType {
+        self.0.borrow().wire()
+    }
+
+    fn carries(&self, wire: DType) -> bool {
+        self.0.borrow().carries(wire)
+    }
+
+    fn shares_bus(&self) -> bool {
+        self.0.borrow().shares_bus()
+    }
+
+    fn gather(
+        &mut self,
+        from: u64,
+        to: u64,
+        part: usize,
+        total: usize,
+        rows: usize,
+    ) -> Result<bool, RunError> {
+        self.0.borrow_mut().gather(from, to, part, total, rows)
+    }
+
+    fn reduce_scatter(
+        &mut self,
+        from: u64,
+        to: u64,
+        start: usize,
+        len: usize,
+        total: usize,
+        wire: DType,
+    ) -> Result<bool, RunError> {
+        self.0
+            .borrow_mut()
+            .reduce_scatter(from, to, start, len, total, wire)
+    }
+
+    fn gather_rows(
+        &mut self,
+        from: u64,
+        to: u64,
+        start: usize,
+        part: usize,
+        total: usize,
+        wire: DType,
+    ) -> Result<bool, RunError> {
+        self.0
+            .borrow_mut()
+            .gather_rows(from, to, start, part, total, wire)
+    }
+
+    fn capturable(&self) -> bool {
+        self.0.borrow().capturable()
+    }
+
+    fn pause(&mut self) -> Result<(), RunError> {
+        self.0.borrow_mut().pause()
+    }
+
+    fn check(&mut self) -> Result<(), RunError> {
+        self.0.borrow_mut().check()
+    }
+
+    fn timing(&mut self, on: bool) {
+        self.0.borrow_mut().timing(on);
+    }
+
+    fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
+        self.0.borrow_mut().spent()
+    }
 }

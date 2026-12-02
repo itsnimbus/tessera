@@ -57,6 +57,10 @@ impl Slice {
 /// A checkpoint: slices listed up front, bytes read on demand.
 pub trait Offer: Send + Sync {
     fn slices(&self) -> Vec<Slice>;
+    /// Per-expert widths of a mixed trellis tensor.
+    fn mixed_widths(&self, _name: &str) -> Option<Vec<u32>> {
+        None
+    }
     /// Slice `name` widened to f32.
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error>;
     /// Slice `name` as its form's bytes.

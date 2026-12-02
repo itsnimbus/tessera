@@ -14,10 +14,12 @@ use std::sync::{
 };
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};
 use tessera_engine::{Engine, Event, Reason, Recipe, Request};
-use tessera_graph::DimName::{Embedding, Vocab};
+use tessera_engine_hooks::open_rank;
+use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs, Vocab};
 use tessera_graph::{Graph, Parts, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run, run_kept, run_ranks};
-use tessera_lower::{Settings, Wants};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Cache, Cluster, Device, Pins, Settings, Wants, Weight};
 use tessera_models::decoder::{Config, Swiglu, stepper};
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::mla;
@@ -63,6 +65,17 @@ fn dspine_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
         rank: 8,
         top_k: 4,
         eps: 1e-6,
+    });
+    cfg
+}
+
+fn dspark_cfg(spec: &TargetSpec, ctx: u64) -> dflash::Config {
+    let mut cfg = dflash::Config::toy(spec, 4, 0, 1, ctx);
+    cfg.sliding_window = Some(16);
+    cfg.sample_from_anchor = true;
+    cfg.markov = Some(dflash::MarkovConfig {
+        rank: 8,
+        confidence: Some(true),
     });
     cfg
 }
@@ -246,6 +259,25 @@ fn dspine_bridge() {
     assert!(stats.emitted == 8 && stats.steps > 0);
 }
 
+#[test]
+fn dspark_markov() {
+    let mut t_cfg = Config::toy(1, 24);
+    t_cfg.tied = false;
+    t_cfg.stack.taps = vec![1, 2];
+    let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
+    let t_weights = weights(&t_graph, &mut Noise(59));
+    let spec = target_spec(
+        t_cfg.stack.vocab,
+        t_cfg.stack.hidden,
+        t_cfg.stack.layers,
+        false,
+    );
+    let d_graph = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));
+    let d_weights = weights(&d_graph, &mut Noise(61));
+    let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 8, false);
+    assert!(stats.emitted == 8 && stats.steps > 0);
+}
+
 fn verify_tp_pair(
     t_graph: &Graph,
     t_seed: u64,
@@ -307,6 +339,18 @@ fn verify_tp_pair(
     follower.join().unwrap();
 }
 
+fn toy_feeds(tap_w: usize) -> Vec<Tensor> {
+    vec![
+        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
+        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
+        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
+        Tensor::u32(vec![6], vec![0; 6]),
+    ]
+}
+
 fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
     let parts = Parts::even(2);
     let sharded = dflash::shard(g, &parts, &|_, _, _, _| true)
@@ -315,15 +359,7 @@ fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
         .wired(tessera_graph::DType::F32);
     let (vocab, tap_w) = (dim_max(g, Vocab), dim_max(g, Embedding));
     let w = weights(g, &mut Noise(seed));
-    let feeds = vec![
-        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
-        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
-        Tensor::u32(vec![4], vec![0; 4]),
-        Tensor::u32(vec![4], vec![5; 4]),
-        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
-        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
-        Tensor::u32(vec![6], vec![0; 6]),
-    ];
+    let feeds = toy_feeds(tap_w);
     let (want, got) = check_sharded_head(g, &sharded, &w, &feeds);
     for (a, b) in got[1]
         .floats()
@@ -373,6 +409,59 @@ fn tp_drafter_matches_one() {
 
     let d3_g = dflash::stepper::<Norm>(&dspine_cfg(&spec, 24));
     verify_tp_pair(&t_graph, 61, &d3_g, 73, true, false);
+
+    let d4_g = dflash::stepper::<Norm>(&dspark_cfg(&spec, 24));
+    let parts = Parts::even(2);
+    let d4_sharded = dflash::shard(&d4_g, &parts, &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(tessera_graph::DType::F32);
+    let d4_vocab = dim_max(&d4_g, Vocab);
+    let d4_tap_w = dim_max(&d4_g, Embedding);
+    let d4_w = weights(&d4_g, &mut Noise(79));
+    let d4_feeds = toy_feeds(d4_tap_w);
+    let (d4_want, d4_got) = check_sharded_head(&d4_g, &d4_sharded, &d4_w, &d4_feeds);
+    for (a, b) in d4_got[1]
+        .floats()
+        .unwrap()
+        .iter()
+        .zip(d4_want[1].floats().unwrap())
+    {
+        assert!((a - b).abs() < 1e-3 * b.abs().max(1.0), "{a} vs {b}");
+    }
+    let d4_gathers = plan_gathers(
+        &d4_sharded,
+        &parts,
+        4,
+        Wants::roles(&d4_sharded, 0, &[Role::Tokens, Role::Taps]),
+    );
+    assert_eq!(
+        d4_gathers.iter().filter(|&&n| n == 4).count(),
+        4,
+        "missing per-step top-k gathers: {d4_gathers:?}"
+    );
+    assert!(
+        !d4_gathers.contains(&(4 * d4_vocab))
+            && d4_gathers.iter().filter(|&&n| n == d4_vocab).count() <= 1,
+        "full logits gather remained: {d4_gathers:?}"
+    );
+    let d4_logits_gathers = plan_gathers(
+        &d4_sharded,
+        &parts,
+        4,
+        Wants::role(&d4_sharded, 0, Role::Logits),
+    );
+    assert!(
+        d4_logits_gathers.iter().filter(|&&n| n == d4_vocab).count() >= 4,
+        "missing logits gathers: {d4_logits_gathers:?}"
+    );
+    let w2 = d4_sharded
+        .weights
+        .iter()
+        .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
+        .unwrap();
+    assert!(w2.ty.placement != tessera_graph::Placement::Replicated);
+    verify_tp_pair(&t_graph, 61, &d4_g, 79, false, true);
 
     let rot_spec = target_spec(32, 256, 2, false);
     let mut rot_cfg = dflash2_cfg(&rot_spec, 24);
@@ -452,15 +541,7 @@ fn rotated_hadamard_guard() {
     }
     let tap_w = dim_max(&rot_g, Embedding);
     let w = weights(&rot_g, &mut Noise(83));
-    let feeds = vec![
-        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
-        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
-        Tensor::u32(vec![4], vec![0; 4]),
-        Tensor::u32(vec![4], vec![5; 4]),
-        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
-        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
-        Tensor::u32(vec![6], vec![0; 6]),
-    ];
+    let feeds = toy_feeds(tap_w);
     let want = run(&rot_g, &w, 0, &feeds).unwrap();
     let got = run_ranks(&sharded, &w, 0, &feeds, 4).unwrap();
     assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
@@ -547,4 +628,99 @@ fn tp_early_stop() {
     assert_eq!(collect_ids(&after).len(), 5);
     target.dismiss().unwrap();
     follower.join().unwrap();
+}
+
+#[test]
+fn dflash_tp3_ragged() {
+    let spec = target_spec(64, 32, 2, false);
+    let mut cfg = dflash2_cfg(&spec, 24);
+    cfg.stack.heads = 8;
+    cfg.kv_heads = 4;
+    cfg.stack.head_dim = 4;
+    cfg.stack.ffn = 64;
+    let g = dflash::stepper::<Norm>(&cfg);
+    let sharded = dflash::shard(&g, &Parts::even(3), &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(tessera_graph::DType::F32);
+    let tap_w = dim_max(&g, Embedding);
+    let w = weights(&g, &mut Noise(91));
+    let feeds = toy_feeds(tap_w);
+    let want = run(&g, &w, 0, &feeds).unwrap();
+    let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
+    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+    for (a, b) in got[1]
+        .floats()
+        .unwrap()
+        .iter()
+        .zip(want[1].floats().unwrap())
+    {
+        assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
+    }
+}
+
+#[test]
+fn bf16_store_tp2() {
+    let spec = target_spec(1024, 16, 2, false);
+    let g = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 1, 24));
+    let sh = dflash::shard(&g, &Parts::even(2), &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(tessera_graph::DType::F32);
+    let tap_w = dim_max(&g, Embedding);
+    let mk_w = |g: &Graph, pos: usize, neg: usize| {
+        let mut w = weights(g, &mut Noise(83));
+        let at = g
+            .weights
+            .iter()
+            .position(|wt| matches!(wt.path.last(), Some(PathSeg::Field(f)) if f == "head"))
+            .unwrap();
+        let cols = w[at].shape[1];
+        let mut d = vec![0.0f32; w[at].shape[0] * cols];
+        d[pos * cols..(pos + 1) * cols].fill(100.0);
+        d[neg * cols..(neg + 1) * cols].fill(-100.0);
+        w[at] = Tensor::f32(w[at].shape.clone(), d);
+        w
+    };
+    for (pos, neg) in [(333usize, 335usize), (777, 779)] {
+        let want = run_ranks(&sh, &mk_w(&g, pos, neg), 0, &toy_feeds(tap_w), 2).unwrap()[0]
+            .indices()
+            .unwrap()
+            .to_vec();
+        let run_one = move |g: Graph, sh: Graph, rank: u32, sums: Sockets| {
+            let s = host_settings();
+            let dev = Device::guess(&s)
+                .pinned(Pins::default().activations(BF16_FORM))
+                .zoned(Cluster::two("a", "b"))
+                .ranked(vec![0, 1])
+                .uneven(Parts::even(2).0)
+                .as_rank(rank);
+            let dims = [
+                (Seqs, 1),
+                (Rows, 2),
+                (Context, 6),
+                (Segments, 1),
+                (Picks, 1),
+            ];
+            let plan = Cache::default()
+                .wanting(&sh, 0, Wants::role(&sh, 0, Role::Tokens), &dims, &[], &dev)
+                .unwrap()
+                .0
+                .clone();
+            let mut r = open_rank(plan, &s, sums, None).unwrap();
+            for (i, t) in mk_w(&g, pos, neg).iter().enumerate() {
+                r.load_weight(i as u32, &Weight::Floats(t.clone())).unwrap();
+            }
+            let f = toy_feeds(tap_w);
+            let v: Vec<_> = f.iter().map(Tensor::view).collect();
+            r.run(&v).unwrap()[0].indices().unwrap().to_vec()
+        };
+        let [[s0, s1], _] = loopback_links();
+        let (g1, sh1) = (g.clone(), sh.clone());
+        let h1 = std::thread::spawn(move || run_one(g1, sh1, 1, s1));
+        let got0 = run_one(g.clone(), sh.clone(), 0, s0);
+        assert_eq!(got0, h1.join().unwrap());
+        assert_eq!(got0, want);
+        assert!(got0.iter().all(|&id| id == pos || id == neg));
+    }
 }

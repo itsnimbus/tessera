@@ -56,6 +56,10 @@ pub enum Outer {
     Routed,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// How a tensor lies across ranks after sharding.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -63,6 +67,8 @@ pub enum Placement {
     /// Each rank holds a slice of this axis.
     Split {
         axis: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        groups: u32,
     },
     /// Per-rank partial sums. An all-reduce makes it whole.
     Partial,
@@ -77,7 +83,16 @@ pub enum Placement {
         axis: u32,
         tp: u32,
         outer: Outer,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        groups: u32,
     },
+}
+
+impl Placement {
+    /// Even proportional split along `axis`.
+    pub const fn split(axis: u32) -> Self {
+        Self::Split { axis, groups: 0 }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

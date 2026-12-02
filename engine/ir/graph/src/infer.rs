@@ -8,6 +8,7 @@ use crate::node::{Graph, GroupIndex, Op, Qsa, View};
 use crate::select;
 use crate::types::{DType, Outer, Placement, TensorType};
 use attend::{attend, heads_fit};
+pub(crate) use rows::keeps_zero;
 use rows::{mean, mix, row, shift};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,8 +229,11 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
         (Replicated, Replicated) => Replicated,
         // Zero rows stay zero, so routed rows stay routed.
         (Replicated | Routed, Routed) | (Routed, Replicated) => Routed,
-        (Replicated, Split { axis }) if axis == n => Split { axis: out_last },
-        (Split { axis }, Replicated) if (n..last).contains(&axis) => Split { axis },
+        (Replicated, Split { axis, groups }) if axis == n => Split {
+            axis: out_last,
+            groups,
+        },
+        (Split { axis, groups }, Replicated) if (n..last).contains(&axis) => Split { axis, groups },
         (Partial, Replicated) => Partial,
         // A whole weight serves any share of the rows.
         (Owned { axis }, Replicated) if axis < last && ((axis as usize) >= own || axis == 0) => {
@@ -240,28 +244,57 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
             };
             Owned { axis: out_axis }
         }
-        (Split { axis }, Split { axis: k }) if axis == last && k == n + 1 => Partial,
+        (
+            Split { axis, groups: gx },
+            Split {
+                axis: k,
+                groups: gw,
+            },
+        ) if axis == last && k == n + 1 && gx == gw => Partial,
         // Both split or owned along one shared batch axis.
-        (Split { axis }, Split { axis: k }) if axis == k && (axis as usize) < own => Split { axis },
+        (
+            Split { axis, groups: gx },
+            Split {
+                axis: k,
+                groups: gw,
+            },
+        ) if axis == k && (axis as usize) < own && gx == gw => Split { axis, groups: gx },
         (Owned { axis }, Owned { axis: k }) if axis == k && (axis as usize) < own => Owned { axis },
         // Subgroup-split weights keep the group split on output.
-        (Replicated, Group { axis, tp, outer }) if axis == n && outer != Outer::Split => Group {
+        (
+            Replicated,
+            Group {
+                axis,
+                tp,
+                outer,
+                groups,
+            },
+        ) if axis == n && outer != Outer::Split => Group {
             axis: out_last,
             tp,
             outer,
+            groups,
         },
         (
             Group {
                 axis,
                 tp,
                 outer: o1,
+                groups: g1,
             },
             Group {
                 axis: k,
                 tp: t2,
                 outer: o2,
+                groups: g2,
             },
-        ) if axis == last && k == n + 1 && tp == t2 && o1 != Outer::Split && o2 != Outer::Split => {
+        ) if axis == last
+            && k == n + 1
+            && tp == t2
+            && g1 == g2
+            && o1 != Outer::Split
+            && o2 != Outer::Split =>
+        {
             Partial
         }
         (xp, wp) => {
@@ -343,7 +376,7 @@ fn conv_rows(
     })?;
     conv_types(x, w)?;
     let want_kept = match x.placement {
-        Placement::Split { axis: 1 } => Placement::Split { axis: 2 },
+        Placement::Split { axis: 1, groups } => Placement::Split { axis: 2, groups },
         other => other,
     };
     side("conv state", kept, DType::F32, want_kept)?;
@@ -378,8 +411,19 @@ fn conv_types(x: &TensorType, w: &TensorType) -> Result<(), TypeError> {
     let last = x.rank() as u32 - 1;
     let w_axis = if w.rank() == 2 { 0 } else { last };
     let ok = (x.placement == Placement::Replicated && w.placement == Placement::Replicated)
-        || (x.placement == Placement::Split { axis: last }
-            && w.placement == Placement::Split { axis: w_axis });
+        || matches!(
+            (x.placement, w.placement),
+            (
+                Placement::Split {
+                    axis: xa,
+                    groups: xg
+                },
+                Placement::Split {
+                    axis: wa,
+                    groups: wg
+                }
+            ) if xa == last && wa == w_axis && xg == wg
+        );
     need(ok, ErrorKind::Placement, || {
         format!(
             "conv takes whole or channel-split tensors, got {:?} and {:?}",
@@ -428,9 +472,12 @@ fn delta_rows(dims: &[Dim], kept: &TensorType, a: &[&TensorType]) -> Result<Tens
         || "ragged delta needs matching floats and f32 state".into(),
     )?;
     let p = [v.placement, q.placement, k.placement, kept.placement];
-    let split = [Placement::Split { axis: 1 }; 4];
+    let split = matches!(
+        v.placement,
+        Placement::Split { axis: 1, groups } if p == [Placement::Split { axis: 1, groups }; 4]
+    );
     need(
-        p == [Placement::Replicated; 4] || p == split,
+        p == [Placement::Replicated; 4] || split,
         ErrorKind::Placement,
         || format!("ragged delta needs whole or head-split tensors, got {p:?}"),
     )?;

@@ -37,6 +37,7 @@ mod wire_test;
 use http::{Body, Request, Response};
 pub use images::base64;
 use responses::{MemoryStore, ResponseStore};
+pub(crate) use scattered_collect::declarative::{gather, scatter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
@@ -87,7 +88,9 @@ impl Models {
             ("GET", path) if HEALTH.contains(&path) => {
                 health(slots.all(|s| s.get().is_some()), fault, open)
             }
-            ("GET", "/version" | "/metrics") => route(self.pick(&request.body), request),
+            ("GET", "/version" | "/metrics") => {
+                route_with(self.pick(&request.body), &self.responses, request)
+            }
             ("POST", "/v1/messages") if fault.is_some() => {
                 messages::failed(fault.unwrap_or_default())
             }
@@ -96,13 +99,7 @@ impl Models {
             ("GET", path) if path.starts_with("/v1/models/") => {
                 model_card(slots, &path["/v1/models/".len()..], Some(&self.turns))
             }
-            _ => {
-                let slot = self.pick(&request.body);
-                if let Some(resp) = route_responses(slot, self.responses.clone(), request) {
-                    return resp;
-                }
-                route(slot, request)
-            }
+            _ => route_with(self.pick(&request.body), &self.responses, request),
         }
     }
 }
@@ -244,7 +241,7 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
 }
 
 /// Decodes `%XX` escapes in a URL path segment.
-fn decode_id(raw: &str) -> String {
+pub(crate) fn decode_id(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -408,14 +405,58 @@ fn embeddings(slot: &Slot, body: &[u8]) -> Response {
     }
 }
 
-tessera_engine::metric_registry!(API = "api");
-tessera_engine::metric!(COMPLETIONS in API = Counter "tessera:completion_requests_total", "Requests to /v1/completions.");
-tessera_engine::metric!(CHATS in API = Counter "tessera:chat_requests_total", "Requests to /v1/chat/completions.");
-tessera_engine::metric!(RESPONSES in API = Counter "tessera:response_requests_total", "Requests to /v1/responses.");
-tessera_engine::metric!(MESSAGES in API = Counter "tessera:messages_requests_total", "Requests to /v1/messages.");
-tessera_engine::metric!(EMBEDS in API = Counter "tessera:embedding_requests_total", "Requests to /v1/embeddings.");
-tessera_engine::metric!(DECISIONS in API = Counter "tessera:systemone_requests_total", "Requests to /v1/systemone.");
-tessera_engine::metric!(IMAGES in API = Counter "tessera:image_requests_total", "Requests to /v1/images/generations.");
+tessera_engine::metric_registry!(pub(crate) API = "api");
+
+/// Inputs passed to a registered HTTP route handler.
+pub(crate) struct RouteCtx<'a> {
+    pub slot: &'a Slot,
+    pub responses: &'a Arc<dyn ResponseStore>,
+    pub request: &'a Request,
+}
+
+/// One registered HTTP route.
+pub(crate) struct Route {
+    pub method: Option<&'static str>,
+    pub path: &'static str,
+    pub handle: fn(&RouteCtx) -> Option<Response>,
+}
+
+gather! {
+    #[gather]
+    pub(crate) static ROUTES: scattered_collect::ScatteredSlice<Route>;
+}
+
+/// Registers an exact, counted, or prefix HTTP route.
+macro_rules! endpoint {
+    (@add $method:expr, $path:literal, $handle:expr) => {
+        $crate::scatter! {
+            #[scatter($crate::ROUTES)]
+            static ROUTE: $crate::Route = $crate::Route { method: $method, path: $path, handle: $handle };
+        }
+    };
+    ($method:literal, $path:literal $(, $metric:literal, $help:literal)? => $handle:expr) => {
+        const _: () = {
+            $(use $crate::API; tessera_engine::metric!(COUNT in API = Counter $metric, $help);)?
+            fn call(ctx: &$crate::RouteCtx) -> Option<$crate::http::Response> {
+                let f: fn(&$crate::RouteCtx) -> $crate::http::Response = $handle;
+                $(let _ = $metric; COUNT.add(1);)?
+                Some(f(ctx))
+            }
+            $crate::endpoint!(@add Some($method), $path, call);
+        };
+    };
+    (prefix $path:literal => $handle:expr) => {
+        const _: () = { $crate::endpoint!(@add None, $path, $handle); };
+    };
+}
+pub(crate) use endpoint;
+
+endpoint!("GET", "/version" => |_| Response::json(200, &json!({"version": env!("CARGO_PKG_VERSION")})));
+endpoint!("POST", "/tokenize" => |ctx| tokenize(ctx.slot, &ctx.request.body));
+endpoint!("POST", "/detokenize" => |ctx| detokenize(ctx.slot, &ctx.request.body));
+endpoint!("POST", "/v1/completions", "tessera:completion_requests_total", "Requests to /v1/completions." => |ctx| answer::completions(ctx.slot, ctx.request));
+endpoint!("POST", "/v1/chat/completions", "tessera:chat_requests_total", "Requests to /v1/chat/completions." => |ctx| answer::chat_completions(ctx.slot, ctx.request));
+endpoint!("POST", "/v1/embeddings", "tessera:embedding_requests_total", "Requests to /v1/embeddings." => |ctx| embeddings(ctx.slot, &ctx.request.body));
 
 /// Shared default in-memory store for `route`.
 fn default_store() -> Arc<dyn ResponseStore> {
@@ -425,93 +466,45 @@ fn default_store() -> Arc<dyn ResponseStore> {
         .clone()
 }
 
-/// Routes stored `/v1/responses/{id}` read and delete requests.
-fn route_stored(store: &Arc<dyn ResponseStore>, method: &str, path: &str) -> Option<Response> {
-    let rest = path.strip_prefix("/v1/responses/")?;
-    match method {
-        "GET" => {
-            if let Some(raw) = rest.strip_suffix("/input_items") {
-                let id = decode_id(raw);
-                if id.is_empty() || raw.contains('/') {
-                    return Some(refuse(404, "no such route", None).into());
-                }
-                return Some(responses::input_items(&**store, &id));
-            }
-            let id = decode_id(rest);
-            if id.is_empty() || rest.contains('/') {
-                return Some(refuse(404, "no such route", None).into());
-            }
-            Some(responses::get(&**store, &id))
-        }
-        "DELETE" => {
-            let id = decode_id(rest);
-            if id.is_empty() || rest.contains('/') {
-                return Some(refuse(404, "no such route", None).into());
-            }
-            Some(responses::delete(&**store, &id))
-        }
-        _ => None,
-    }
-}
-
-/// Routes `/v1/responses` requests against `store`.
-pub(crate) fn route_responses(
+/// Dispatches `request` through the registered routes.
+pub(crate) fn route_with(
     slot: &Slot,
-    store: Arc<dyn ResponseStore>,
+    responses: &Arc<dyn ResponseStore>,
     request: &Request,
-) -> Option<Response> {
-    match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/v1/responses") => {
-            RESPONSES.add(1);
-            Some(responses::create(slot, store, request))
+) -> Response {
+    let ctx = RouteCtx {
+        slot,
+        responses,
+        request,
+    };
+    let (method, path) = (request.method.as_str(), request.path.as_str());
+    for prefix in [false, true] {
+        for r in ROUTES.iter() {
+            let hit = (r.path.ends_with('/') == prefix)
+                && (if prefix {
+                    path.starts_with(r.path)
+                } else {
+                    r.path == path
+                });
+            if hit
+                && r.method.is_none_or(|m| m == method)
+                && let Some(resp) = (r.handle)(&ctx)
+            {
+                return resp;
+            }
         }
-        (method, path) => route_stored(&store, method, path),
     }
+    refuse(404, "no such route", None).into()
 }
 
 /// Answers one request.
 pub fn route(slot: &Slot, request: &Request) -> Response {
-    let body = request.body.as_slice();
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", path) if HEALTH.contains(&path) => health(slot.get().is_some(), None, None),
-        ("GET", "/version") => Response::json(200, &json!({"version": env!("CARGO_PKG_VERSION")})),
         ("GET", "/v1/models") => cards(std::iter::once(slot), None),
         ("GET", path) if path.starts_with("/v1/models/") => {
             model_card(std::iter::once(slot), &path["/v1/models/".len()..], None)
         }
-        ("GET", "/metrics") => metrics::metrics(),
-        (method, path) if path.starts_with("/tune/") => task::tune_route(slot, method, path, body),
-        ("POST", "/tokenize") => tokenize(slot, body),
-        ("POST", "/detokenize") => detokenize(slot, body),
-        ("POST", "/v1/embeddings") => {
-            EMBEDS.add(1);
-            embeddings(slot, body)
-        }
-        ("POST", "/v1/images/generations") => {
-            IMAGES.add(1);
-            images::generations(slot, body)
-        }
-        ("POST", "/v1/completions") => {
-            COMPLETIONS.add(1);
-            answer::completions(slot, request)
-        }
-        ("POST", "/v1/chat/completions") => {
-            CHATS.add(1);
-            answer::chat_completions(slot, request)
-        }
-        ("POST", "/v1/responses") => {
-            RESPONSES.add(1);
-            responses::create(slot, default_store(), request)
-        }
-        ("POST", "/v1/messages") => {
-            MESSAGES.add(1);
-            messages::messages(slot, request)
-        }
-        ("POST", "/v1/systemone") => {
-            DECISIONS.add(1);
-            decide::systemone(slot, body)
-        }
-        (method, path) => route_stored(&default_store(), method, path)
-            .unwrap_or_else(|| refuse(404, "no such route", None).into()),
+        _ => route_with(slot, &default_store(), request),
     }
 }

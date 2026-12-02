@@ -405,7 +405,15 @@ impl<'a> Cover<'a> {
                 } else {
                     self.rules[ri]
                 };
-                let Some(drafts) = rule.propose.at(self.tree, t) else {
+                let drafts = if self.priced.is_some() {
+                    self.tree.knobs.set_rule(rule.name);
+                    let out = rule.propose.at(self.tree, t);
+                    self.tree.knobs.set_rule("");
+                    out
+                } else {
+                    rule.propose.at(self.tree, t)
+                };
+                let Some(drafts) = drafts else {
                     continue;
                 };
                 proposed = true;

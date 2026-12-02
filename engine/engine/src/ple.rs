@@ -9,6 +9,11 @@ use std::sync::Arc;
 use tessera_graph::{Bf16, E4M3};
 use tessera_mem::Tensor;
 
+mod pool;
+#[cfg(test)]
+mod pool_test;
+use pool::{MultiSpan, ReadPool, Span, advise_random, read_multi};
+
 /// On-disk row encoding for a PLE table.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PleRowFormat {
@@ -184,60 +189,6 @@ impl PleConfig {
 /// Maximum byte span for coalesced disk reads.
 const COALESCE_BYTES: u64 = 4096;
 
-struct Span {
-    at: u64,
-    bytes: usize,
-    start: usize,
-    end: usize,
-}
-
-fn read_spans(file: &File, spans: &[Span], buf: &mut [u8]) -> io::Result<()> {
-    // 64 preads saturate NVMe queue depth on random reads.
-    let threads = 64usize.min(spans.len());
-    if threads <= 1 {
-        let mut off = 0;
-        for s in spans {
-            file.read_exact_at(&mut buf[off..off + s.bytes], s.at)?;
-            off += s.bytes;
-        }
-        return Ok(());
-    }
-    let per = spans.len().div_ceil(threads);
-    let mut slices: Vec<(&[Span], &mut [u8])> = Vec::with_capacity(threads);
-    let mut rest = buf;
-    for chunk in spans.chunks(per) {
-        let len: usize = chunk.iter().map(|s| s.bytes).sum();
-        let (head, tail) = rest.split_at_mut(len);
-        slices.push((chunk, head));
-        rest = tail;
-    }
-    let mut err: Option<io::Error> = None;
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(slices.len());
-        for (chunk, dst) in slices {
-            handles.push(scope.spawn(move || -> io::Result<()> {
-                let mut off = 0;
-                for s in chunk {
-                    file.read_exact_at(&mut dst[off..off + s.bytes], s.at)?;
-                    off += s.bytes;
-                }
-                Ok(())
-            }));
-        }
-        for h in handles {
-            if let Err(e) = h.join().expect("ple reader")
-                && err.is_none()
-            {
-                err = Some(e);
-            }
-        }
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
 struct TableReader {
     file: File,
     cfg: Arc<PleTable>,
@@ -249,6 +200,7 @@ struct TableReader {
     mask: usize,
     read_buf: Vec<u8>,
     misses: Vec<(u64, usize)>,
+    spans: Vec<Span>,
 }
 
 fn hash_table_token(
@@ -302,6 +254,7 @@ fn hash_table_token(
 impl TableReader {
     fn open(cfg: Arc<PleTable>, row_dim: usize, cache_rows: usize) -> io::Result<Self> {
         let file = File::open(&cfg.path)?;
+        advise_random(&file);
         let cap = cache_rows.max(1).next_power_of_two();
         let disk_bytes = cfg.format.disk_bytes(row_dim);
         let cache_bytes = cfg.format.cache_bytes(row_dim);
@@ -315,6 +268,7 @@ impl TableReader {
             mask: cap - 1,
             read_buf: vec![0u8; COALESCE_BYTES.max(disk_bytes as u64) as usize],
             misses: Vec::new(),
+            spans: Vec::new(),
             cfg,
         })
     }
@@ -356,9 +310,10 @@ impl TableReader {
         (row_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & self.mask
     }
 
-    fn fetch_batch(&mut self, jobs: &[(u64, usize)], out: &mut [f32]) -> io::Result<()> {
+    fn prepare_fetch(&mut self, jobs: &[(u64, usize)], out: &mut [f32]) {
         let dim = self.row_dim;
         self.misses.clear();
+        self.spans.clear();
         for &(row_id, dst_off) in jobs {
             let idx = self.slot_index(row_id);
             if self.tags[idx] == row_id {
@@ -372,12 +327,11 @@ impl TableReader {
             }
         }
         if self.misses.is_empty() {
-            return Ok(());
+            return;
         }
         self.misses.sort_unstable_by_key(|&(row_id, _)| row_id);
         let rb = self.disk_bytes as u64;
         let max_span_rows = (COALESCE_BYTES / rb).max(1);
-        let mut spans = Vec::new();
         let mut total_bytes = 0usize;
         let mut i = 0;
         while i < self.misses.len() {
@@ -388,9 +342,10 @@ impl TableReader {
             }
             let r_last = self.misses[j - 1].0;
             let bytes = ((r_last - r0 + 1) * rb) as usize;
-            spans.push(Span {
+            self.spans.push(Span {
                 at: self.cfg.data_offset + r0 * rb,
                 bytes,
+                buf_off: total_bytes,
                 start: i,
                 end: j,
             });
@@ -400,14 +355,20 @@ impl TableReader {
         if self.read_buf.len() < total_bytes {
             self.read_buf.resize(total_bytes, 0);
         }
-        read_spans(&self.file, &spans, &mut self.read_buf[..total_bytes])?;
-        let mut off = 0usize;
-        for s in &spans {
+    }
+
+    fn finish_fetch(&mut self, out: &mut [f32]) {
+        if self.spans.is_empty() {
+            return;
+        }
+        let dim = self.row_dim;
+        let rb = self.disk_bytes as u64;
+        for s in &self.spans {
             let r0 = self.misses[s.start].0;
             let mut prev_cached = u64::MAX;
             for k in s.start..s.end {
                 let (row_id, dst_off) = self.misses[k];
-                let rel = off + ((row_id - r0) * rb) as usize;
+                let rel = s.buf_off + ((row_id - r0) * rb) as usize;
                 let src = &self.read_buf[rel..rel + self.cache_bytes];
                 self.decode(src, &mut out[dst_off..dst_off + dim]);
                 if row_id != prev_cached {
@@ -418,9 +379,7 @@ impl TableReader {
                     prev_cached = row_id;
                 }
             }
-            off += s.bytes;
         }
-        Ok(())
     }
 
     fn prewarm_direct(&mut self) -> io::Result<()> {
@@ -457,6 +416,7 @@ impl TableReader {
 
 struct PleInner {
     tables: Vec<TableReader>,
+    pool: Option<ReadPool>,
     pad_token: i32,
     stop_at_eos: bool,
     row_dim: usize,
@@ -464,6 +424,32 @@ struct PleInner {
     tokens: Vec<Vec<i32>>,
     prev_pos: Vec<u32>,
     jobs: Vec<Vec<(u64, usize)>>,
+    multi: Vec<MultiSpan>,
+}
+
+impl PleInner {
+    fn fetch_all(&mut self, out: &mut [f32]) -> io::Result<()> {
+        self.multi.clear();
+        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
+            table.prepare_fetch(jobs, out);
+            for s in &table.spans {
+                self.multi.push(MultiSpan {
+                    file: &table.file,
+                    at: s.at,
+                    bytes: s.bytes,
+                    // SAFETY: Each span covers a disjoint slice of `table.read_buf`.
+                    dst: unsafe { table.read_buf.as_mut_ptr().add(s.buf_off) },
+                });
+            }
+        }
+        if !self.multi.is_empty() {
+            read_multi(&mut self.pool, &self.multi)?;
+            for table in &mut self.tables {
+                table.finish_fetch(out);
+            }
+        }
+        Ok(())
+    }
 }
 
 struct PrefetchDone {
@@ -596,9 +582,7 @@ impl PleInner {
             last_idx_for_slot[s] = Some(r);
         }
 
-        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            table.fetch_batch(jobs, &mut out)?;
-        }
+        self.fetch_all(&mut out)?;
 
         for (r, src_r) in repeat_of.iter().enumerate() {
             if let Some(src_r) = *src_r {
@@ -642,9 +626,7 @@ impl PleInner {
                 h_off += heads;
             }
         }
-        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            table.fetch_batch(jobs, &mut out)?;
-        }
+        self.fetch_all(&mut out)?;
         if let Some(last) = tokens.len().checked_sub(1) {
             let last_off = last * width;
             for r in tokens.len()..filled {
@@ -677,6 +659,7 @@ impl PleStore {
             },
             inner: Some(PleInner {
                 tables,
+                pool: None,
                 pad_token: cfg.pad_token,
                 stop_at_eos: cfg.stop_at_eos,
                 row_dim: cfg.row_dim,
@@ -684,6 +667,7 @@ impl PleStore {
                 tokens: Vec::new(),
                 prev_pos: Vec::new(),
                 jobs: vec![Vec::new(); n_tables],
+                multi: Vec::new(),
             }),
             prefetch: None,
             hint: None,
@@ -743,6 +727,11 @@ impl PleStore {
         }));
     }
 
+    /// Whether any table depends on prior token history (n-gram multipliers).
+    pub fn is_stateful(&self) -> bool {
+        self.hasher.tables.iter().any(|t| !t.multipliers.is_empty())
+    }
+
     /// Sequentially fills the direct cache prefix from disk.
     pub fn prewarm_direct(&mut self) -> io::Result<()> {
         self.reclaim().prewarm_direct()
@@ -789,8 +778,8 @@ impl PleStore {
 impl crate::Engine {
     /// Attaches a host PLE store for `Role::Ple` graphs.
     pub fn set_ple(&mut self, store: PleStore) {
+        self.stateful |= store.is_stateful();
         self.ple = Some(store);
-        self.stateful = true;
     }
 
     /// Whether a host PLE store is attached.

@@ -1,11 +1,11 @@
 {
   "matches": [
-    "cuda sm_7*"
+    "cuda sm_70*",
+    "cuda sm_72*"
   ],
   "tile": null,
   "check": [
-    "sm_70",
-    "sm_75"
+    "sm_70"
   ],
-  "note": "Tensor cores take f16 only. The tf32 tile text needs 8.0."
+  "note": "Volta lacks mma.sync m16n8k8 and ldmatrix. The tf32 tile text needs 8.0."
 }

@@ -556,8 +556,9 @@ impl Template {
         );
         let stripped = strip_generation(source);
         let has_developer = stripped.contains("developer");
-        let closes_open_think =
-            !stripped.contains("enable_thinking") && stripped.contains("<think>");
+        let closes_open_think = !stripped.contains("enable_thinking")
+            && (stripped.contains("<think>")
+                || (stripped.contains(":opensource") && stripped.contains("<think{}>")));
         let has_effort_header = stripped.contains(EFFORT_HEADER);
         env.add_template_owned("chat", stripped)?;
         let tmpl = Self {
@@ -619,9 +620,13 @@ impl Template {
 
     /// Whether the template source contains `text`.
     pub fn mentions(&self, text: &str) -> bool {
-        self.env
-            .get_template("chat")
-            .is_ok_and(|t| t.source().contains(text))
+        self.env.get_template("chat").is_ok_and(|t| {
+            let src = t.source();
+            src.contains(text)
+                || (src.contains(":opensource")
+                    && text.contains(":opensource")
+                    && src.contains(&text.replace(":opensource", "{}")))
+        })
     }
 
     /// The prompt for `messages`, ready for the assistant's turn.
@@ -738,7 +743,19 @@ impl Template {
             eos_token: self.eos_token.as_deref(),
             enable_thinking: options.think,
             clear_thinking: options.clear_thinking,
-            reasoning_effort: options.reasoning_effort,
+            reasoning_effort: if !self.mentions("enable_thinking") && self.mentions("'no_think'") {
+                if options.think == Some(false)
+                    || matches!(options.reasoning_effort, Some("none" | "minimal"))
+                {
+                    Some("no_think")
+                } else if matches!(options.reasoning_effort, Some("low" | "medium")) {
+                    Some("high")
+                } else {
+                    options.reasoning_effort
+                }
+            } else {
+                options.reasoning_effort
+            },
             tools: (!options.tools.is_empty()).then_some(options.tools),
         };
         let mut text = template.render(Serde(ctx))?;
@@ -814,6 +831,8 @@ fn close_open_think(text: &mut String, strip_effort: bool) {
         text.push_str("</think>");
     } else if text.ends_with("<think>\n") {
         text.push_str("</think>\n");
+    } else if text.ends_with("<think:opensource>") {
+        text.push_str("</think:opensource>");
     } else {
         return;
     }

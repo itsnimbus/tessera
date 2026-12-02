@@ -5,16 +5,23 @@ use crate::moe::{
     max_pick_subtiles, max_pick_tiles, meta_len, pick_ks, prefill_bm, split_load, tile_shape,
     tile_smem,
 };
+use crate::{plan_target, reduce_accepts, rocm_source};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 const ROCM_GLU: &str = include_str!("moe_glu.cu");
 
-tessera_device::device_module!(rocm_glu_source = Rocm("rocm_glu.kernel", ROCM_GLU, MOE_LOCAL));
+tessera_device::device_module!(pub(crate) rocm_glu_source = Rocm("rocm_glu.kernel", ROCM_GLU, MOE_LOCAL));
+
+tessera_lower::knob_table! {
+    kernel "rocm_picked_glu";
+    waves_per_eu, knob 1..=16, unset;
+    reduce_waves_per_eu, knob 1..=16, unset;
+}
 
 fn glu_name(bm: usize, ks: usize) -> &'static str {
     match (bm, ks > 1) {
@@ -28,8 +35,8 @@ fn glu_name(bm: usize, ks: usize) -> &'static str {
 
 fn glu_entry(bm: usize) -> &'static str {
     match bm {
-        0 => "rocm_pick_glu_pmcgx_t",
-        GROUPED_BM => "rocm_pick_glu_grp_pmcgx_t",
+        0 => "rocm_pick_glu_pmcgxt",
+        GROUPED_BM => "rocm_pick_glu_grpt",
         16 => "rocm_pick_glu_pf16_pmcgx",
         _ => "rocm_pick_glu_pf32_pmcgx",
     }
@@ -49,7 +56,12 @@ fn glu_smem(bm: usize) -> usize {
     emits = self.gate.emits(form),
     needs = rocm_needs(glu_smem(self.bm), THREADS, self.bm > GROUPED_BM),
     order = Order::PerConfig,
-    source = Source::rocm(rocm_glu_source(), glu_entry(self.bm)),
+    source = rocm_source(
+        rocm_glu_source(),
+        "ROCM_GLU_WAVES",
+        self.min_blocks,
+        glu_entry(self.bm),
+    ),
     launches = glu_launches,
     load = glu_load,
     load_key = tessera_lower::load_key((
@@ -71,6 +83,7 @@ struct RocmPickGlu {
     ubits: u32,
     bm: usize,
     ks: usize,
+    min_blocks: Option<usize>,
 }
 
 /// Input slot of the gate weight, before the up weight.
@@ -160,11 +173,16 @@ fn glu_launches(k: &RocmPickGlu, step: &Step) -> Vec<Launch> {
     name = "rocm_picked_glu_reduce",
     sizes = [self.gate.rows, self.gate.n, self.ks],
     work = 2 * self.ks * self.gate.rows * self.gate.n,
-    accepts = glu_red_accepts,
+    accepts = reduce_accepts,
     emits = self.gate.emits(form),
     needs = rocm_needs(0, 32, false),
     order = Order::PerConfig,
-    source = Source::rocm(rocm_glu_source(), "rocm_pick_glu_reduce"),
+    source = rocm_source(
+        rocm_glu_source(),
+        "ROCM_GLU_RED_WAVES",
+        self.min_blocks,
+        "rocm_pick_glu_reduce",
+    ),
     launches = glu_red_launches,
     load = glu_red_load,
     unproven,
@@ -173,10 +191,7 @@ struct RocmPickGluReduce {
     gate: Coded,
     up: Coded,
     ks: usize,
-}
-
-fn glu_red_accepts(_: &RocmPickGluReduce, input: usize, form: &dyn Stored) -> bool {
-    form.name() == if input == 1 { "u32" } else { "f32" }
+    min_blocks: Option<usize>,
 }
 
 fn glu_red_load(r: &RocmPickGluReduce, _: usize) -> Option<Load> {
@@ -240,6 +255,11 @@ pub(crate) fn propose_glu(
         return None;
     }
     let (up, ureads, ubits) = up_site(tree, gate, greads)?;
+    let target = plan_target(tree, gate.rows);
+    let tune = Tune::at(&tree.knobs, target);
+    let min_blocks = tune.waves_per_eu();
+    let red_blk = tune.reduce_waves_per_eu();
+    let prep_blk = crate::moe::Tune::at(&tree.knobs, target).prep_waves_per_eu();
     let node = |i: &[T], at: usize| Read::Node(i[at]);
     let glu = |bm, ks| RocmPickGlu {
         gate: *gate,
@@ -248,6 +268,7 @@ pub(crate) fn propose_glu(
         ubits,
         bm,
         ks,
+        min_blocks,
     };
     let len = gate.rows * gate.n;
     if let Some(bm) = prefill_bm(gate) {
@@ -263,6 +284,7 @@ pub(crate) fn propose_glu(
                 repeat: gate.repeat,
                 bm,
                 turned: true,
+                min_blocks: prep_blk,
             };
             let reads = [node(greads, 0), Read::Draft(0), su];
             Draft::new(
@@ -320,6 +342,7 @@ pub(crate) fn propose_glu(
             gate: *gate,
             up,
             ks,
+            min_blocks: red_blk,
         };
         let reads = [
             Read::Draft(part),

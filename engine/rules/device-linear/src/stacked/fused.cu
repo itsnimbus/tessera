@@ -5,6 +5,27 @@ typedef unsigned long long u64;
 typedef unsigned short u16;
 
 #define SF_WARPS 8u
+#define SF_THREADS 256
+#define SF_MMA16_THREADS 128
+
+#ifndef SF_LANES_BLK
+#define SF_LANES_BLK 2
+#endif
+#ifndef SF_WIDE_BLK
+#define SF_WIDE_BLK 2
+#endif
+#ifndef SF_MMA_BLK
+#define SF_MMA_BLK 2
+#endif
+#ifndef SF_MMA_T_BLK
+#define SF_MMA_T_BLK 2
+#endif
+#ifndef SF_MMA16_BLK
+#define SF_MMA16_BLK 4
+#endif
+#ifndef SF_MMA16_T_BLK
+#define SF_MMA16_T_BLK 4
+#endif
 
 struct alignas(16) sf_p64_smem {
     u32 x[64][36];
@@ -246,7 +267,7 @@ static __device__ __forceinline__ void sf_p64_exec(const u8* xb, const u16* w_ba
 }
 
 // Pipelined 8-BF16 stacked matmul with fused input/output strides.
-extern "C" __global__ __launch_bounds__(256, 2) void tessera_sf_lanes(
+extern "C" __global__ __launch_bounds__(SF_THREADS, SF_LANES_BLK) void tessera_sf_lanes(
     const u8* x, const u16* w, u8* out, u32 len, u32 rows, u32 n, u32 k, u32 block, u32 first,
     u32 col_step, u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16,
     u32 out_bf16) {
@@ -287,7 +308,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void tessera_sf_lanes(
 }
 
 // Pipelined single-barrier transposed BF16 stacked matmul with fused strides.
-extern "C" __global__ __launch_bounds__(256, 2) void tessera_sf_wide(
+extern "C" __global__ __launch_bounds__(SF_THREADS, SF_WIDE_BLK) void tessera_sf_wide(
     const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step,
     u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
     (void)n;
@@ -358,7 +379,7 @@ static __device__ __forceinline__ void sf_mma_entry(
 }
 
 // Cooperative 64x64x64 BF16 Tensor-Core stacked matmul with fused strides.
-extern "C" __global__ __launch_bounds__(256, 2) void tessera_sf_mma(
+extern "C" __global__ __launch_bounds__(SF_THREADS, SF_MMA_BLK) void tessera_sf_mma(
     const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 col_step,
     u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
     __shared__ sf_p64_smem sm;
@@ -367,7 +388,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void tessera_sf_mma(
 }
 
 // Cooperative 64x64x64 transposed BF16 Tensor-Core stacked matmul with fused strides.
-extern "C" __global__ __launch_bounds__(256, 2) void tessera_sf_mma_t(
+extern "C" __global__ __launch_bounds__(SF_THREADS, SF_MMA_T_BLK) void tessera_sf_mma_t(
     const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step,
     u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
     __shared__ sf_p64_smem sm;
@@ -477,7 +498,7 @@ static __device__ __forceinline__ void sf_p16_exec(
 }
 
 // Cooperative 16x32x64 BF16 Tensor-Core stacked decode matmul.
-extern "C" __global__ __launch_bounds__(128, 4) void tessera_sf_mma16(
+extern "C" __global__ __launch_bounds__(SF_MMA16_THREADS, SF_MMA16_BLK) void tessera_sf_mma16(
     const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 col_step,
     u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
     __shared__ sf_p16_smem<32u> sm;
@@ -486,7 +507,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void tessera_sf_mma16(
 }
 
 // Cooperative 16x64x64 transposed BF16 Tensor-Core stacked decode matmul.
-extern "C" __global__ __launch_bounds__(128, 4) void tessera_sf_mma16_t(
+extern "C" __global__ __launch_bounds__(SF_MMA16_THREADS, SF_MMA16_T_BLK) void tessera_sf_mma16_t(
     const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step,
     u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
     __shared__ sf_p16_smem<64u> sm;

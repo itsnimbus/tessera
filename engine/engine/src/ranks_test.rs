@@ -122,6 +122,27 @@ fn ranks_sync_visual() {
 }
 
 #[test]
+fn ranks_agree_tune() {
+    let g = stepper::<PlainLatent>(&Config::hy4_small());
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let g1 = g.clone();
+    let follower = std::thread::spawn(move || {
+        let mut eng = open_vis(g1, Some([s1, c1]));
+        let ask = eng.heed().unwrap();
+        let agreed = eng.agree(Err("no room".into())).unwrap();
+        (ask, agreed, eng.heed().unwrap())
+    });
+    let mut lead = open_vis(g, Some([s0, c0]));
+    lead.tune_ranks(b"{}").unwrap();
+    let agreed = lead.agree(Ok(())).unwrap();
+    assert_eq!(agreed, Err("rank 1: no room".to_string()));
+    lead.dismiss().unwrap();
+    let (ask, theirs, after) = follower.join().unwrap();
+    assert_eq!((ask.as_deref(), after), (Some(&b"{}"[..]), None));
+    assert_eq!(theirs, agreed);
+}
+
+#[test]
 fn multimodal_mla_ranks() {
     use tessera_models::mla;
     let mut c = mla::Config::glm53_small();

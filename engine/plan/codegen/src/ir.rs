@@ -411,16 +411,18 @@ impl Body {
         }
         p.stmts(&self.stmts);
         gather(&self.helpers, &mut helpers);
-        let mut lines = p.lines;
+        let mut lines = p.module;
         if p.lane {
-            lines.insert(0, format!("    u32 lane = gid % {};", self.group()));
+            lines.push(format!("    u32 lane = gid % {};", self.group()));
         }
+        lines.extend(p.lines);
         Text {
             entry: self.entry.clone(),
             buffers,
             scalars,
             headers: helpers.iter().map(Helper::text).collect(),
             body: lines.join("\n") + "\n",
+            lanes: self.lanes,
         }
     }
 }

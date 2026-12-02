@@ -59,23 +59,26 @@ fn add() -> Op {
 
 #[test]
 fn broadcast_split_axes() {
-    let x = f32s([Rows, Ffn], Split { axis: 1 });
-    let bias = f32s([Ffn], Split { axis: 0 });
-    assert_eq!(placed(vec![x.clone(), bias], add()), Ok(Split { axis: 1 }));
+    let x = f32s([Rows, Ffn], Placement::split(1));
+    let bias = f32s([Ffn], Placement::split(0));
+    assert_eq!(
+        placed(vec![x.clone(), bias], add()),
+        Ok(Placement::split(1))
+    );
     let full = f32s([Ffn], Replicated);
     assert_eq!(placed(vec![x, full], add()), Err(ErrorKind::Placement));
-    let x = f32s([Seqs, Context, Hidden], Split { axis: 1 });
-    let other = f32s([Context, Hidden], Split { axis: 1 });
+    let x = f32s([Seqs, Context, Hidden], Placement::split(1));
+    let other = f32s([Context, Hidden], Placement::split(1));
     assert_eq!(placed(vec![x, other], add()), Err(ErrorKind::Placement));
 }
 
 #[test]
 fn matmul_row_splits() {
-    let x = f32s([Rows, Hidden], Split { axis: 0 });
+    let x = f32s([Rows, Hidden], Placement::split(0));
     let w = f32s([Ffn, Hidden], Replicated);
     assert_eq!(
         placed(vec![x, w.clone()], Op::Matmul),
-        Ok(Split { axis: 0 })
+        Ok(Placement::split(0))
     );
     let partial = f32s([Rows, Hidden], Partial);
     assert_eq!(placed(vec![partial.clone(), w], Op::Matmul), Ok(Partial));
@@ -98,13 +101,13 @@ fn plain_casts() {
 #[test]
 fn reshape_keeps_split_axis() {
     let heads = Shape::from([Rows, Heads, HeadDim]);
-    let x = f32s([Rows, Hidden], Split { axis: 1 });
+    let x = f32s([Rows, Hidden], Placement::split(1));
     let split = Op::View(View::Reshape(heads.clone()));
-    assert_eq!(placed(vec![x], split), Ok(Split { axis: 1 }));
+    assert_eq!(placed(vec![x], split), Ok(Placement::split(1)));
     let back = Op::View(View::Reshape(Shape::from([Rows, Hidden])));
-    let by_head = f32s(heads.clone(), Split { axis: 1 });
-    assert_eq!(placed(vec![by_head], back.clone()), Ok(Split { axis: 1 }));
-    let by_dim = f32s(heads, Split { axis: 2 });
+    let by_head = f32s(heads.clone(), Placement::split(1));
+    assert_eq!(placed(vec![by_head], back.clone()), Ok(Placement::split(1)));
+    let by_dim = f32s(heads, Placement::split(2));
     assert_eq!(placed(vec![by_dim], back), Err(ErrorKind::Placement));
 }
 
@@ -158,8 +161,8 @@ fn batched_matmul() {
     let other = f32s([Rows, Context, HeadDim], Replicated);
     let batch = placed(vec![x.clone(), other], Op::Matmul);
     assert_eq!(batch, Err(ErrorKind::Shape));
-    let split = f32s([Seqs, Context, HeadDim], Split { axis: 1 });
-    assert_eq!(placed(vec![x, split], Op::Matmul), Ok(Split { axis: 3 }));
+    let split = f32s([Seqs, Context, HeadDim], Placement::split(1));
+    assert_eq!(placed(vec![x, split], Op::Matmul), Ok(Placement::split(3)));
 }
 
 #[test]
@@ -212,13 +215,13 @@ fn ragged_causal() {
     };
     assert!(result(tys.clone(), attend(Mask::Causal)).is_ok());
     let mut split = tys.clone();
-    split[0].placement = Split { axis: 1 };
+    split[0].placement = Placement::split(1);
     let wrong = placed(split.clone(), attend(Mask::Causal));
     assert_eq!(wrong, Err(ErrorKind::Placement));
-    split[1].placement = Split { axis: 2 };
-    split[2].placement = Split { axis: 2 };
+    split[1].placement = Placement::split(2);
+    split[2].placement = Placement::split(2);
     let heads = placed(split, attend(Mask::Causal));
-    assert_eq!(heads, Ok(Split { axis: 1 }));
+    assert_eq!(heads, Ok(Placement::split(1)));
     for mask in [Mask::Bidirectional, Mask::Within(4)] {
         assert_eq!(placed(tys.clone(), attend(mask)), Err(ErrorKind::Value));
     }
@@ -250,7 +253,7 @@ fn layout_and_rope() {
     assert_eq!(wide.shape, Shape::from([Seqs, Rows, Hidden]));
     assert_eq!(placed(vec![one], expand(2)), Err(ErrorKind::Shape));
     let center = Op::Row(Row(vec![Stage::Center]));
-    let split = f32s([Rows, Hidden], Split { axis: 1 });
+    let split = f32s([Rows, Hidden], Placement::split(1));
     assert_eq!(placed(vec![split], center), Err(ErrorKind::Placement));
 }
 
@@ -259,7 +262,7 @@ fn kept_rows_append() {
     let rows = f32s([Rows, Heads, HeadDim], Replicated);
     let kept = f32s([Seqs, Context, Heads, HeadDim], Replicated);
     let wide = f32s([Rows, Heads, Hidden], Replicated);
-    let split = rows.clone().placed(Split { axis: 1 });
+    let split = rows.clone().placed(Placement::split(1));
     let ids = TensorType::new([Rows], DType::U32);
     let (mut g, at) = inputs(vec![rows, wide, split, ids.clone(), ids]);
     g.kept.push(kept.clone());
@@ -272,7 +275,7 @@ fn kept_rows_append() {
     assert_eq!(append(&g, 2, 0), Err(ErrorKind::Placement));
     assert_eq!(append(&g, 0, 1), Err(ErrorKind::Reference));
     // Head-split rows go to head-split kept rows.
-    g.kept[0] = kept.clone().placed(Split { axis: 2 });
+    g.kept[0] = kept.clone().placed(Placement::split(2));
     assert_eq!(append(&g, 2, 0), Ok(g.kept[0].clone()));
     g.kept[0] = kept.clone();
     let push = |g: &mut Graph| {
@@ -324,12 +327,12 @@ fn attend_sinks_infer() {
     assert_eq!(placed(wrong, op.clone()), Err(ErrorKind::Shape));
     // Head-split queries require head-split sinks.
     let mut split = tys;
-    split[0].placement = Split { axis: 1 };
-    split[1].placement = Split { axis: 2 };
-    split[2].placement = Split { axis: 2 };
+    split[0].placement = Placement::split(1);
+    split[1].placement = Placement::split(2);
+    split[2].placement = Placement::split(2);
     assert_eq!(placed(split.clone(), op.clone()), Err(ErrorKind::Placement));
-    split[5].placement = Split { axis: 0 };
-    assert_eq!(placed(split, op), Ok(Split { axis: 1 }));
+    split[5].placement = Placement::split(0);
+    assert_eq!(placed(split, op), Ok(Placement::split(1)));
 }
 
 /// Ragged attention types, sinks and bias last.
@@ -372,14 +375,14 @@ fn attend_bias_infer() {
     assert_eq!(placed(ints, op.clone()), Err(ErrorKind::DType));
     // Head-split queries need head-split sinks and bias.
     let mut split = tys;
-    split[0].placement = Split { axis: 1 };
-    split[1].placement = Split { axis: 2 };
-    split[2].placement = Split { axis: 2 };
+    split[0].placement = Placement::split(1);
+    split[1].placement = Placement::split(2);
+    split[2].placement = Placement::split(2);
     assert_eq!(placed(split.clone(), op.clone()), Err(ErrorKind::Placement));
-    split[5].placement = Split { axis: 1 };
+    split[5].placement = Placement::split(1);
     assert_eq!(placed(split.clone(), op.clone()), Err(ErrorKind::Placement));
-    split[6].placement = Split { axis: 1 };
-    assert_eq!(placed(split, op), Ok(Split { axis: 1 }));
+    split[6].placement = Placement::split(1);
+    assert_eq!(placed(split, op), Ok(Placement::split(1)));
     // Whole sequences carry one sink per query head.
     let q = f32s([Seqs, Context, Heads, HeadDim], Replicated);
     let whole = Op::Attend(Attend {
@@ -436,4 +439,75 @@ fn attend_bias_trims() {
     assert_eq!(gathers(&g), 3);
     // Per-head sinks stay whole.
     assert_eq!(gathers(&biased_step(f32s([Heads], Replicated))), 2);
+}
+
+#[test]
+fn routed_norms() {
+    let x = f32s([Rows, Hidden], Routed);
+    let w = f32s([Hidden], Replicated);
+    let row = |s| Op::Row(Row(vec![s]));
+    assert_eq!(
+        placed(vec![x.clone()], row(Stage::Rms { eps: 1e-12 })),
+        Ok(Routed)
+    );
+    assert_eq!(
+        placed(
+            vec![x.clone(), w.clone()],
+            row(Stage::RmsNorm { eps: 1e-12 })
+        ),
+        Ok(Routed)
+    );
+    assert_eq!(
+        placed(
+            vec![x.clone()],
+            row(Stage::L2Clip {
+                threshold: 1.0,
+                eps: 1e-6
+            })
+        ),
+        Ok(Routed)
+    );
+    for s in [
+        Stage::Rms { eps: 0.0 },
+        Stage::Softmax,
+        Stage::UnitSum,
+        Stage::Center,
+    ] {
+        assert_eq!(placed(vec![x.clone()], row(s)), Err(ErrorKind::Placement));
+    }
+    assert_eq!(
+        placed(vec![x, w], row(Stage::RmsNorm { eps: 0.0 })),
+        Err(ErrorKind::Placement)
+    );
+    let partial = f32s([Rows, Hidden], Partial);
+    assert_eq!(
+        placed(vec![partial], row(Stage::Rms { eps: 1e-6 })),
+        Err(ErrorKind::Placement)
+    );
+    let ok_grp = Group {
+        axis: 0,
+        tp: 2,
+        outer: Outer::Routed,
+        groups: 0,
+    };
+    let bad_grp = Group {
+        axis: 2,
+        tp: 2,
+        outer: Outer::Routed,
+        groups: 0,
+    };
+    assert_eq!(
+        placed(
+            vec![f32s([Seqs, Rows, Hidden], ok_grp)],
+            row(Stage::Rms { eps: 1e-6 })
+        ),
+        Ok(ok_grp)
+    );
+    assert_eq!(
+        placed(
+            vec![f32s([Seqs, Rows, Hidden], bad_grp)],
+            row(Stage::Rms { eps: 1e-6 })
+        ),
+        Err(ErrorKind::Placement)
+    );
 }

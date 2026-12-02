@@ -2,6 +2,8 @@
 
 use crate::http::{Body, Response};
 
+crate::endpoint!("GET", "/metrics" => |_| metrics());
+
 pub(crate) fn metrics() -> Response {
     Response {
         status: 200,

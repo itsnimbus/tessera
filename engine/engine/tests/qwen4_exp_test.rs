@@ -428,3 +428,86 @@ fn dense_qsa_matches_forward() {
         assert_eq!(got_reset[0], argmax(0, ctx - 1), "slot 0 reset parity");
     }
 }
+
+/// Visual cuts drop exact reuse and bad IDs return false.
+#[test]
+fn visual_cut_clears() {
+    use tessera_engine::{Recipe, VisualPrompt, VisualSpan};
+    use tessera_models::inkling2::{self, Plain};
+
+    let mut c = inkling2::Config::small();
+    c.stack.max_context = 48;
+    let g = inkling2::stepper::<Plain>(&c);
+    let w = float_weights(&g, 53);
+    let settings = host_settings();
+    let hidden = c.stack.hidden as usize;
+    let vis_prompt = || VisualPrompt {
+        spans: vec![VisualSpan {
+            pos: 4,
+            len: 2,
+            embed_off: 0,
+            grid_h: 1,
+            grid_w: 2,
+            row_stride: 2,
+        }],
+        embeddings: vec![0.1; 2 * hidden],
+        hidden,
+    };
+
+    // Out-of-range snapshot IDs are rejected without allocation.
+    let mut probe = Engine::open(g.clone(), 48, &Recipe::default(), &settings).unwrap();
+    probe.load(&w).unwrap();
+    assert!(!probe.copy_state(0, 4, false).unwrap());
+    assert!(!probe.copy_state(0, u32::MAX, true).unwrap());
+    assert!(!probe.copy_state(0, u32::MAX, false).unwrap());
+
+    // Retire path: visual cut drops exact entry before text-only admission.
+    let mut recipe = Recipe::default();
+    recipe.share_kept(1);
+    let page = recipe.kept.page().expect("paged layout");
+    recipe.share_kept(page * 2);
+    let open = || {
+        let mut e = Engine::open(g.clone(), 48, &recipe, &settings).unwrap();
+        e.load(&w).unwrap();
+        e
+    };
+    let mut e1 = open();
+    let mut b1 = Batch::new(&mut e1, Box::new(Fair));
+    b1.reuse();
+    b1.budget(2);
+    let vis_toks: Vec<u32> = (1..=10).collect();
+    let mut vr = req(&vis_toks, 3);
+    vr.visual = Some(vis_prompt());
+    let (tx0, rx0) = std::sync::mpsc::channel();
+    b1.submit(vr, Box::new(move |ev| tx0.send(ev).is_ok()));
+    while b1.step().unwrap() {}
+    assert!(!collect_ids(&rx0.try_iter().collect::<Vec<_>>()).is_empty());
+    let text_q = vec![1u32, 2, 3, 4, 20, 21];
+    let ev = answer(&mut b1, text_q.clone());
+    assert_eq!(kept_k(&ev), None);
+    let exp = collect_ids(&answer(
+        &mut Batch::new(&mut open(), Box::new(Fair)),
+        text_q.clone(),
+    ));
+    assert_eq!(collect_ids(&ev), exp);
+
+    // Pause path: preempting a visual request clears exact reuse too.
+    let mut e2 = open();
+    let mut b2 = Batch::new(&mut e2, Box::new(Fair));
+    b2.reuse();
+    b2.budget(8);
+    let long_vis: Vec<u32> = (1..=20).collect();
+    let filler: Vec<u32> = (30..50).collect();
+    let mut vr2 = req(&long_vis, 2);
+    vr2.visual = Some(vis_prompt());
+    let (txa, rxa) = std::sync::mpsc::channel();
+    let (txb, rxb) = std::sync::mpsc::channel();
+    b2.submit(vr2, Box::new(move |ev| txa.send(ev).is_ok()));
+    b2.submit(req(&filler, 2), Box::new(move |ev| txb.send(ev).is_ok()));
+    while b2.step().unwrap() {}
+    assert!(!collect_ids(&rxa.try_iter().collect::<Vec<_>>()).is_empty());
+    assert!(!collect_ids(&rxb.try_iter().collect::<Vec<_>>()).is_empty());
+    let ev2 = answer(&mut b2, text_q);
+    assert_eq!(kept_k(&ev2), None);
+    assert_eq!(collect_ids(&ev2), exp);
+}

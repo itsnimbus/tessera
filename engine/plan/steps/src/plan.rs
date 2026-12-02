@@ -282,6 +282,15 @@ pub struct Loaded {
     pub share: Option<Share>,
     /// This slot's part of a split file.
     pub part: Option<u8>,
+    /// Exact byte span when tighter than `slot.bytes()`.
+    pub bytes: Option<usize>,
+}
+
+impl Loaded {
+    /// Allocated byte span of this loaded weight slot.
+    pub fn bytes(&self) -> usize {
+        self.bytes.unwrap_or_else(|| self.slot.bytes())
+    }
 }
 
 /// Geometry of one kept-row buffer in `Plan::kept`.
@@ -341,6 +350,8 @@ pub struct Plan {
     /// One per input port of the entry.
     pub inputs: Vec<Slot>,
     pub outputs: Vec<Output>,
+    /// Fixed plan row count, or `None` when runtime-bound.
+    pub batch_rows: Option<u64>,
 }
 
 static IDS: AtomicU64 = AtomicU64::new(1);
@@ -420,7 +431,7 @@ impl Plan {
 
     /// Bytes of every weight the plan reads.
     pub fn weight_bytes(&self) -> usize {
-        self.weights.iter().map(|w| w.slot.bytes()).sum()
+        self.weights.iter().map(Loaded::bytes).sum()
     }
 
     /// Whether `step` reads a weight.

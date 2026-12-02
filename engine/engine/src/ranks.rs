@@ -7,8 +7,14 @@ use tessera_engine_comm::{Backed, HostPool, Reader, Transport, Writer};
 use tessera_engine_hooks::open_rank;
 use tessera_graph::{Bf16, Graph};
 use tessera_kv::{DiskKv, DiskMsg, KvConfig, PageCopy, StoreStats, decode_msg};
-use tessera_lower::{Device, Recipe, Settings, Wants};
+use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
+
+mod variants;
+
+pub(crate) use variants::{
+    Variant, Variants, build_owned, build_split, order_free, pick_graph, zigzag_order,
+};
 
 /// Profile state preserved while an engine is evicted.
 pub(crate) struct ParkedProfile {
@@ -72,6 +78,7 @@ impl Engine {
 
     /// Waits for every rank to finish loading.
     pub fn ready(&mut self) -> Result<(), Error> {
+        crate::model::trim_heap();
         if let Some(control) = self.control.as_mut() {
             control.exchange(&[1]).map_err(tessera_run::Error::from)?;
         }
@@ -80,24 +87,36 @@ impl Engine {
 
     /// Runs rank 0's launches until it dismisses the ranks.
     pub fn follow(&mut self) -> Result<(), Error> {
+        self.heed().map(drop)
+    }
+
+    /// As `follow`. Gives back the ask of a tune.
+    pub fn heed(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if self.control.is_none() {
+            return Ok(None);
+        }
         loop {
             let held = self.held.take();
-            let Some(told) = self.told(&held.map_or(Vec::new(), |(_, p)| p.to_bytes()))? else {
-                return Ok(());
+            let told = match self.heard(&held.map_or(Vec::new(), |(_, p)| p.to_bytes()))? {
+                Heard::Launch(told) => told,
+                Heard::Tune(ask) => return Ok(Some(ask)),
             };
             if let Some(d) = decode_msg(&told) {
                 let _ = self.disk_exec(d, false)?;
                 continue;
             }
             let Some(t) = decode(&told) else {
-                return Ok(());
+                return Ok(None);
             };
             if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
                 lanes.apply(&t.patches);
             }
-            for &(page, copy, sparse) in &t.copies {
-                if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
-                    return Err(Error::RowPlace);
+            if !t.copies.is_empty() {
+                self.ensure_kept_plan()?;
+                for &(page, copy, sparse) in &t.copies {
+                    if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
+                        return Err(Error::RowPlace);
+                    }
                 }
             }
             self.run(&t.rows, &t.picks, t.head, t.wants)?;
@@ -108,6 +127,40 @@ impl Engine {
     /// Ends each other rank's `follow`.
     pub fn dismiss(&mut self) -> Result<(), Error> {
         self.told(&[]).map(|_| ())
+    }
+
+    /// Rank 0 hands `ask` to each other rank's `heed`.
+    pub fn tune_ranks(&mut self, ask: &[u8]) -> Result<(), Error> {
+        match &self.control {
+            Some(control) if control.rank() == 0 => {}
+            _ => return Ok(()),
+        }
+        let mut tagged = TUNE.to_le_bytes().to_vec();
+        tagged.extend_from_slice(ask);
+        self.round(&tagged).map(drop)
+    }
+
+    /// Every rank's verdict on a tune. The first refusal wins.
+    pub fn agree(&mut self, mine: Result<(), String>) -> Result<Result<(), String>, Error> {
+        let Some(control) = self.control.as_mut() else {
+            return Ok(mine);
+        };
+        let rank = control.rank();
+        let said = mine.err().map(|e| format!("rank {rank}: {e}"));
+        let said = said.map_or_else(Vec::new, String::into_bytes);
+        let parts = control.exchange(&said).map_err(tessera_run::Error::from)?;
+        Ok(match parts.into_iter().find(|p| !p.is_empty()) {
+            Some(refused) => Err(String::from_utf8_lossy(&refused).into_owned()),
+            None => Ok(()),
+        })
+    }
+
+    /// Hands `mine` to every rank. Gives each rank's bytes.
+    pub fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        let Some(control) = self.control.as_mut() else {
+            return Ok(vec![mine.to_vec()]);
+        };
+        Ok(control.exchange(mine).map_err(tessera_run::Error::from)?)
     }
 
     /// Sets the minimum row count for split-batch overlap.
@@ -151,11 +204,23 @@ impl Engine {
         }
     }
 
+    /// Sets or clears visual embeddings for `slot` locally without broadcast.
+    pub(crate) fn set_slot_visual_local(&mut self, slot: u32, visual: Option<VisualPrompt>) {
+        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
+            *cell = visual;
+        }
+    }
+
+    /// Removes and returns visual embeddings for `slot` locally without broadcast.
+    pub(crate) fn take_slot_visual_local(&mut self, slot: u32) -> Option<VisualPrompt> {
+        self.slot_visual
+            .get_mut(slot as usize)
+            .and_then(Option::take)
+    }
+
     /// Clears visual embeddings for `slot` locally without broadcast.
     pub(crate) fn clear_slot_visual_local(&mut self, slot: u32) {
-        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
-            *cell = None;
-        }
+        self.set_slot_visual_local(slot, None);
     }
 
     /// Whether `slot` currently holds a visual prompt.
@@ -195,14 +260,24 @@ impl Engine {
             }
             return self.round(&tagged).map(Some);
         }
+        match self.heard(mine)? {
+            Heard::Launch(told) => Ok(Some(told)),
+            // Followers take tunes through `heed`.
+            Heard::Tune(_) => Ok(Some(Vec::new())),
+        }
+    }
+
+    /// Rounds until rank 0 sends a launch or a tune.
+    fn heard(&mut self, mine: &[u8]) -> Result<Heard, Error> {
         let mut mine = mine.to_vec();
         loop {
             let told = self.round(&mine)?;
             let Some((tag, rest)) = told.split_first_chunk::<4>() else {
-                return Ok(Some(told));
+                return Ok(Heard::Launch(told));
             };
             match u32::from_le_bytes(*tag) {
-                LAUNCH => return Ok(Some(rest.to_vec())),
+                LAUNCH => return Ok(Heard::Launch(rest.to_vec())),
+                TUNE => return Ok(Heard::Tune(rest.to_vec())),
                 SET_VISUAL => self.apply_visual(rest),
                 tag => self.profile_ranked(tag == PROFILE_ON),
             }
@@ -446,14 +521,14 @@ impl Engine {
         let Some(control) = self.control.as_mut().filter(|c| c.ranks() > 1) else {
             return Ok(open(&mut self.runner, Backed::Own)? != HostPool::None);
         };
-        // Every rank joins this round, with or without a pool.
+        // Every rank joins both rounds, even after a failed open.
         let lead = control.rank() == 0;
         let mut opened = match lead {
-            true => open(&mut self.runner, Backed::Lead)?,
-            false => HostPool::None,
+            true => open(&mut self.runner, Backed::Lead),
+            false => Ok(HostPool::None),
         };
         let offer = match &opened {
-            HostPool::Shared(offer) => offer.as_bytes(),
+            Ok(HostPool::Shared(offer)) => offer.as_bytes(),
             _ => &[],
         };
         let parts = control.exchange(offer).map_err(tessera_run::Error::from)?;
@@ -462,12 +537,47 @@ impl Engine {
             let by = offer
                 .filter(|o| !o.is_empty())
                 .map_or(Backed::Own, Backed::Follow);
-            opened = open(&mut self.runner, by)?;
+            opened = open(&mut self.runner, by);
         }
         // Wait for follower ranks to finish pinning and verify agreement.
-        let ok = u8::from(opened != HostPool::None);
+        let ok = u8::from(opened.as_ref().is_ok_and(|p| *p != HostPool::None));
         let ready = control.exchange(&[ok]).map_err(tessera_run::Error::from)?;
+        opened?;
         Ok(ready.iter().all(|p| p.first().copied() == Some(1)))
+    }
+
+    /// Host pages of any pool `cfg` shares across ranks.
+    pub fn pool_pages(&self, cfg: &KvConfig) -> Option<usize> {
+        let lanes = self
+            .lanes
+            .as_ref()
+            .filter(|_| !cfg.disabled && !self.stateful)?;
+        let [tier] = &cfg.tiers[..] else {
+            return None;
+        };
+        let tessera_kv::StoreKind::Ram { bytes } = tier.store else {
+            return None;
+        };
+        let (split, page) = (lanes.split(), lanes.page);
+        let plan = self
+            .kept_plan
+            .as_ref()
+            .filter(|_| self.runner.plan().kept.is_empty())
+            .unwrap_or_else(|| self.runner.plan());
+        let page_bytes: usize = plan
+            .kept
+            .iter()
+            .zip(&plan.kept_info)
+            .filter(|(_, i)| (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page)
+            .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
+            .sum();
+        let max_host = match page_bytes {
+            0 => 0,
+            _ => (bytes / page_bytes as u64) as usize,
+        };
+        let host_pages = lanes.tier_limit().min(max_host);
+        let grows = split || lanes.tier_cap(host_pages) > lanes.kv_pages();
+        grows.then_some(host_pages)
     }
 
     /// Attaches a tiered KV store from `cfg`.
@@ -480,40 +590,23 @@ impl Engine {
             return Err(Error::Stateful);
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
-        if cfg.tiers.len() == 1
-            && let tessera_kv::StoreKind::Ram { bytes } = cfg.tiers[0].store
+        self.ensure_kept_plan()?;
+        if let Some(host_pages) = self.pool_pages(cfg)
+            && self.open_host_pool(host_pages, page)?
         {
-            let lanes = self.lanes.as_ref().expect("lanes");
-            let split = lanes.split();
-            let page_bytes: usize = self
-                .runner
-                .plan()
-                .kept
-                .iter()
-                .zip(&self.runner.plan().kept_info)
-                .filter(|(_, i)| {
-                    (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page
-                })
-                .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
-                .sum();
-            let max_host = if page_bytes > 0 {
-                (bytes / page_bytes as u64) as usize
-            } else {
-                0
-            };
-            let host_pages = lanes.tier_limit().min(max_host);
-            let grows = split || lanes.tier_cap(host_pages) > lanes.kv_pages();
-            if grows && self.open_host_pool(host_pages, page)? {
-                let lanes = self.lanes.as_mut().expect("lanes");
-                lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
-                self.disk = None;
-                return Ok(());
-            }
+            let lanes = self.lanes.as_mut().expect("lanes");
+            lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
+            self.disk = None;
+            return Ok(());
         }
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
         let d = DiskKv::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?;
-        self.disk = Some(d.map_err(Error::Store)?);
+        let mut d = d.map_err(Error::Store)?;
+        let mut recipe = self.device.recipe();
+        recipe.sums = self.sums.clone();
+        d.reseed(crate::recipe_key::recipe_words(&recipe, &self.graph).as_deref());
+        self.disk = Some(d);
         Ok(())
     }
 
@@ -526,6 +619,9 @@ impl Engine {
     pub(crate) fn disk_exec(&mut self, msg: DiskMsg, lead: bool) -> Result<usize, Error> {
         if msg.is_empty() || self.disk.is_none() {
             return Ok(0);
+        }
+        if matches!(msg, DiskMsg::Save(_) | DiskMsg::Load(_)) {
+            self.ensure_kept_plan()?;
         }
         if lead && self.control.as_ref().is_some_and(|c| c.rank() == 0) {
             let _ = self.told(&msg.encode())?;
@@ -593,6 +689,49 @@ impl Engine {
             let _ = self.disk_exec(DiskMsg::Save(pairs), lead);
         }
     }
+
+    /// Exchanges the minimum of `value` across all ranks.
+    pub(crate) fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        let mine = value as u32;
+        let Some(c) = self.control.as_mut() else {
+            return Ok(value);
+        };
+        let parts = c
+            .exchange(&mine.to_le_bytes())
+            .map_err(tessera_run::Error::from)?;
+        let f = |p: Vec<u8>| p.try_into().ok().map(u32::from_le_bytes);
+        Ok(parts.into_iter().filter_map(f).fold(mine, u32::min) as usize)
+    }
+
+    /// Local KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
+    pub(crate) fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
+        self.disk
+            .as_ref()
+            .map(|d| d.prefix_local(tokens, skip, false))
+    }
+
+    /// Loads `count` KV pages past `vram` into `pages`.
+    pub(crate) fn load_kv_pages(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+    ) -> Result<usize, Error> {
+        if self.disk.is_none() {
+            return Ok(0);
+        }
+        self.ensure_kept_plan()?;
+        let Some(disk) = self.disk.as_mut() else {
+            return Ok(0);
+        };
+        let run = &mut self.runner;
+        disk.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
+            run.upload_kept_pages(p, g, b)?
+                .then_some(())
+                .ok_or(Error::RowPlace)
+        })
+    }
 }
 
 /// Tags on rank 0's control messages.
@@ -600,6 +739,15 @@ const LAUNCH: u32 = 0;
 const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;
 const SET_VISUAL: u32 = 3;
+const TUNE: u32 = 4;
+
+/// One word from rank 0 to another rank.
+enum Heard {
+    /// Launch or disk bytes. Empty: dismissed.
+    Launch(Vec<u8>),
+    /// The ask of a recipe change.
+    Tune(Vec<u8>),
+}
 
 /// Encodes a `SET_VISUAL` control message with BF16 embeddings.
 pub(crate) fn encode_visual(slot: u32, visual: Option<&VisualPrompt>) -> Vec<u8> {
@@ -778,138 +926,4 @@ fn decode(bytes: &[u8]) -> Option<Told> {
         patches,
         copies,
     })
-}
-
-/// Builds the two-microbatch overlap graph and its row threshold.
-pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
-    tessera_graph::split_batch(graph, entry)
-        .ok()
-        .map(|g| (g, min))
-}
-
-/// Builds the row-owned graph and its minimum row threshold.
-pub(crate) fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Graph, usize)> {
-    let has_sum = graph.nodes.iter().any(|n| {
-        matches!(
-            &n.op,
-            tessera_graph::Op::Row(r) if r.0.contains(&tessera_graph::Stage::AllReduce)
-        )
-    });
-    if !has_sum {
-        return None;
-    }
-    let out = if attn {
-        tessera_graph::own_rows_attn(graph)
-    } else {
-        tessera_graph::own_rows(graph)
-    };
-    out.ok().map(|g| (g, min))
-}
-
-/// Optional transformed graph paired with its minimum row count.
-pub(crate) type Variant = Option<(Graph, usize)>;
-
-/// Graph variants selected per launch: base, owned, split, split-owned.
-pub(crate) type Variants<'a> = (&'a Graph, &'a Variant, &'a Variant, &'a Variant);
-
-fn even_rows(device: &Device, rows: usize) -> bool {
-    let parts = device.division();
-    let ranks = parts.ranks();
-    let each = parts.rows(rows, 0).1;
-    ranks > 1 && each > 0 && (1..ranks).all(|r| parts.rows(rows, r).1 == each)
-}
-
-/// Picks split-owned, split, owned, or base graph for `filled` rows.
-pub(crate) fn pick_graph<'a>(
-    (base, owned, split, split_owned): Variants<'a>,
-    device: &Device,
-    allow_split: bool,
-    filled: usize,
-    sizes: &mut Vec<(tessera_graph::DimName, u64)>,
-) -> &'a Graph {
-    if let Some((g, min)) = split
-        && allow_split
-        && *min > 0
-        && filled >= *min
-        && filled.is_multiple_of(2)
-    {
-        let half = filled / 2;
-        sizes.push((tessera_graph::HALF_ROWS, half as u64));
-        if let Some((sg, _)) = split_owned
-            && owned.as_ref().is_some_and(|(_, om)| *om > 0 && half >= *om)
-            && even_rows(device, half)
-        {
-            return sg;
-        }
-        return g;
-    }
-    if let Some((g, min)) = owned
-        && *min > 0
-        && filled >= *min
-        && even_rows(device, filled)
-    {
-        return g;
-    }
-    base
-}
-
-/// Whether every wanted output of `entry` is indexed by `Picks`.
-pub(crate) fn order_free(graph: &Graph, entry: usize, wants: Wants) -> bool {
-    let e = &graph.entries[entry];
-    let has_picks = e
-        .inputs
-        .iter()
-        .any(|p| p.role == tessera_graph::Role::Picks);
-    let picks_dim = tessera_graph::DimExpr::Dim(tessera_graph::DimName::Picks);
-    e.outputs.iter().enumerate().all(|(i, o)| {
-        wants.0 >> i & 1 == 0
-            || (has_picks && graph.node(o.node).ty.shape.0.first() == Some(&picks_dim))
-    })
-}
-
-/// Block-zigzag permutation `(perm, inv)` balancing causal lengths across ranks.
-pub(crate) fn zigzag_order(
-    filled: usize,
-    chunks: usize,
-    ranks: usize,
-    page: usize,
-) -> Option<(Vec<usize>, Vec<u32>)> {
-    if ranks <= 1 || chunks == 0 || !filled.is_multiple_of(chunks) {
-        return None;
-    }
-    let len = filled / chunks;
-    if !len.is_multiple_of(ranks) {
-        return None;
-    }
-    let per = len / ranks;
-    if per < 2 || !per.is_multiple_of(2) {
-        return None;
-    }
-    let half_per = per / 2;
-    let mut block = 1usize;
-    while block * 2 <= page && half_per.is_multiple_of(block * 2) {
-        block *= 2;
-    }
-    let pairs = half_per / block;
-    let stride = 2 * ranks * block;
-    let mut perm = vec![0usize; filled];
-    let mut inv = vec![0u32; filled];
-    for c in 0..chunks {
-        let base = c * len;
-        for p in 0..pairs {
-            let cycle = base + p * stride;
-            for r in 0..ranks {
-                let dst = base + r * per + 2 * p * block;
-                let fwd = cycle + r * block;
-                let rev = cycle + (2 * ranks - 1 - r) * block;
-                for k in 0..block {
-                    perm[dst + k] = fwd + k;
-                    inv[fwd + k] = (dst + k) as u32;
-                    perm[dst + block + k] = rev + k;
-                    inv[rev + k] = (dst + block + k) as u32;
-                }
-            }
-        }
-    }
-    Some((perm, inv))
 }

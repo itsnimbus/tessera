@@ -43,10 +43,9 @@ using namespace tessera;
 template <u32 K2, u32 BOOK>
 TESSERA_FN void run_tile(const u32* tile, float* out) {
     u32 lane = threadIdx.x;
-    u32 raw = (lane < 4u * K2) ? tile[lane] : 0u;
     auto wm = trellis::map_word_pair<K2>(lane);
     u32 frag[4];
-    trellis::decode_word_k2<K2, BOOK>(raw, wm, frag);
+    trellis::decode_tile_k2<K2, BOOK>(tile, wm, frag);
     float s = trellis::book_scale<BOOK>();
     u32 c0 = lane >> 2u, r0 = (lane & 3u) * 2u;
     const u32 cols[4] = {c0, c0 + 8u, c0, c0 + 8u};

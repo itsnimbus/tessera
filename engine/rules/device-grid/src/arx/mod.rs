@@ -28,10 +28,13 @@ const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(300);
 
-tessera_lower::knob!("arx_sum", "max_grid", 1, 256);
-tessera_lower::knob!("arx_sum", "gather_max_grid", 1, 256);
-tessera_lower::knob!("arx_sum", "two_shot_bytes", 0, 128 << 20);
-tessera_lower::knob!("arx_sum", "min_blocks", 1, 16);
+tessera_lower::knob_table! {
+    kernel "arx_sum";
+    max_grid, knob 1..=256, dynamic;
+    gather_max_grid = 64, knob 1..=256;
+    two_shot_bytes = TWO_SHOT_BYTES, knob 0..=128 << 20;
+    min_blocks, knob 1..=16, unset;
+}
 
 /// Index of `wire` in a bf16, f32, fp8 kernel array.
 fn slot(wire: DType) -> usize {
@@ -130,22 +133,17 @@ where
             &options,
         )?
         .text;
-        if let Some(mb) = knobs.get("arx_sum", "min_blocks") {
+        let tune = Tune::of(knobs);
+        if let Some(mb) = tune.min_blocks() {
             let v = mb.to_string();
             let prefix = tessera_lower::define_prefix([("ARX_MIN_BLOCKS", v.as_str())])
                 .expect("valid cuda define");
             text = format!("{prefix}{text}");
         }
         let default_grid = (ctx.platform().units as u32 / 3).clamp(16, 48);
-        let max_grid_cap = knobs
-            .get("arx_sum", "max_grid")
-            .map_or(default_grid, |v| v as u32);
-        let gather_max_grid = knobs
-            .get("arx_sum", "gather_max_grid")
-            .map_or(64, |v| v as u32);
-        let two_shot_bytes = knobs
-            .get("arx_sum", "two_shot_bytes")
-            .unwrap_or(TWO_SHOT_BYTES);
+        let max_grid_cap = tune.max_grid(|| default_grid as usize) as u32;
+        let gather_max_grid = tune.gather_max_grid() as u32;
+        let two_shot_bytes = tune.two_shot_bytes();
         let wired = |base: &str| -> Result<[<D as Device>::Kernel; 3], Error> {
             let k = |w: &str| ctx.compile(&text, &format!("tessera_arx_{base}_{w}"));
             Ok([k("bf16")?, k("f32")?, k("fp8")?])

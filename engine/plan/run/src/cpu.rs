@@ -106,6 +106,11 @@ impl Runner {
             Shape::Runtime(_) => unreachable!("bound before running"),
         };
         let mut mapped = self.base.held.mapped_mut(&slices);
+        // Run a narrower body at its own lane count.
+        let lanes = match body.lanes {
+            0 => self.lanes,
+            own => own,
+        };
         if let Some(entry) = self.compiled[step]
             && grid.threads <= THREADS
         {
@@ -117,11 +122,11 @@ impl Runner {
                 &mut mapped,
                 grid,
                 work,
-                self.lanes,
+                lanes,
                 &self.precision,
             );
         }
-        exec::run(body, &args, &mut mapped, grid, self.lanes, self.precision);
+        exec::run(body, &args, &mut mapped, grid, lanes, self.precision);
         Ok(())
     }
 }

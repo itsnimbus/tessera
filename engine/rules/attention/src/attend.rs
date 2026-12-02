@@ -6,14 +6,15 @@ use tessera_graph::Order;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::kernels::Join;
 use tessera_lower::sites;
-use tessera_lower::{
-    Arg, Attn, Draft, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Tree, knob,
-};
+use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Tree};
 
 /// Threads in a group: one group per query and head.
 const THREADS: u32 = 256;
 
-knob!("attend", "threads", 32, 1024);
+tessera_lower::knob_table! {
+    kernel "attend";
+    threads = THREADS as usize, knob 32..=1024;
+}
 
 /// Every thread's share of a dot product, summed through `red`.
 #[kernel]
@@ -451,10 +452,7 @@ fn group_needs(threads: u32) -> Needs {
 /// Scale the queries, join keys with values, then attend.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Attend = tree.site(at)?;
-    let threads = tree
-        .knobs
-        .get("attend", "threads")
-        .map_or(THREADS, |t| t as u32);
+    let threads = Tune::of(&tree.knobs).threads() as u32;
     if !threads.is_power_of_two() || site.sizes.width > 2 * threads as usize {
         return None;
     }

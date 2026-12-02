@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ResponseParser, ResponseStream, ToolCall};
 use tessera_engine::{Ask, Sampling};
-use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice};
+use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, text_logprobs};
 
 /// Validates raw sampling knobs into engine `Sampling`.
 pub(crate) fn sampling(
@@ -86,6 +86,7 @@ struct Started {
     prompt_tokens: usize,
     stream: bool,
     usage: bool,
+    logprobs: bool,
     parsing: Parsing,
     steps: mpsc::Receiver<Step>,
 }
@@ -213,6 +214,7 @@ fn start(
     if min_tokens > max_tokens {
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
     }
+    let logprobs = parse_logprobs(kind, common.logprobs.as_ref(), common.top_logprobs)?;
     let params = Params {
         max_tokens,
         min_tokens,
@@ -224,6 +226,7 @@ fn start(
         thinking,
         sequence,
         starts_thinking: parsing.thinking,
+        logprobs,
         tool_choice: parsing.guide_choice.clone(),
     };
     let (sink, steps) = mpsc::channel();
@@ -251,6 +254,7 @@ fn start(
         prompt_tokens,
         stream: common.stream,
         usage: common.stream_options.is_some_and(|o| o.include_usage),
+        logprobs: logprobs.is_some(),
         parsing,
         steps,
     })
@@ -348,25 +352,31 @@ impl Started {
     }
 
     /// One choice: whole text, or a piece of a stream.
-    fn choice(&self, text: &str, end: Option<Finish>) -> Result<Value, Refusal> {
+    fn choice(
+        &self,
+        text: &str,
+        end: Option<Finish>,
+        logprobs: &[StepLogprob],
+    ) -> Result<Value, Refusal> {
         let reason = end.map(|f| finish(f, false));
+        let lp = format_logprobs(self.kind, self.logprobs, logprobs);
         match (self.kind, self.stream) {
             (Kind::Text, _) => {
-                Ok(json!({"index": 0, "text": text, "logprobs": null, "finish_reason": reason}))
+                Ok(json!({"index": 0, "text": text, "logprobs": lp, "finish_reason": reason}))
             }
-            (Kind::Chat, false) => self.chat_choice(text, end),
+            (Kind::Chat, false) => self.chat_choice(text, end, lp),
             (Kind::Chat, true) => {
                 let delta = match text.is_empty() {
                     true => json!({}),
                     false => json!({"content": text}),
                 };
-                Ok(self.delta_choice(delta, reason))
+                Ok(self.delta_choice(delta, reason, lp))
             }
         }
     }
 
-    fn delta_choice(&self, delta: Value, reason: Option<&str>) -> Value {
-        json!({"index": 0, "delta": delta, "logprobs": null, "finish_reason": reason})
+    fn delta_choice(&self, delta: Value, reason: Option<&str>, logprobs: Value) -> Value {
+        json!({"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": reason})
     }
 
     fn missing_call(&self) -> Refusal {
@@ -385,12 +395,17 @@ impl Started {
         )
     }
 
-    fn chat_choice(&self, text: &str, end: Option<Finish>) -> Result<Value, Refusal> {
+    fn chat_choice(
+        &self,
+        text: &str,
+        end: Option<Finish>,
+        logprobs: Value,
+    ) -> Result<Value, Refusal> {
         let Some(parser) = &self.parsing.parser else {
             return Ok(json!({
                 "index": 0,
                 "message": {"role": "assistant", "content": text},
-                "logprobs": null,
+                "logprobs": logprobs,
                 "finish_reason": end.map(|f| finish(f, false)),
             }));
         };
@@ -424,7 +439,7 @@ impl Started {
         Ok(json!({
             "index": 0,
             "message": Value::Object(msg),
-            "logprobs": null,
+            "logprobs": logprobs,
             "finish_reason": end.map(|f| finish(f, called)),
         }))
     }
@@ -455,7 +470,7 @@ impl Started {
 
     /// Waits for the end and answers in one body.
     fn whole(self) -> Response {
-        let Some((text, finish, tokens, reasoning, cached)) = collect_steps(
+        let Some((text, finish, tokens, reasoning, cached, logprobs)) = collect_steps(
             &self.steps,
             self.parsing.parser.as_ref(),
             self.parsing.tools,
@@ -464,7 +479,7 @@ impl Started {
         ) else {
             return refuse(500, "the inference worker stopped", None).into();
         };
-        let choice = match self.choice(&text, Some(finish)) {
+        let choice = match self.choice(&text, Some(finish), &logprobs) {
             Ok(choice) => choice,
             Err(refused) => return refused.into(),
         };
@@ -488,8 +503,13 @@ impl Started {
                 return;
             }
         }
+        let mut step_lp: Vec<StepLogprob> = Vec::new();
         while let Ok(step) = self.steps.recv() {
             let (text, end) = match step {
+                Step::Logprob(lp) => {
+                    step_lp.push(lp);
+                    continue;
+                }
                 Step::Token { text, .. } | Step::Text { text, .. } if text.is_empty() => continue,
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
@@ -499,7 +519,12 @@ impl Started {
                     cached,
                 } => (text, Some((finish, (tokens, 0, cached)))),
             };
-            let choice = match self.choice(&text, end.map(|(f, _)| f)) {
+            let chunk_lps = if text.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut step_lp)
+            };
+            let choice = match self.choice(&text, end.map(|(f, _)| f), &chunk_lps) {
                 Ok(choice) => choice,
                 Err(refused) => {
                     send(refused.body());
@@ -536,16 +561,17 @@ impl Started {
             }
             role_sent = true;
         }
-        let mut send_delta = |delta: Value, reason: Option<&str>| -> bool {
+        let mut send_delta = |delta: Value, reason: Option<&str>, lps: &[StepLogprob]| -> bool {
             if !role_sent {
                 let init = json!([{"index": 0, "delta": {"role": "assistant", "content": ""},
-                    "logprobs": null, "finish_reason": null}]);
+                        "logprobs": null, "finish_reason": null}]);
                 if !send(self.body(init, None)) {
                     return false;
                 }
                 role_sent = true;
             }
-            let choice = self.delta_choice(delta, reason);
+            let lp = format_logprobs(self.kind, self.logprobs, lps);
+            let choice = self.delta_choice(delta, reason, lp);
             send(self.body(json!([choice]), None))
         };
         let mut stream = parser.stream(self.parsing.tools, self.parsing.thinking);
@@ -566,7 +592,12 @@ impl Started {
                 &mut reasoning,
             );
         }
+        let mut step_lp: Vec<StepLogprob> = Vec::new();
         while let Ok(step) = self.steps.recv() {
+            if let Step::Logprob(lp) = step {
+                step_lp.push(lp);
+                continue;
+            }
             let (tok, text, end) = next_step(step, &mut seen);
             feed_stream(
                 &mut stream,
@@ -597,7 +628,7 @@ impl Started {
                         }
                         if calls == 0 {
                             for held in pending_content.drain(..) {
-                                if !send_delta(json!({"content": held}), None) {
+                                if !send_delta(json!({"content": held}), None, &[]) {
                                     return;
                                 }
                             }
@@ -618,7 +649,7 @@ impl Started {
                         }
                         if calls == 0 {
                             for held in pending_content.drain(..) {
-                                if !send_delta(json!({"content": held}), None) {
+                                if !send_delta(json!({"content": held}), None, &[]) {
                                     return;
                                 }
                             }
@@ -653,7 +684,8 @@ impl Started {
                         continue;
                     }
                 };
-                if !send_delta(delta, None) {
+                let chunk_lps = std::mem::take(&mut step_lp);
+                if !send_delta(delta, None, &chunk_lps) {
                     return;
                 }
             }
@@ -663,7 +695,8 @@ impl Started {
                     let _ = out.send("[DONE]".into());
                     return;
                 }
-                if !send_delta(json!({}), Some(finish(reason, calls > 0))) {
+                let chunk_lps = std::mem::take(&mut step_lp);
+                if !send_delta(json!({}), Some(finish(reason, calls > 0)), &chunk_lps) {
                     return;
                 }
                 if self.usage {
@@ -819,6 +852,7 @@ pub(crate) fn next_step(
     seen: &mut usize,
 ) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
     match step {
+        Step::Logprob(_) => (None, String::new(), None),
         Step::Token { text, .. } => {
             *seen += 1;
             (Some(*seen), text, None)
@@ -844,19 +878,69 @@ pub(crate) fn next_step(
     }
 }
 
-/// Drains `steps` into full text, finish, and token counts.
+/// Validates OpenAI `logprobs` and `top_logprobs`, returning `Some(top_n)` if enabled.
+fn parse_logprobs(
+    kind: Kind,
+    logprobs: Option<&Value>,
+    top_logprobs: Option<i64>,
+) -> Result<Option<usize>, Refusal> {
+    let enabled = match (kind, logprobs) {
+        (_, None | Some(Value::Null) | Some(Value::Bool(false))) => None,
+        (_, Some(Value::Bool(true))) => Some(0usize),
+        (Kind::Text, Some(Value::Number(n))) if n.as_u64().is_some_and(|k| k <= 20) => {
+            n.as_u64().map(|k| k as usize)
+        }
+        (Kind::Chat, Some(_)) => return Err(bad("`logprobs` must be a boolean", "logprobs")),
+        (Kind::Text, Some(_)) => {
+            return Err(bad(
+                "`logprobs` must be null, boolean, or in [0, 20]",
+                "logprobs",
+            ));
+        }
+    };
+    let Some(n) = top_logprobs else {
+        return Ok(enabled);
+    };
+    if kind != Kind::Chat {
+        return Err(bad(
+            "`top_logprobs` is only supported on chat completions",
+            "top_logprobs",
+        ));
+    }
+    if enabled.is_none() {
+        return Err(bad(
+            "`top_logprobs` requires `logprobs: true`",
+            "top_logprobs",
+        ));
+    }
+    if !(0..=20).contains(&n) {
+        return Err(bad("`top_logprobs` must be in [0, 20]", "top_logprobs"));
+    }
+    Ok(Some(n as usize))
+}
+
+fn format_logprobs(kind: Kind, enabled: bool, entries: &[StepLogprob]) -> Value {
+    match kind {
+        _ if !enabled || entries.is_empty() => Value::Null,
+        Kind::Chat => json!({"content": entries.iter().map(StepLogprob::chat).collect::<Vec<_>>()}),
+        Kind::Text => text_logprobs(entries),
+    }
+}
+
+/// Drains `steps` into text, finish, token counts and logprobs.
 pub(crate) fn collect_steps(
     steps: &mpsc::Receiver<Step>,
     parser: Option<&ResponseParser>,
     tools: bool,
     thinking: bool,
     forced_prefix: &str,
-) -> Option<(String, Finish, usize, usize, usize)> {
+) -> Option<(String, Finish, usize, usize, usize, Vec<StepLogprob>)> {
     let mut text = forced_prefix.to_string();
     let mut reasoning = 0usize;
     let mut stream = parser.map(|p| p.stream(tools, thinking));
     let mut events = Vec::new();
     let mut seen = 0usize;
+    let mut logprobs = Vec::new();
     if !forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
@@ -871,6 +955,10 @@ pub(crate) fn collect_steps(
         events.clear();
     }
     while let Ok(step) = steps.recv() {
+        if let Step::Logprob(lp) = step {
+            logprobs.push(lp);
+            continue;
+        }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
             events.clear();
@@ -885,7 +973,7 @@ pub(crate) fn collect_steps(
             {
                 reasoning = 0;
             }
-            return Some((text, finish, tokens, reasoning, cached));
+            return Some((text, finish, tokens, reasoning, cached, logprobs));
         }
     }
     None

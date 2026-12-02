@@ -2,8 +2,8 @@
 
 pub use crate::layout::{
     EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_CODE_MASK, EPI_GELU, EPI_GELU_TANH,
-    EPI_MUL, EPI_ROT_OUT, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL, EPI_SLOT_SHIFT,
-    EPI_TANH, EPI_TANH_MUL,
+    EPI_MUL, EPI_ROT_OUT, EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL,
+    EPI_SLOT_SHIFT, EPI_TANH, EPI_TANH_MUL,
 };
 
 /// The epilogue code in the low bits of `mode`.
@@ -15,7 +15,13 @@ pub fn code(mode: u32) -> u32 {
 pub fn per_out(mode: u32) -> bool {
     matches!(
         code(mode),
-        EPI_ADD | EPI_SILU_MUL | EPI_MUL | EPI_BIAS_ADD | EPI_SIGMOID_MUL | EPI_TANH_MUL
+        EPI_ADD
+            | EPI_SILU_MUL
+            | EPI_MUL
+            | EPI_BIAS_ADD
+            | EPI_SIGMOID_MUL
+            | EPI_TANH_MUL
+            | EPI_ROW_SCALE_ADD
     )
 }
 
@@ -29,7 +35,11 @@ pub fn has_other(mode: u32) -> bool {
 }
 
 pub fn has_bias2(mode: u32) -> bool {
-    code(mode) == EPI_BIAS_ADD
+    matches!(code(mode), EPI_BIAS_ADD | EPI_ROW_SCALE_ADD)
+}
+
+pub fn per_row_bias2(mode: u32) -> bool {
+    code(mode) == EPI_ROW_SCALE_ADD
 }
 
 pub fn bias_bf16(mode: u32) -> bool {

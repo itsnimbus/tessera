@@ -23,7 +23,7 @@ fn positions(
     let last = x.rank() as u32 - 1;
     let placed = pos.placement == Placement::Replicated
         && match p {
-            Placement::Split { axis } | Placement::Group { axis, .. } => axis != last,
+            Placement::Split { axis, .. } | Placement::Group { axis, .. } => axis != last,
             Placement::Owned { axis } => axis == 0 && axis != last,
             _ => true,
         };
@@ -78,7 +78,7 @@ fn mrope_axes(
     let placed = pos.placement == Placement::Replicated
         && !matches!(
             p,
-            Placement::Split { axis } | Placement::Group { axis, .. } if axis == last
+            Placement::Split { axis, .. } | Placement::Group { axis, .. } if axis == last
         );
     need(placed, ErrorKind::Placement, || {
         format!("{p:?} rows cannot follow {:?} axes", pos.placement)
@@ -224,9 +224,7 @@ fn place(
             Placement::Replicated,
         ),
         Place::Gather => (
-            p == Placement::Split {
-                axis: x.rank() as u32 - 1,
-            },
+            matches!(p, Placement::Split { axis, .. } if axis == x.rank() as u32 - 1),
             "needs a split last axis",
             Placement::Replicated,
         ),
@@ -319,19 +317,22 @@ fn combine(
                 axis: a,
                 tp: t1,
                 outer: o1,
+                groups: g1,
             },
             Group {
                 axis: b,
                 tp: t2,
                 outer: o2,
+                groups: g2,
             },
-        ) if t1 == t2 && b + lead as u32 == a => match (o1, o2) {
+        ) if t1 == t2 && g1 == g2 && b + lead as u32 == a => match (o1, o2) {
             (Outer::Routed, Outer::Routed) => Ok(p),
             (Outer::Routed, Outer::Replicated) | (Outer::Replicated, Outer::Routed) if !sum => {
                 Ok(Group {
                     axis: a,
                     tp: t1,
                     outer: Outer::Routed,
+                    groups: g1,
                 })
             }
             (Outer::Replicated, Outer::Replicated) => Ok(p),
@@ -346,7 +347,7 @@ fn combine(
         }
         (_, Group { .. }) | (Group { .. }, _) => Err(clash()),
         (a, b) if shift(b, lead) == a && a != Partial => Ok(a),
-        (Split { axis }, Replicated) if (axis as usize) < lead => Ok(p),
+        (Split { axis, .. }, Replicated) if (axis as usize) < lead => Ok(p),
         _ => Err(clash()),
     }
 }
@@ -354,8 +355,9 @@ fn combine(
 /// An operand's split axis, counted in the row input's axes.
 pub(crate) fn shift(q: Placement, lead: usize) -> Placement {
     match q {
-        Placement::Split { axis } => Placement::Split {
+        Placement::Split { axis, groups } => Placement::Split {
             axis: axis + lead as u32,
+            groups,
         },
         q => q,
     }
@@ -409,11 +411,6 @@ pub(crate) fn mix(
     x: &TensorType,
     w: &TensorType,
 ) -> Result<TensorType, TypeError> {
-    need(
-        !matches!(x.placement, Placement::Owned { .. }),
-        ErrorKind::Placement,
-        || "a mix cannot read owned rows".into(),
-    )?;
     let out = collapse(axis, x)?;
     let lead = axis as usize + 1;
     let fits = w.rank() == lead && same_shape(dims, &front(&x.shape, lead), &w.shape)?;
@@ -423,7 +420,11 @@ pub(crate) fn mix(
             w.shape, x.shape
         )
     })?;
-    side("mix weights", w, x.dtype, Placement::Replicated)?;
+    let want = match x.placement {
+        Placement::Owned { axis: owned } if (owned as usize) < lead => x.placement,
+        _ => Placement::Replicated,
+    };
+    side("mix weights", w, x.dtype, want)?;
     Ok(out)
 }
 
@@ -436,17 +437,32 @@ fn blocks(dims: &[Dim], width: &DimExpr, block: u32) -> Result<bool, TypeError> 
         .is_none_or(|n| n.is_multiple_of(u64::from(block))))
 }
 
+/// Whether a whole-row stage maps zero rows to zeros.
+pub(crate) fn keeps_zero(s: &Stage) -> bool {
+    match *s {
+        Stage::Rms { eps } | Stage::RmsNorm { eps } => eps > 0.0,
+        Stage::L2Clip { .. } => true,
+        _ => false,
+    }
+}
+
 fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
     let ok = match p {
         Placement::Replicated => true,
-        Placement::Split { axis }
+        Placement::Split { axis, .. }
         | Placement::Owned { axis }
         | Placement::Group {
             axis,
             outer: Outer::Replicated,
             ..
         } => axis < last,
-        Placement::Partial | Placement::Routed | Placement::Group { .. } => false,
+        Placement::Routed => keeps_zero(s),
+        Placement::Group {
+            axis,
+            outer: Outer::Routed,
+            ..
+        } => axis < last && keeps_zero(s),
+        Placement::Partial | Placement::Group { .. } => false,
     };
     need(ok, ErrorKind::Placement, || {
         format!("{s:?} needs whole rows, got {p:?}")

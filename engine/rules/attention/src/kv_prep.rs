@@ -323,7 +323,7 @@ fn kv_scatter_int4(
     order = if self.lanes != 0 { Order::PerConfig } else { Order::Fixed },
     sizes = [self.rows, self.latent, self.rope],
     work = self.rows * (self.latent + self.rope + usize::from(self.lanes == 0)),
-    needs = if self.lanes != 0 { Needs::lanes(self.lanes) } else { Needs::default() },
+    needs = if self.lanes != 0 { Needs::lanes(self.group) } else { Needs::default() },
     accepts = kv_accepts,
     emits = kv_emits,
     source = kv_source,
@@ -341,6 +341,8 @@ pub(crate) struct KvScatter {
     pub context: usize,
     /// Lanes per row, or zero for one thread.
     pub lanes: usize,
+    /// Device SIMD group width (multiple of `lanes`).
+    pub group: usize,
     pub adjacent: bool,
     pub mrope: bool,
     pub hadamard: bool,
@@ -549,6 +551,14 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
     if is_int4 && (latent != 512 || rope != 64) {
         return None;
     }
+    // Int4 shuffles stay within 32 lanes per row.
+    let lanes = match is_int4 {
+        true => tessera_lower::module::LANES,
+        false => tree.lanes,
+    };
+    if !tree.lanes.is_multiple_of(lanes) {
+        return None;
+    }
     let width = latent + rope;
     let kv_node = tree.node(kv_src);
     if kv_node.shape.last() != Some(&width)
@@ -577,11 +587,8 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvScatter, [T; 5])> {
         theta,
         slots: node.shape[0],
         context,
-        // The int4 body packs 128-wide blocks on 32 lanes.
-        lanes: match is_int4 {
-            true => tessera_lower::module::LANES,
-            false => tree.lanes,
-        },
+        lanes,
+        group: tree.lanes,
         adjacent: pairs == Pairs::Adjacent,
         mrope,
         hadamard,

@@ -334,7 +334,11 @@ pub struct Log;
 impl Report for Log {
     fn report(&self, event: &Event) {
         match event.state {
-            State::Start => eprintln!("{}", event.name),
+            State::Start => {
+                if event.parent.is_none() {
+                    eprintln!("{}", event.name);
+                }
+            }
             State::Stopped => eprintln!("{}: stopped at {}", event.name, event.amount()),
             State::Move | State::Done => {}
         }

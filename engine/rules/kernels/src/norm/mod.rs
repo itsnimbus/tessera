@@ -63,38 +63,52 @@ impl Default for RowCfg {
     }
 }
 
+macro_rules! norm_table {
+    ($k:literal as $ty:ident) => {
+        tessera_lower::knob_table! {
+            kernel $k as $ty;
+            warps = WARPS as usize, knob 1..=32;
+            wide_warps = MAX_WARPS as usize, knob 1..=32;
+            block_min = BLOCK_MIN, knob 32..=65536;
+            wide_block_min = WIDE_BLOCK_MIN, knob 32..=65536;
+            wide_warps_min = WIDE_WARPS_MIN, knob 32..=131072;
+            block_rows = BLOCK_ROWS, knob 1..=65536;
+            wide_block_rows, knob 1..=65536, unset;
+            cache_trips = CACHE_TRIPS as usize, knob 0..=32;
+            ahead = AHEAD as usize, knob 1..=16;
+        }
+    };
+}
+
+norm_table!("lane_norm" as LaneNormTune);
+norm_table!("add_rms_norm" as AddRmsTune);
+norm_table!("pair_rms_concat" as PairRmsTune);
+
+macro_rules! read_row_cfg {
+    ($tune:expr) => {
+        Self {
+            warps: $tune.warps() as u32,
+            wide_warps: $tune.wide_warps() as u32,
+            block_min: $tune.block_min(),
+            wide_block_min: $tune.wide_block_min(),
+            wide_warps_min: $tune.wide_warps_min(),
+            block_rows: $tune.block_rows(),
+            wide_block_rows: $tune.wide_block_rows(),
+            cache_trips: $tune.cache_trips() as u32,
+            ahead: $tune.ahead() as u32,
+        }
+    };
+}
+
 impl RowCfg {
     /// Reads shape knobs for `kernel`, keeping defaults when unset.
     pub(crate) fn of(knobs: &Knobs, kernel: &str) -> Self {
-        let mut cfg = Self::default();
-        if let Some(v) = knobs.get(kernel, "warps") {
-            cfg.warps = v as u32;
+        match kernel {
+            "lane_norm" => read_row_cfg!(LaneNormTune::of(knobs)),
+            "add_rms_norm" => read_row_cfg!(AddRmsTune::of(knobs)),
+            "pair_rms_concat" => read_row_cfg!(PairRmsTune::of(knobs)),
+            _ => Self::default(),
         }
-        if let Some(v) = knobs.get(kernel, "wide_warps") {
-            cfg.wide_warps = v as u32;
-        }
-        if let Some(v) = knobs.get(kernel, "block_min") {
-            cfg.block_min = v;
-        }
-        if let Some(v) = knobs.get(kernel, "wide_block_min") {
-            cfg.wide_block_min = v;
-        }
-        if let Some(v) = knobs.get(kernel, "wide_warps_min") {
-            cfg.wide_warps_min = v;
-        }
-        if let Some(v) = knobs.get(kernel, "block_rows") {
-            cfg.block_rows = v;
-        }
-        if let Some(v) = knobs.get(kernel, "wide_block_rows") {
-            cfg.wide_block_rows = Some(v);
-        }
-        if let Some(v) = knobs.get(kernel, "cache_trips") {
-            cfg.cache_trips = v as u32;
-        }
-        if let Some(v) = knobs.get(kernel, "ahead") {
-            cfg.ahead = v as u32;
-        }
-        cfg
     }
 
     pub(crate) fn warps(self, width: usize) -> u32 {

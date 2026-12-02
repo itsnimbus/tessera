@@ -1,6 +1,7 @@
 //! Work every backend's plan runner does.
 
 use crate::held::Held;
+use crate::kernels::Pending;
 use crate::{Backed, Error, HostPool};
 use std::collections::HashMap;
 use std::fmt;
@@ -15,7 +16,7 @@ use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
 use tessera_lower::form::{F32_FORM, Load};
 use tessera_lower::{
-    Arg, Extent, Filed, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
+    Arg, Extent, Filed, Knobs, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
 };
 use tessera_mem::{Tensor, View, copy};
 use tessera_profile::Profile;
@@ -47,8 +48,13 @@ pub struct Base {
     /// Where kernel compiles report while a plan builds.
     pub building: Progress,
     /// Per-slot host snapshots of recurrent kept state.
-    pub state_snaps: Vec<Vec<u8>>,
+    pub state_snaps: Vec<[Vec<u8>; STATE_SNAPS]>,
+    /// Sparse host-backed landmark snapshots keyed by `(slot, snap_id)`.
+    pub host_snaps: HashMap<(u32, u32), Vec<u8>>,
 }
+
+/// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
+pub const STATE_SNAPS: usize = 4;
 
 /// Byte slices of `slot`'s recurrent kept buffers and total bytes.
 pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
@@ -297,10 +303,12 @@ pub trait Run {
     ) -> Result<bool, Error> {
         self.check_ready()?;
         let (plan, mut tmp) = (self.plan().clone(), Vec::new());
+        let (mut needed, mut matched) = (false, false);
         for &c in cs {
             if c.rows == 0 || c.rows > g || c.from == c.to {
                 continue;
             }
+            needed = true;
             for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
                 if info.context <= 1
                     || info.page_rows as usize != g
@@ -308,6 +316,7 @@ pub trait Run {
                 {
                     continue;
                 }
+                matched = true;
                 let (pe, ce) = (g * info.width as usize, c.rows * info.width as usize);
                 let (sb, db) = (c.from as usize * pe, c.to as usize * pe);
                 let (so, do_, cl) = (s.form.offset(sb), s.form.offset(db), s.form.bytes(ce));
@@ -329,7 +338,7 @@ pub trait Run {
                 }
             }
         }
-        Ok(true)
+        Ok(!needed || matched)
     }
 
     /// Opens a device-mapped host KV pool of `pages`.
@@ -357,34 +366,64 @@ pub trait Run {
         Ok(None)
     }
 
-    /// Saves (`save`) or restores `slot`'s recurrent kept state.
-    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
+    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        if snap == u32::MAX {
+            return Ok(false);
+        }
         self.check_ready()?;
         let (slices, total) = recurrent_slices(self.plan(), slot);
         if total == 0 {
             return Ok(true);
         }
         let idx = slot as usize;
+        let s_idx = snap as usize;
         if save {
             let (mut buf, mut at) = (vec![0u8; total], 0);
             for (s, off, len) in slices {
                 self.held().download(s, off, &mut buf[at..at + len])?;
                 at += len;
             }
-            let snaps = &mut self.base_mut().state_snaps;
-            if snaps.len() <= idx {
-                snaps.resize_with(idx + 1, Vec::new);
+            if s_idx < STATE_SNAPS {
+                let snaps = &mut self.base_mut().state_snaps;
+                if snaps.len() <= idx {
+                    snaps.resize_with(idx + 1, Default::default);
+                }
+                snaps[idx][s_idx] = buf;
+            } else {
+                self.base_mut().host_snaps.insert((slot, snap), buf);
             }
-            snaps[idx] = buf;
             return Ok(true);
         }
-        let Some(buf) = self
-            .base()
-            .state_snaps
-            .get(idx)
-            .filter(|b| b.len() == total)
-            .cloned()
-        else {
+        self.restore_state(slot, slot, snap)
+    }
+
+    /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
+    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+        if snap == u32::MAX {
+            return Ok(false);
+        }
+        self.check_ready()?;
+        let (slices, total) = recurrent_slices(self.plan(), dst_slot);
+        if total == 0 {
+            return Ok(true);
+        }
+        let s_idx = snap as usize;
+        let buf = if s_idx < STATE_SNAPS {
+            self.base()
+                .state_snaps
+                .get(src_slot as usize)
+                .map(|v| &v[s_idx])
+                .filter(|b| b.len() == total)
+                .cloned()
+        } else {
+            self.base()
+                .host_snaps
+                .get(&(src_slot, snap))
+                .filter(|b| b.len() == total)
+                .cloned()
+        };
+        let Some(buf) = buf else {
             return Ok(false);
         };
         let mut at = 0;
@@ -395,8 +434,19 @@ pub trait Run {
         Ok(true)
     }
 
+    /// Drops host-backed landmark snapshots owned by `slot`.
+    fn clear_state_snaps(&mut self, slot: u32) {
+        self.base_mut().host_snaps.retain(|&(s, _), _| s != slot);
+    }
+
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
+    /// Adds the uncached kernels of `plan` to `jobs`.
+    fn gather(&mut self, _plan: &Plan, _jobs: &mut Vec<Pending>) {}
+    /// Builds `jobs` at once, for later plans to take up.
+    fn build(&mut self, _jobs: Vec<Pending>) -> Result<(), Error> {
+        Ok(())
+    }
     /// Stages extra weight arenas from `plan` before loading.
     fn stage_weights(&mut self, _plan: &Plan) -> Result<(), Error> {
         Ok(())
@@ -447,6 +497,8 @@ pub trait Run {
     }
     /// How to launch from now on, where the device can.
     fn launching(&mut self, _: Launching) {}
+    /// Active recipe knobs and chip arch for runtime execution.
+    fn knobs(&mut self, _: &Knobs, _: &str) {}
     /// Runs resident steps through `grid` from now on.
     fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
         drop(grid);

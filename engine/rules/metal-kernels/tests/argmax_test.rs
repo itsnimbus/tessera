@@ -122,7 +122,7 @@ fn argmax_metal_matches_cpu() {
             Dim::bounded(Rows, 2),
         ]);
         let mut ty = TensorType::new([Rows, Context], DType::F32);
-        ty.placement = Placement::Split { axis: 1 };
+        ty.placement = Placement::split(1);
         let [x] = model.entry(
             EntryKind::Forward,
             [Port {

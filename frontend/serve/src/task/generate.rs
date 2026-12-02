@@ -1,27 +1,27 @@
 //! Text generation, batched over slots and ranks.
 
-use super::intake::{Arrival, Feed, Wake};
-use super::tune::{Tuner, reopen};
+use super::intake::{Arrival, Feed, Wake, Waker};
+use super::tune::{Asked, Tuner, prepare, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
-use tessera_tokenize::hf::Hf;
 use tessera_bundle::{ChatConfig, Weights};
 use tessera_chat::Chat;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::turns::{Asker, Seated, Turn};
+use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Score, Tune};
 use tessera_tasks::{Generate, Guides, Job, Queued, Steer, VisionTower};
+use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
 pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
 
-pub static ENTRY: Entry = Entry {
+super::entry!(Entry {
     task: "generate",
     pick: Pick::Plain,
     flags: &[
@@ -33,7 +33,7 @@ pub static ENTRY: Entry = Entry {
         VISION_PATH,
     ],
     open,
-};
+});
 
 /// Whether KV store settings require the paged KV layout.
 pub(super) fn wants_paged(o: &Options, settings: &Settings) -> bool {
@@ -174,8 +174,14 @@ pub(super) fn attach_kv(
     settings: &Settings,
     eng: &mut Engine,
 ) -> Result<bool, String> {
+    let cfg = resolve_kv(o, settings, eng)?;
+    attach(o, cfg, eng)
+}
+
+/// Attaches `cfg` to `eng`. Returns whether active.
+fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, String> {
     let explicit = !o.kv_stores.is_empty();
-    let Some(cfg) = resolve_kv(o, settings, eng)? else {
+    let Some(cfg) = cfg else {
         return Ok(false);
     };
     match eng.set_kv_store(&cfg) {
@@ -358,6 +364,54 @@ pub(super) fn ready_ranks(o: &Options, engine: &mut Engine, p: &Progress) -> Res
     })
 }
 
+/// An engine, and whether its KV store attached.
+pub(super) type Opened = (Engine, bool);
+
+/// Attaches any KV store, then syncs ranks. Gives whether attached.
+pub(super) fn kv_ready(
+    o: &Options,
+    settings: &Settings,
+    engine: &mut Engine,
+    p: &Progress,
+) -> Result<bool, String> {
+    let cfg = resolve_kv(o, settings, engine)?;
+    let cfg = kv_agreed(o, cfg, engine)?;
+    let attached = attach(o, cfg, engine);
+    // Each rank hears every verdict before the sync.
+    let mine = attached.as_ref().map(drop).map_err(String::clone);
+    engine.agree(mine).map_err(|e| e.to_string())??;
+    ready_ranks(o, engine, p)?;
+    attached
+}
+
+/// `cfg` if ranks attach alike. Else none, or an error.
+fn kv_agreed(
+    o: &Options,
+    cfg: Option<KvConfig>,
+    engine: &mut Engine,
+) -> Result<Option<KvConfig>, String> {
+    // Kinds: 0 none, 1 store, 2 host pool.
+    let kind = cfg
+        .as_ref()
+        .map_or(0, |c| 1 + u8::from(engine.pool_pages(c).is_some()));
+    let said = engine.exchange(&[kind, u8::from(!o.kv_stores.is_empty())]);
+    let said = said.map_err(|e| e.to_string())?;
+    let kinds: Vec<u8> = said
+        .iter()
+        .map(|m| m.first().copied().unwrap_or(0))
+        .collect();
+    if kinds.iter().all(|&k| k == kind) {
+        return Ok(cfg);
+    }
+    if said.iter().any(|m| m.get(1) == Some(&1)) {
+        return Err(format!("kv store: ranks differ, kinds {kinds:?}"));
+    }
+    if !o.ranks.follows() {
+        eprintln!("kv store: ranks differ, kinds {kinds:?}: attaching none");
+    }
+    Ok(None)
+}
+
 /// Reports lowering on rank 0 and warms plans.
 pub(super) fn check_lowering(
     o: &Options,
@@ -385,7 +439,9 @@ pub(super) fn check_lowering(
                         "offline lowering failed (phase=decode, rows=1, context=1): {e}"
                     ));
                 }
-                Err(e) => o.progress.note(&format!("warning: lowering report failed: {e}")),
+                Err(e) => o
+                    .progress
+                    .note(&format!("warning: lowering report failed: {e}")),
             }
             if o.explain_lowering
                 && let Some(rows) = extra_rows
@@ -408,7 +464,9 @@ pub(super) fn check_lowering(
                         "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
                     ));
                 }
-                Err(e) => o.progress.note(&format!("warning: prefill lowering report failed: {e}")),
+                Err(e) => o
+                    .progress
+                    .note(&format!("warning: prefill lowering report failed: {e}")),
             }
             Ok(fell)
         })?;
@@ -435,6 +493,12 @@ pub(super) fn check_lowering(
     }
     let warming = (o.progress).step("warm plans", Unit::Items, Some(buckets.len() as u64));
     let inner = warming.progress();
+    engine.building(inner.clone());
+    match engine.prebuild(buckets.iter().map(|&(_, r, p, c)| (r, p, c))) {
+        Err(e) if checking => return Err(format!("offline kernel build failed: {e}")),
+        Err(e) if show => eprintln!("warning: kernel build failed: {e}"),
+        _ => {}
+    }
     for (kind, rows, prefill, context) in buckets {
         let label = format!("warm {kind} {rows}");
         phase(&inner, label, |at| {
@@ -490,23 +554,18 @@ impl Drop for WakeGuard {
     }
 }
 
-/// Fills the slot with `generate`. Returns the job queue.
-pub(super) fn queue(load: &Load, generate: Generate, score: bool) -> Feed<Job> {
-    seated(load, generate, score, None, None)
-}
-
-/// As `queue`. Each job that enters the queue tells `seat`.
-fn seated(
+/// Fills the slot, giving the job queue. Jobs tell `waker`.
+pub(super) fn seated(
     load: &Load,
     generate: Generate,
     score: bool,
-    seat: Option<Asker>,
+    waker: Waker,
     tune: Option<Arc<dyn Tune>>,
 ) -> Feed<Job> {
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
-    let (sent, feed) = match seat {
-        Some(s) => {
+    let (sent, feed) = match waker {
+        Waker::Seat(s) => {
             if let Some(asks) = &load.asks {
                 let nudge = s.clone();
                 asks.on_empty(move || nudge.nudge());
@@ -514,15 +573,17 @@ fn seated(
             let sent = Some(Box::new(move || s.asked()) as Box<dyn Fn() + Send + Sync>);
             (sent, Feed::new(jobs, Box::new(Arrival::default())))
         }
-        None => {
-            let wake = Wake::default();
+        Waker::Feed(wake) => {
             if let Some(asks) = &load.asks {
                 let flush = wake.clone();
                 asks.on_empty(move || flush.notify());
             }
             let guard = WakeGuard(wake.clone());
             let sent = Some(Box::new(move || guard.0.notify()) as Box<dyn Fn() + Send + Sync>);
-            (sent, Feed::with_wake(jobs, Box::new(Arrival::default()), wake))
+            (
+                sent,
+                Feed::with_wake(jobs, Box::new(Arrival::default()), wake),
+            )
         }
     };
     let queued = Arc::new(Queued {
@@ -550,9 +611,9 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Opens the engine and loads every weight.
-    fn engine(&self, links: Option<Links>, progress: &Progress) -> Result<Engine, String> {
-        self.engine_as(&self.recipe, links, progress)
+    /// Opens the engine and loads every weight. Gives `kv_ready`'s flag.
+    fn engine(&self, links: Option<Links>, p: &Progress) -> Result<Opened, String> {
+        self.engine_as(&self.recipe, links, p)
     }
 
     /// As `engine`, under `recipe`.
@@ -561,7 +622,7 @@ impl Source<'_> {
         recipe: &Recipe,
         links: Option<Links>,
         progress: &Progress,
-    ) -> Result<Engine, String> {
+    ) -> Result<Opened, String> {
         let o = self.o;
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
@@ -581,23 +642,38 @@ impl Source<'_> {
         let take = |at, w: &_| engine.load_weight(at, w);
         let loading = (self.weights).each_counted(progress, count, shares, take);
         loading.map_err(|e| e.to_string())?;
-        ready_ranks(o, &mut engine, progress)?;
-        Ok(engine)
+        // Any rank's KV failure fails every rank's sync.
+        let kv_on = kv_ready(o, &self.settings, &mut engine, progress)?;
+        Ok((engine, kv_on))
+    }
+
+    /// Opens under `recipe` over fresh links, else under the last.
+    fn reload(&self, recipe: Recipe) -> Result<(Opened, Recipe, Option<String>), String> {
+        let o = self.o;
+        // A rank that fails drops its links, failing every rank.
+        let open = |r: &Recipe| {
+            let links = o.ranks.rejoin(&self.settings, r)?;
+            self.engine_as(r, links, &Progress::default())
+        };
+        reopen(&self.recipe, recipe, open)
     }
 
     /// Waits for room, loads, and tells the seat the cost.
-    fn enter(&self, seat: &Seated, links: Option<Links>, p: &Progress) -> Result<Engine, String> {
+    fn enter(&self, seat: &Seated, links: Option<Links>, p: &Progress) -> Result<Opened, String> {
         while seat.next() != Turn::Load {}
         for warning in tessera_engine::pressure(&self.settings).warnings() {
             p.note(&warning);
         }
         let start = Instant::now();
-        let engine = self.engine(links, p)?;
+        let (engine, kv_on) = self.engine(links, p)?;
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
-        p.note(&format!("{name} on {}: loaded in {seconds:.1} s", engine.device()));
-        Ok(engine)
+        p.note(&format!(
+            "{name} on {}: loaded in {seconds:.1} s",
+            engine.device()
+        ));
+        Ok((engine, kv_on))
     }
 }
 
@@ -606,7 +682,7 @@ enum Stopped {
     /// The model must leave the device.
     Left(Parked),
     /// An apply asked for this recipe.
-    Retune(Parked, Box<Recipe>),
+    Retune(Parked, Box<Asked>),
 }
 
 /// Steps `batch` until the model must leave or reload.
@@ -638,23 +714,19 @@ fn serve(
 /// Repacks target weights and head for dtype overrides.
 pub(super) fn repack_target(
     load: &Load,
-    mut bundle: tessera_bundle::Bundle,
+    bundle: tessera_bundle::Bundle,
 ) -> Result<tessera_bundle::Bundle, String> {
-    let ranks = load.options.ranks.count();
-    if let Some(form) = load.given("--weight-dtype") {
-        bundle = tessera_bundle::repack_bundle(bundle, form, ranks).map_err(|e| e.to_string())?;
-    }
-    if let Some(form) = load.options.head_dtype.as_deref() {
-        bundle = tessera_bundle::repack_head(bundle, form, ranks).map_err(|e| e.to_string())?;
-    }
-    Ok(bundle)
+    tessera_bundle::repack_weights(
+        bundle,
+        load.given("--weight-dtype"),
+        load.options.head_dtype.as_deref(),
+        load.options.ranks.count(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.
-pub(crate) fn config_with_vision(
-    o: &Options,
-    settings: &Settings,
-) -> tessera_bundle::Overrides {
+pub(crate) fn config_with_vision(o: &Options, settings: &Settings) -> tessera_bundle::Overrides {
     let mut config = o.config.clone();
     if let Some(path) = o
         .given
@@ -729,12 +801,11 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         ple: loaded.ple,
     };
     let seat = load.seat();
-    let mut engine = source.enter(&seat, links, &o.progress)?;
-    let kv_on = attach_kv(o, &settings, &mut engine)?;
+    let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress)?;
     check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
     if o.ranks.follows() {
         load.ready();
-        return engine.follow().map_err(|e| e.to_string());
+        return follow(&mut source, engine);
     }
     let chat = chat(loaded.chat.as_ref())?;
     let vision = open_vision(o, loaded.vision, &settings)?;
@@ -750,15 +821,15 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let tuner = match load.on("--tune") {
         true => {
             let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));
-            let asker = (seat.asker(), load.asks.clone());
+            let asker = (Waker::Seat(seat.asker()), load.asks.clone());
             let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
             tuner.attach(&mut engine);
-            Some(Arc::new(tuner.ranked(!o.ranks.alone())))
+            Some(Arc::new(tuner.ranked(!o.ranks.alone()).slots(o.slots)))
         }
         false => None,
     };
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
-    let mut jobs = seated(load, generate, scores, Some(seat.asker()), tune);
+    let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
     let mut parked = Parked::default();
     loop {
         let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
@@ -769,16 +840,43 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             batch.reuse();
         }
         let stopped = serve(batch, &mut jobs, &seat, tuner.as_deref())?;
+        let start = Instant::now();
+        let stopped = match (stopped, &tuner) {
+            (Stopped::Retune(held, asked), Some(tuner)) => match agreed(&mut engine, &asked)? {
+                Ok(()) if o.ranks.alone() => {
+                    let fast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        engine.retune(&asked.recipe)
+                    }));
+                    if matches!(fast, Ok(Ok(true))) {
+                        let seconds = start.elapsed().as_secs_f64();
+                        tuner.loaded(&engine, &asked.recipe, seconds, None);
+                        seat.loaded(engine.bytes(), seconds, engine.memory());
+                        source.recipe = asked.recipe;
+                        parked = held;
+                        continue;
+                    }
+                    Stopped::Retune(held, asked)
+                }
+                Ok(()) => Stopped::Retune(held, asked),
+                Err(e) => {
+                    let seconds = start.elapsed().as_secs_f64();
+                    tuner.loaded(&engine, &source.recipe, seconds, Some(e));
+                    parked = held;
+                    continue;
+                }
+            },
+            (stopped, _) => stopped,
+        };
         drop(engine);
-        engine = match (stopped, &tuner) {
-            (Stopped::Retune(held, recipe), Some(tuner)) => {
+        (engine, kv_on) = match (stopped, &tuner) {
+            (Stopped::Retune(held, asked), Some(tuner)) => {
                 parked = held;
-                let open = |r: &Recipe| source.engine_as(r, None, &Progress::default());
-                let start = Instant::now();
-                let (engine, now) = reopen(tuner, &source.recipe, *recipe, open)?;
-                seat.loaded(engine.bytes(), start.elapsed().as_secs_f64(), engine.memory());
+                let (opened, now, failed) = source.reload(asked.recipe)?;
+                let (seconds, engine) = (start.elapsed().as_secs_f64(), &opened.0);
+                tuner.loaded(engine, &now, seconds, failed);
+                seat.loaded(engine.bytes(), seconds, engine.memory());
                 source.recipe = now;
-                engine
+                opened
             }
             (Stopped::Left(held) | Stopped::Retune(held, _), _) => {
                 parked = held;
@@ -786,9 +884,33 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 source.enter(&seat, None, &Progress::default())?
             }
         };
-        let _ = attach_kv(o, &settings, &mut engine)?;
         if let Some(tuner) = &tuner {
             tuner.attach(&mut engine);
         }
     }
+}
+
+/// Hands `asked` to the other ranks for their verdict.
+fn agreed(engine: &mut Engine, asked: &Asked) -> Result<Result<(), String>, String> {
+    engine.tune_ranks(&asked.ask).map_err(|e| e.to_string())?;
+    engine.agree(Ok(())).map_err(|e| e.to_string())
+}
+
+/// Runs rank 0's launches. Reloads with it on each tune.
+fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
+    let o = source.o;
+    while let Some(ask) = engine.heed().map_err(|e| e.to_string())? {
+        let chunk = engine.chunk(o.max_batch_rows);
+        let tried = prepare(&engine, &source.recipe, &ask, chunk);
+        let mine = tried.as_ref().map(drop).map_err(String::clone);
+        let agreed = engine.agree(mine).map_err(|e| e.to_string())?;
+        // Any rank's refusal keeps every rank on its recipe.
+        let (Ok(recipe), Ok(())) = (tried, agreed) else {
+            continue;
+        };
+        drop(engine);
+        let ((opened, _), now, _) = source.reload(recipe)?;
+        (engine, source.recipe) = (opened, now);
+    }
+    Ok(())
 }

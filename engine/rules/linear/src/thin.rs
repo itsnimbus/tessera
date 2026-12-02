@@ -1,38 +1,47 @@
 //! A matmul with one thread per output column.
 
-use crate::product::{Product, Variant};
+use crate::lanes;
+use crate::product::{Product, Rows, Variant, untiled};
 use tessera_codegen::ir::{Body, Expr, Intrinsic};
 use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::finish;
-use tessera_lower::{Backend, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, knob};
+use tessera_lower::sites::Matmul;
+use tessera_lower::{Backend, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
-/// Its row limit: each thread keeps one sum per row.
+/// Rows a thread sums: each row keeps one sum.
 pub(crate) const THIN_ROWS: usize = 32;
 
-knob!("thin", "max_rows", 1, 64);
+tessera_lower::knob_table! {
+    kernel "thin";
+    max_rows = THIN_ROWS, knob 1..=64;
+    split, knob 0..=1, unset;
+}
 
-/// The same product as `Matmul`, for few rows.
+/// Kernel names: rows whole, then rows split.
+const KINDS: [&str; 2] = ["thin", "thin_split"];
+
+/// The same product as `Matmul`, its rows split when many.
 #[derive(Clone, Debug, Kernel)]
 #[launch(
-    name = self.product.form.suffixed("thin"),
+    name = self.product.form.suffixed(self.kind()),
     sizes = self.product.sizes(),
     work = self.product.work(),
     accepts = self.product.accepts(input, form),
     emits = self.product.emits(form),
     order = Order::PerConfig,
     // The text holds the stages. The name hashes the text.
-    source = self.product.source(self.tree(), "thin"),
+    source = self.product.source(self.tree(), self.kind()),
     launches = thin_launches,
-    shape = Shape::Line(self.product.n),
+    shape = Shape::Line(self.product.n * self.chunks()),
     load = thin_load,
-    load_key = self.product.key_with(self.rows_cap),
+    load_key = self.product.rows_key(self.rows, self.rows.cap),
     unproven,
 )]
 pub(crate) struct Thin {
     pub product: Product,
-    pub rows_cap: usize,
+    pub rows: Rows,
 }
 
 /// One thread per column with one sum per row.
@@ -64,11 +73,56 @@ fn thin(
     }
 }
 
+/// `thin` for many rows: each thread sums `rows` rows.
+#[kernel]
+fn thin_split(
+    #[form(x_form)] x: Buf<Dyn>,
+    #[form(form)] w: Buf<Dyn>,
+    #[form(out_form)] mut out: BufMut<Dyn>,
+    m: u32,
+    n: u32,
+    k: u32,
+    #[build] rows: usize,
+    #[build] x_form: &'static dyn Stored,
+    #[build] form: &'static dyn Stored,
+    #[build] out_form: &'static dyn Stored,
+) {
+    let col = gid() % n;
+    let start = gid() / n * rows as u32;
+    if start >= m {
+        return;
+    }
+    // The last chunk moves back to end at `m`.
+    let mut base = start;
+    if start + rows as u32 > m {
+        base = m - rows as u32;
+    }
+    let from = base as u64 * k as u64;
+    let mut sums = local::<f32>(rows);
+    for r in 0..rows as u32 {
+        sums[r as usize] = 0.0;
+    }
+    for i in 0..k {
+        let c = w[col as u64 * k as u64 + i as u64];
+        for r in 0..rows as u32 {
+            sums[r as usize] += x[from + r as u64 * k as u64 + i as u64] * c;
+        }
+    }
+}
+
 impl Thin {
+    fn kind(&self) -> &'static str {
+        self.rows.kind(KINDS)
+    }
+
+    fn chunks(&self) -> usize {
+        self.product.chunks(self.rows)
+    }
+
     /// Variant key shared by IR and loop-trip caches.
     fn variant(&self) -> Variant {
-        self.product
-            .variant("thin", self.product.m, 0, self.rows_cap)
+        let rows = self.product.fixed_rows(self.rows);
+        self.product.variant(self.kind(), rows, 0, self.rows.cap)
     }
 
     /// The kernel with the chain's operands and its stores added.
@@ -80,10 +134,15 @@ impl Thin {
             out_form,
             ..
         } = self.product;
-        let rows_cap = self.rows_cap;
-        let mut body = self.product.tree(self.variant(), || {
-            thin_ir(m, rows_cap, x_form, form, out_form)
-        });
+        let cap = self.rows.cap;
+        if self.rows.split {
+            let build = || thin_split_ir(cap, x_form, form, out_form);
+            let mut body = self.product.tree(self.variant(), build);
+            body.stmts.push(self.product.split_rows(self.rows, "sums"));
+            return body;
+        }
+        let build = || thin_ir(m, cap, x_form, form, out_form);
+        let mut body = self.product.tree(self.variant(), build);
         let gid = Expr::Call(Intrinsic::Gid, Vec::new());
         body.stmts.push(self.product.rows("row", "sums", gid));
         body
@@ -100,11 +159,11 @@ fn thin_load(k: &Thin, _: usize) -> Option<Load> {
         ..
     } = k.product;
     Some(Load {
-        threads: n,
+        threads: n * k.chunks(),
         group: 256,
         trips: depth as f64,
         trip: k.product.trip(k.variant(), || k.tree()),
-        reads: k.product.read_bytes(),
+        reads: k.product.chunk_reads(k.chunks()),
         written: out_form.bytes(m * n) as f64,
         flight: 64.0,
         ..Load::default()
@@ -112,17 +171,27 @@ fn thin_load(k: &Thin, _: usize) -> Option<Load> {
 }
 
 fn thin_launches(k: &Thin, step: &Step) -> Vec<Launch> {
-    let Product { n, k: depth, .. } = k.product;
-    k.product
-        .launch(step, &[n, depth], k.shape().expect("a line"))
+    let shape = k.shape().expect("a line");
+    k.product.rows_launch(step, k.rows, shape)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let max_rows = tree.knobs.get("thin", "max_rows").unwrap_or(THIN_ROWS);
-    let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_none() && m.m <= max_rows)?;
+    let tune = Tune::of(&tree.knobs);
+    let max_rows = tune.max_rows();
+    let knob = tune.split();
+    let keep = |m: &Matmul| {
+        // `lanes` splits rows faster where it fits.
+        let fallback = untiled(tree) && !lanes::fits(tree, m);
+        let splits = knob.map_or(fallback, |v| v != 0);
+        m.picked.is_none() && (splits || m.m <= max_rows)
+    };
+    let (product, reads) = Product::find_if(tree, at, keep)?;
     let len = product.outputs();
-    let rows_cap = product.m.max(THIN_ROWS);
-    Some(vec![Draft::new(Thin { product, rows_cap }, reads, len)])
+    let rows = Rows::of(product.m, max_rows, THIN_ROWS);
+    if !product.indexed(rows, 1) {
+        return None;
+    }
+    Some(vec![Draft::new(Thin { product, rows }, reads, len)])
 }
 
 tessera_lower::rule!("thin", propose);

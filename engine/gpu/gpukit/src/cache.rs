@@ -11,21 +11,25 @@ use tessera_engine_settings::Settings;
 const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 const VERSION: &[u8] = b"tessera-rtc-v2";
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+const PORTABLE_VERSION: &[u8] = b"tessera-pack-v1";
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 static CURRENT: Mutex<Option<DiskCache>> = Mutex::new(None);
 
-/// Disk directory and extra flags for runtime kernel compiles.
+/// Disk directories and extra flags for runtime kernel compiles.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DiskCache {
     dir: Option<PathBuf>,
+    pack: Option<PathBuf>,
     flags: Vec<String>,
 }
 
 /// Sets the process-wide kernel cache directory and extra flags.
 pub fn configure(settings: &Settings) {
-    let cache = DiskCache::new(settings.kernel_cache.clone(), settings.nvrtc.clone());
+    let cache = DiskCache::new(settings.kernel_cache.clone(), settings.nvrtc.clone())
+        .with_pack(settings.kernel_pack.clone());
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     crate::rtc_search::configure(settings);
@@ -99,9 +103,37 @@ pub(crate) struct CacheKey<'a> {
     pub source: &'a str,
 }
 
+/// Compiler-independent 128-bit hex key for a prebuilt kernel image.
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+pub(crate) fn portable_key(backend: &str, arch: &str, base: &[&str], source: &str) -> String {
+    let mut h = hash_part(OFFSET, PORTABLE_VERSION);
+    h = hash_part(h, backend.as_bytes());
+    h = hash_part(h, arch.as_bytes());
+    let count = base.len() as u64;
+    h = hash_bytes(h, &count.to_le_bytes());
+    for flag in base {
+        h = hash_part(h, flag.as_bytes());
+    }
+    h = hash_part(h, source.as_bytes());
+    format!("{h:032x}")
+}
+
+fn non_empty(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
 impl DiskCache {
     pub(crate) fn new(dir: Option<PathBuf>, flags: Vec<String>) -> Self {
-        Self { dir, flags }
+        Self {
+            dir,
+            pack: None,
+            flags,
+        }
+    }
+
+    pub(crate) fn with_pack(mut self, pack: Option<PathBuf>) -> Self {
+        self.pack = pack;
+        self
     }
 
     #[cfg(feature = "intel")]
@@ -136,11 +168,67 @@ impl DiskCache {
         Some(dir.join(format!("{key}.{ext}")))
     }
 
+    /// Prebuilt pack file path when flags allow portable reuse.
+    #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+    pub(crate) fn pack_path(
+        &self,
+        backend: &str,
+        arch: &str,
+        base: &[&str],
+        source: &str,
+        ext: &str,
+    ) -> Option<PathBuf> {
+        let dir = self.pack.as_ref()?;
+        if !self.flags.is_empty() || source.contains("__FILE__") {
+            return None;
+        }
+        let file = format!("{}.{ext}", portable_key(backend, arch, base, source));
+        let nested = dir.join(arch).join(&file);
+        if non_empty(&nested) {
+            return Some(nested);
+        }
+        let flat = dir.join(&file);
+        non_empty(&flat).then_some(flat)
+    }
+
     /// Whether an image for `input` is on disk.
     pub(crate) fn has(&self, input: CacheKey<'_>, ext: &str) -> bool {
-        let path = self.path(input, ext);
-        path.and_then(|p| std::fs::metadata(p).ok())
-            .is_some_and(|m| m.len() > 0)
+        self.path(input, ext).is_some_and(|p| non_empty(&p))
+    }
+
+    /// Whether a portable prebuilt image exists in the pack.
+    #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+    pub(crate) fn has_pack(
+        &self,
+        backend: &str,
+        arch: &str,
+        base: &[&str],
+        source: &str,
+        ext: &str,
+    ) -> bool {
+        self.pack_path(backend, arch, base, source, ext).is_some()
+    }
+
+    /// Reads a Tier-1 local cached image if present.
+    pub(crate) fn load_local(&self, input: CacheKey<'_>, ext: &str) -> Option<Vec<u8>> {
+        let at = self.path(input, ext)?;
+        let bytes = std::fs::read(at).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    }
+
+    /// Reads a Tier-2 prebuilt pack image if present.
+    #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+    pub(crate) fn load_pack(
+        &self,
+        backend: &str,
+        arch: &str,
+        base: &[&str],
+        source: &str,
+        ext: &str,
+    ) -> Option<Vec<u8>> {
+        let at = self.pack_path(backend, arch, base, source, ext)?;
+        let bytes = std::fs::read(at).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
     }
 
     /// Loads a cached image, or builds and stores one atomically.
@@ -150,13 +238,10 @@ impl DiskCache {
         ext: &str,
         build: impl FnOnce(&[&str]) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<u8>, E> {
-        let path = self.path(input, ext);
-        if let Some(ref at) = path
-            && let Ok(bytes) = std::fs::read(at)
-            && !bytes.is_empty()
-        {
+        if let Some(bytes) = self.load_local(input, ext) {
             return Ok(bytes);
         }
+        let path = self.path(input, ext);
         let mut opts: Vec<&str> = Vec::with_capacity(input.base.len() + self.flags.len());
         opts.extend_from_slice(input.base);
         for flag in &self.flags {

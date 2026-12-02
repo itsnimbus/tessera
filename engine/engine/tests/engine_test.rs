@@ -880,3 +880,71 @@ fn shared_pool_preempts() {
     assert_eq!(asked(&mut batch, &prompts).0, want);
     assert_eq!(batch.totals().unwrap().pool.size, 32);
 }
+
+#[test]
+fn model_honors_reads() {
+    use tessera_engine::{DType, DimExpr, Filed, Model, Reads, Shape, Weight};
+    use tessera_graph::{EntryKind, Port, TensorType};
+
+    struct Spy {
+        data: Vec<u8>,
+        seen: Arc<Mutex<Vec<Reads>>>,
+    }
+    impl Filed for Spy {
+        fn bytes(&self) -> usize {
+            self.data.len()
+        }
+        fn read(&self, into: &mut [u8], reads: Reads) -> std::io::Result<()> {
+            self.seen.lock().unwrap().push(reads);
+            into.copy_from_slice(&self.data);
+            Ok(())
+        }
+    }
+
+    let m = tessera_trace::Model::new(Vec::new());
+    let shape = Shape(vec![
+        DimExpr::Const(2),
+        DimExpr::Const(2),
+        DimExpr::Const(2),
+    ]);
+    let ty = TensorType::new(shape, DType::F32);
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Tokens,
+            ty: ty.clone(),
+        }],
+    );
+    let w = m.weight(&[], ty);
+    // F32-to-F32 cast uses the interpreter.
+    let y = x.add(&w).cast(DType::F32);
+    let g = m.finish([(Role::Logits, &y)]);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let bytes: Vec<u8> = (1..=8)
+        .map(|v| v as f32)
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let spy = Weight::Filed(
+        F32_FORM,
+        Arc::new(Spy {
+            data: bytes,
+            seen: seen.clone(),
+        }),
+    );
+    let settings = Settings {
+        reads: Reads::Direct,
+        ..Settings::default()
+    };
+    let mut model = Model::open(g, &Recipe::default(), &settings).unwrap();
+    assert!(model.interpreted());
+    model.load(&[spy]).unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![Reads::Direct]);
+    let inp = Tensor::f32(vec![2, 2, 2], vec![0.0; 8]);
+    let out = model.run(&[inp]).unwrap();
+    assert_eq!(out[0].shape, vec![2, 2, 2]);
+    assert_eq!(
+        out[0].floats().unwrap(),
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    );
+}

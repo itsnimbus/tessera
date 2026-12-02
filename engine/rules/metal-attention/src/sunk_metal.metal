@@ -1,8 +1,3 @@
-#include <metal_stdlib>
-#include <metal_simdgroup_matrix>
-
-using namespace metal;
-
 constant uint FS_BQ = 32u;
 constant uint FS_BK = 32u;
 constant uint FS_D = 128u;
@@ -71,10 +66,10 @@ static inline bool fs_stage_kv(
     uint step,
     uint live,
     uint tid,
-    uint kv_bf16) {
+    uint kv_fmt) {
     bool odd = false;
     bool full = (live == FS_BK);
-    if (kv_bf16 != 0u) {
+    if (kv_fmt != 0u) {
         uint d = (tid & 15u) << 3u;
         uint t0 = tid >> 4u;
         #pragma unroll
@@ -83,19 +78,7 @@ static inline bool fs_stage_kv(
             ulong2 out8 = ulong2(0ul);
             if (full || t < live) {
                 ulong off = (row0 + ulong(t) * step) * FS_D + d;
-                ulong2 raw8 = *(device const ulong2 *)((device const bfloat *)src + off);
-                if constexpr (CHECK_V) {
-                    ushort4 u0 = as_type<ushort4>(raw8.x);
-                    ushort4 u1 = as_type<ushort4>(raw8.y);
-                    odd = odd
-                        || any((u0 & ushort4(0x7F80u)) == ushort4(0x7F80u))
-                        || any((u1 & ushort4(0x7F80u)) == ushort4(0x7F80u));
-                    bfloat4 b0 = bfloat4(float4(as_type<bfloat4>(raw8.x)) * 0.25f);
-                    bfloat4 b1 = bfloat4(float4(as_type<bfloat4>(raw8.y)) * 0.25f);
-                    out8 = ulong2(as_type<ulong>(b0), as_type<ulong>(b1));
-                } else {
-                    out8 = raw8;
-                }
+                out8 = kv_load8_bf16<CHECK_V>(src, off, kv_fmt, odd);
             }
             *(threadgroup ulong2 *)(dst + t * FS_WIDE + d) = out8;
         }
@@ -129,8 +112,8 @@ static inline void fs_stage_k(
     uint step,
     uint live,
     uint tid,
-    uint kv_bf16) {
-    (void)fs_stage_kv<false>(dst, src, row0, step, live, tid, kv_bf16);
+    uint kv_fmt) {
+    (void)fs_stage_kv<false>(dst, src, row0, step, live, tid, kv_fmt);
 }
 
 static inline bool fs_stage_v(
@@ -140,8 +123,8 @@ static inline bool fs_stage_v(
     uint step,
     uint live,
     uint tid,
-    uint kv_bf16) {
-    return fs_stage_kv<true>(dst, src, row0, step, live, tid, kv_bf16);
+    uint kv_fmt) {
+    return fs_stage_kv<true>(dst, src, row0, step, live, tid, kv_fmt);
 }
 
 // Ragged windowed attention, 8 simdgroups, register O, fused Toeplitz.
@@ -166,7 +149,12 @@ kernel void flash_sunk_metal(
     constant uint &rel_win [[buffer(17)]],
     constant uint &kept [[buffer(18)]],
     constant uint &rel_mode [[buffer(19)]],
-    constant uint &kv_bf16 [[buffer(20)]],
+    constant uint &kv_fmt [[buffer(20)]],
+    device const uint *page_table [[buffer(21)]],
+    constant uint &kept_mode [[buffer(22)]],
+    constant uint &kept_param [[buffer(23)]],
+    constant uint &page_shift [[buffer(24)]],
+    constant uint &page_mask [[buffer(25)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup bfloat q_s[FS_BQ][FS_WIDE];   // 8192 B
@@ -281,10 +269,11 @@ kernel void flash_sunk_metal(
         simdgroup_float8x8 o10 = o00, o11 = o00, o12 = o00, o13 = o00;
 
         for (uint k0 = (lo / FS_BK) * FS_BK; k0 < hi; k0 += FS_BK) {
-            // A ring of whole blocks keeps each block unbroken.
-            ulong row0 = (ulong(slot) * kept + (k0 % kept)) * kv_heads + kvh;
+            // Rings and pages of whole blocks keep blocks contiguous.
+            uint kv_row0 = kv_kept_row(slot, k0, kept_mode, kept_param, page_shift, page_mask, page_table);
+            ulong row0 = ulong(kv_row0) * kv_heads + kvh;
             uint live = min(FS_BK, hi - k0);
-            fs_stage_k(&kv_s[0][0], k, row0, kv_heads, live, tid, kv_bf16);
+            fs_stage_k(&kv_s[0][0], k, row0, kv_heads, live, tid, kv_fmt);
 
             int d_start = p_base - int(k0) - 31;
             bool use_toep = contig && (d_start + 63 >= 0) && (d_start < int(rel_win));
@@ -361,7 +350,7 @@ kernel void flash_sunk_metal(
             }
 
             // Values replace keys while scores soften, scaled down.
-            bool odd = fs_stage_v(&kv_s[0][0], values, row0, kv_heads, live, tid, kv_bf16);
+            bool odd = fs_stage_v(&kv_s[0][0], values, row0, kv_heads, live, tid, kv_fmt);
 
             threadgroup float *q_acc = p_s + sg_q * 320u;
             if (use_toep) {
@@ -501,9 +490,15 @@ kernel void flash_sunk_metal(
                                 uint key = k0 + tt;
                                 if (key >= from_s[r] && key < to_s[r]) {
                                     ulong vb = (row0 + ulong(tt) * kv_heads) * FS_D + col;
-                                    float vv = (kv_bf16 != 0u)
-                                        ? float(((device const bfloat *)values)[vb])
-                                        : ((device const float *)values)[vb];
+                                    float vv;
+                                    if (kv_fmt == 2u) {
+                                        uchar raw = ((device const uchar *)values)[vb];
+                                        vv = kv_fp8_f4(uchar4(raw)).x;
+                                    } else if (kv_fmt == 1u) {
+                                        vv = float(((device const bfloat *)values)[vb]);
+                                    } else {
+                                        vv = ((device const float *)values)[vb];
+                                    }
                                     acc_v += p_s[r * 32u + tt] * (vv * 0.25f);
                                 }
                             }

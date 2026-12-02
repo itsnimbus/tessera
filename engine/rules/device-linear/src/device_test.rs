@@ -178,6 +178,7 @@ fn linear_mm_entries() {
         "tessera_mm_bf64(",
         "tessera_mm_bf64_sk(",
         "tessera_mm_bf128(",
+        "tessera_mm_bf128x128(",
     ] {
         assert!(bf16_source().contains(entry), "missing {entry}");
     }
@@ -196,65 +197,30 @@ fn linear_mm_entries() {
 #[test]
 fn fast_mm_selection() {
     let rows = [Dim::bounded(Rows, 1024)];
-    assert_eq!(
-        mm_entry(&linear(&rows, 4096, 12288), 16, "bf16"),
-        Some(("fast_mm_bf16", "tessera_mm_bf16", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 12288, 4096), 16, "bf16"),
-        Some(("fast_mm_bf16", "tessera_mm_bf16_ks2", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 36864, 1536), 8, "bf16"),
-        Some(("fast_mm_bf16_sk", "tessera_mm_bf16_sk", 2))
-    );
-    // N%8 (non-16) with K%256 routes through fg_bf16_coal16 (split-K and non-split).
-    assert_eq!(
-        mm_entry(&linear(&rows, 2304, 24), 8, "bf16"),
-        Some(("fast_mm_bf16_sk", "tessera_mm_bf16_sk", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 256, 24), 8, "bf16"),
-        Some(("fast_mm_bf16", "tessera_mm_bf16_ks2", 2))
-    );
-    // Tall bf16 rows and K%16 shapes use bf64 / bf64_sk.
-    assert_eq!(
-        mm_entry(&linear(&rows, 4304, 1152), 16, "bf16"),
-        Some(("fast_mm_bf16_sk", "tessera_mm_bf64_sk", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 4096, 12288), 64, "bf16"),
-        Some(("fast_mm_bf16", "tessera_mm_bf64", 2))
-    );
+    let (bf, bs) = ("fast_mm_bf16", "fast_mm_bf16_sk");
+    let (mx, ms) = ("fast_mm_mxfp8", "fast_mm_mxfp8_sk");
+    for (k, n, m, form, wk, we) in [
+        (4096, 12288, 16, "bf16", bf, "tessera_mm_bf16"),
+        (12288, 4096, 16, "bf16", bf, "tessera_mm_bf16_ks2"),
+        (36864, 1536, 8, "bf16", bs, "tessera_mm_bf16_sk"),
+        (2304, 24, 8, "bf16", bs, "tessera_mm_bf16_sk"),
+        (256, 24, 8, "bf16", bf, "tessera_mm_bf16_ks2"),
+        (4304, 1152, 16, "bf16", bs, "tessera_mm_bf64_sk"),
+        (4096, 12288, 64, "bf16", bf, "tessera_mm_bf64"),
+        (6144, 576, 8, "mxfp8", ms, "tessera_mm_mxfp8_r8_sk"),
+        (6144, 4096, 8, "mxfp8", mx, "tessera_mm_mxfp8_r8"),
+        (12288, 6144, 16, "mxfp8", mx, "tessera_mm_mxfp8_r16"),
+        (12288, 6144, 24, "mxfp8", mx, "tessera_mm_mxfp8_r32"),
+        (12288, 6144, 40, "mxfp8", ms, "tessera_mm_mxfp8_r64_dbuf_sk"),
+        (6144, 576, 72, "mxfp8", ms, "tessera_mm_mxfp8_r64_dbuf_sk"),
+    ] {
+        assert_eq!(mm_entry(&linear(&rows, k, n), m, form), Some((wk, we, 2)));
+    }
     let mut one = Knobs::default();
     one.parse("fast_mm_bf16_sk:splits=1").unwrap();
     assert_eq!(
         mm_shaped(&linear(&rows, 36864, 1536), 8, "bf16", one),
         Some(("fast_mm_bf16", "tessera_mm_bf16_ks2", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 6144, 576), 8, "mxfp8"),
-        Some(("fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r8_sk", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 6144, 4096), 8, "mxfp8"),
-        Some(("fast_mm_mxfp8", "tessera_mm_mxfp8_r8", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 12288, 6144), 16, "mxfp8"),
-        Some(("fast_mm_mxfp8", "tessera_mm_mxfp8_r16", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 12288, 6144), 24, "mxfp8"),
-        Some(("fast_mm_mxfp8", "tessera_mm_mxfp8_r32", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 12288, 6144), 40, "mxfp8"),
-        Some(("fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_dbuf_sk", 2))
-    );
-    assert_eq!(
-        mm_entry(&linear(&rows, 6144, 576), 72, "mxfp8"),
-        Some(("fast_mm_mxfp8_sk", "tessera_mm_mxfp8_r64_dbuf_sk", 2))
     );
     assert_eq!(
         mm_entry(&linear(&rows, 2048, 4096), 256, "mxfp8"),

@@ -36,16 +36,6 @@ const fn required(_: &Port) -> &'static [&'static str] {
     &["warps", "cols", "rows", "fin_warps"]
 }
 
-const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
-const COLS: usize = tessera_lower::module::at(&DEFINES, "cols");
-const ROWS: usize = tessera_lower::module::at(&DEFINES, "rows");
-const FIN_WARPS: usize = tessera_lower::module::at(&DEFINES, "fin_warps");
-
-/// The text's value of the define at `slot`.
-fn read(tune: Tune, slot: usize) -> usize {
-    tune.0[slot].expect("the text reads each define")
-}
-
 /// Stage 1: fused BF16 matmul, softcap and per-chunk argmax.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -74,12 +64,12 @@ struct LmheadPart {
 
 impl LmheadPart {
     fn threads(&self) -> usize {
-        read(self.tune, WARPS) * LANES
+        self.tune.warps() * LANES
     }
 
     /// A peak for each row and lane group.
     fn group_bytes(&self) -> usize {
-        8 * read(self.tune, ROWS) * read(self.tune, WARPS)
+        8 * self.tune.rows() * self.tune.warps()
     }
 }
 
@@ -117,7 +107,7 @@ fn part_load(k: &LmheadPart, _: usize) -> Option<Load> {
     let x_elem = if k.x_bf16 { 2 } else { 4 };
     let threads = k.threads();
     // Each lane group takes its share of the columns.
-    let cols = read(k.tune, COLS).div_ceil(read(k.tune, WARPS));
+    let cols = k.tune.cols().div_ceil(k.tune.warps());
     Some(Load {
         threads: k.parts * threads,
         group: threads,
@@ -157,12 +147,12 @@ struct LmheadFin {
 
 impl LmheadFin {
     fn threads(&self) -> usize {
-        read(self.tune, FIN_WARPS) * LANES
+        self.tune.fin_warps() * LANES
     }
 
     /// A peak value and index for each lane group.
     fn group_bytes(&self) -> usize {
-        8 * read(self.tune, FIN_WARPS)
+        8 * self.tune.fin_warps()
     }
 }
 
@@ -251,7 +241,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         chip: &tree.chip,
     };
     let tune = port.tune(&tree.knobs, &target);
-    if top_k != 1 || rows == 0 || rows > read(tune, ROWS) || width < MIN_WIDTH {
+    if top_k != 1 || rows == 0 || rows > tune.rows() || width < MIN_WIDTH {
         return None;
     }
     let (capped, cap) = peel_softcap(tree, x);
@@ -274,7 +264,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         "bf16" => true,
         _ => return None,
     };
-    let parts = width.div_ceil(read(tune, COLS));
+    let parts = width.div_ceil(tune.cols());
     let part = LmheadPart {
         port,
         tune,

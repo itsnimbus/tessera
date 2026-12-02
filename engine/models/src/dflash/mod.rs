@@ -4,8 +4,8 @@ mod config;
 
 use config::VALID_VOCAB;
 pub use config::{
-    BridgeConfig, Config, ConvConfig, DraftQuant, SelectorConfig, TargetSpec, TieredHeadConfig,
-    default_layers,
+    BridgeConfig, Config, ConvConfig, DraftQuant, MarkovConfig, SelectorConfig, TargetSpec,
+    TieredHeadConfig, default_layers,
 };
 
 use crate::decoder::{HeadNorm, Layer, Mlp, Swiglu};
@@ -566,6 +566,130 @@ impl BridgeWeights {
     }
 }
 
+/// Weights for the DSpark sequential Markov and confidence heads.
+struct MarkovWeights {
+    w1: Tensor,
+    w2: Linear,
+    conf: Option<(Linear, Vector)>,
+}
+
+impl MarkovWeights {
+    fn declare(m: &Model, mk: MarkovConfig, vocab: DimName, hidden: u64) -> Self {
+        let mp = |leaf: &str| {
+            [
+                PathSeg::Field("markov_head".into()),
+                PathSeg::Field(leaf.into()),
+            ]
+        };
+        let w1 = m.weight(
+            &mp("markov_w1"),
+            TensorType::new(vec![Vocab.into(), mk.rank.into()], DType::F32),
+        );
+        let w2 = Linear::of(m.weight(
+            &mp("markov_w2"),
+            TensorType::new(vec![vocab.into(), mk.rank.into()], DType::F32),
+        ));
+        let conf = mk.confidence.map(|with_markov| {
+            let in_dim = if with_markov {
+                hidden + mk.rank
+            } else {
+                hidden
+            };
+            let cp = |leaf: &str| {
+                [
+                    PathSeg::Field("confidence_head".into()),
+                    PathSeg::Field(leaf.into()),
+                ]
+            };
+            let proj = Linear::of(m.weight(
+                &cp("proj"),
+                TensorType::new(vec![1u64.into(), in_dim.into()], DType::F32),
+            ));
+            let bias =
+                Vector::of(m.weight(&cp("bias"), TensorType::new(vec![1u64.into()], DType::F32)));
+            (proj, bias)
+        });
+        Self { w1, w2, conf }
+    }
+
+    fn walk(
+        &self,
+        c: &Config,
+        mk: MarkovConfig,
+        vocab: DimName,
+        draft: &Tensor,
+        logits: &Tensor,
+        block_tokens: &Tensor,
+    ) -> (Tensor, Option<Tensor>, Tensor) {
+        let n = c.draft_len();
+        let base3 = logits.reshape(vec![Picks.into(), n.into(), vocab.into()]);
+        let anchor_emb = self
+            .w1
+            .gather(block_tokens)
+            .reshape(vec![Picks.into(), c.block_size.into(), mk.rank.into()])
+            .slice(1, 0u64, 1u64)
+            .reshape(vec![Picks.into(), mk.rank.into()]);
+        let mut prev: Option<Tensor> = None;
+        let mut toks = Vec::with_capacity(n as usize);
+        let mut embs = Vec::with_capacity(n as usize);
+        let mut out_logits = Vec::with_capacity(n as usize);
+        for step in 0..n {
+            let base = base3
+                .slice(1, step, 1u64)
+                .reshape(vec![Picks.into(), vocab.into()]);
+            let emb = match &prev {
+                None => anchor_emb.clone(),
+                Some(tok) => self
+                    .w1
+                    .gather(tok)
+                    .reshape(vec![Picks.into(), mk.rank.into()]),
+            };
+            let bias = emb.matmul(&self.w2);
+            let mut cur = base.add(&bias);
+            if c.output_multiplier != 1.0 {
+                cur = cur.scale(c.output_multiplier);
+            }
+            if let Some(cap) = c.logit_softcap {
+                cur = cur.scale(1.0 / cap).act(Act::Tanh).scale(cap);
+            }
+            let tok = cur.top_k(1u64);
+            toks.push(tok.cast(DType::F32));
+            prev = Some(tok);
+            embs.push(emb.reshape(vec![Picks.into(), 1u64.into(), mk.rank.into()]));
+            out_logits.push(cur.reshape(vec![Picks.into(), 1u64.into(), vocab.into()]));
+        }
+        let ids = toks
+            .into_iter()
+            .reduce(|a, b| a.concat(&b))
+            .expect("at least one draft step")
+            .reshape(vec![Picks * n])
+            .cast(DType::U32);
+        let corrected = out_logits
+            .into_iter()
+            .reduce(|a, b| join(&a, &b))
+            .expect("at least one draft step")
+            .reshape(vec![Picks * n, vocab.into()]);
+        let conf = self.conf.as_ref().map(|(proj, bias)| {
+            let with_markov = mk.confidence.unwrap_or(false);
+            let feat = if with_markov {
+                let stacked = embs
+                    .into_iter()
+                    .reduce(|a, b| join(&a, &b))
+                    .expect("at least one draft step")
+                    .reshape(vec![Picks * n, mk.rank.into()]);
+                draft.concat(&stacked)
+            } else {
+                draft.clone()
+            };
+            feat.matmul(proj)
+                .add_vector(bias)
+                .act(Act::Sigmoid)
+                .reshape(vec![Picks * n])
+        });
+        (ids, conf, corrected)
+    }
+}
+
 /// Cached DFlash step graph over plain BF16/MXFP8 linears.
 pub fn stepper<N: HeadNorm>(c: &Config) -> Graph {
     stepper_with::<N, Linear, Linear>(c)
@@ -582,7 +706,10 @@ pub fn stepper_rotated<N: HeadNorm>(c: &Config) -> Graph {
 
 /// Cached DFlash step graph over generic `Dense` storage.
 fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
-    assert!(c.block_size >= 2, "dflash block_size must be at least 2");
+    assert!(
+        c.draft_len() >= 1,
+        "dflash requires at least one draft token"
+    );
     assert!(
         !c.target_layers.is_empty(),
         "dflash requires at least one target layer"
@@ -621,6 +748,9 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
     let bridge = c
         .bridge
         .map(|cfg| BridgeWeights::declare(&m, c.stack.layers, cfg));
+    let markov = c
+        .markov
+        .map(|mk| MarkovWeights::declare(&m, mk, vocab_dim, c.stack.hidden));
     let p = entry_ports(&m, c.block_size);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let kept: Vec<Cache> = w
@@ -671,11 +801,14 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
         }
     }
     let h = x.rms_norm(&w.norm, c.eps);
-    let n = c.block_size - 1;
-    let draft = h
-        .reshape(vec![Picks.into(), c.block_size.into(), Hidden.into()])
-        .slice(1, 1u64, n)
-        .reshape(vec![Picks * n, Hidden.into()]);
+    let n = c.draft_len();
+    let draft = if c.sample_from_anchor {
+        h
+    } else {
+        h.reshape(vec![Picks.into(), c.block_size.into(), Hidden.into()])
+            .slice(1, 1u64, n)
+            .reshape(vec![Picks * n, Hidden.into()])
+    };
     let logits = match (c.tiered_head, &tiered) {
         (Some(th_cfg), Some(th)) => th.apply(&draft, th_cfg),
         _ => draft.unembed(head.as_ref().unwrap_or(&w.embed)),
@@ -708,6 +841,18 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config) -> Graph {
             (Role::Taps, &scores),
             (Role::Logits, &logits),
         ]);
+    }
+    if let (Some(mk_cfg), Some(mk)) = (c.markov, &markov) {
+        let (ids, conf, corrected) =
+            mk.walk(c, mk_cfg, vocab_dim, &draft, &logits, &p.block_tokens);
+        return match conf {
+            Some(conf) => m.finish([
+                (Role::Tokens, &ids),
+                (Role::Taps, &conf),
+                (Role::Logits, &corrected),
+            ]),
+            None => m.finish([(Role::Tokens, &ids), (Role::Logits, &corrected)]),
+        };
     }
     let ids = logits.top_k(1u64).reshape(vec![Picks * n]);
     m.finish([(Role::Tokens, &ids), (Role::Logits, &logits)])

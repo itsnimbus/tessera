@@ -132,3 +132,47 @@ fn widens_large_tensors() {
     assert_eq!(got_f32, f32_vals);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn honors_reads_mode() {
+    let mut data = Vec::new();
+    data.extend(1.5f32.to_le_bytes());
+    data.extend((-2.0f32).to_le_bytes());
+    data.extend([0x80, 0x3f, 0x00, 0xbf]);
+    data.extend(7i64.to_le_bytes());
+    let path = write("reads_mode", HEADER, &data);
+    for reads in [Reads::Cached, Reads::Direct] {
+        let f = File::open_with(&path, reads).unwrap();
+        assert_eq!(f.reads(), reads);
+        assert_eq!(f.floats("a").unwrap(), [1.5, -2.0]);
+        assert_eq!(f.bytes("b").unwrap(), [0x80, 0x3f, 0x00, 0xbf]);
+        let mut dst = [0u8; 4];
+        f.read_into("b", 0, &mut dst).unwrap();
+        assert_eq!(dst, [0x80, 0x3f, 0x00, 0xbf]);
+        let opened = crate::open_with(&path, None, reads).unwrap();
+        assert_eq!(opened.packed("b").unwrap(), [0x80, 0x3f, 0x00, 0xbf]);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn direct_survives_rename() {
+    let header = r#"{"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
+    let ones: Vec<u8> = [1.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
+    let twos: Vec<u8> = [2.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
+    let path = write("direct_rename_orig", header, &ones);
+    let repl = write("direct_rename_repl", header, &twos);
+
+    let f = File::open_with(&path, Reads::Direct).unwrap();
+    std::fs::rename(&repl, &path).unwrap();
+
+    assert_eq!(f.floats("w").unwrap(), [1.0; 4]);
+    let mut dst = [0u8; 16];
+    f.filed("w").unwrap().read(&mut dst, Reads::Direct).unwrap();
+    assert_eq!(dst, ones.as_slice());
+
+    // A fresh open sees the replacement file.
+    let fresh = File::open_with(&path, Reads::Direct).unwrap();
+    assert_eq!(fresh.floats("w").unwrap(), [2.0; 4]);
+    std::fs::remove_file(path).unwrap();
+}

@@ -4,9 +4,12 @@ use crate::{AHEAD, WIDE, io_name, io_pair, per_lane_row, per_row};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Kernel, Needs, Source, T, Tree, knob, sites};
+use tessera_lower::{Draft, Kernel, Needs, Source, T, Tree, sites};
 
-knob!("lane_sum", "ahead", 1, 16);
+tessera_lower::knob_table! {
+    kernel "lane_sum";
+    ahead = AHEAD as usize, knob 1..=16;
+}
 
 /// One thread per row: the sum, then each element.
 #[kernel]
@@ -213,10 +216,7 @@ mod lanes {
         if !width.is_multiple_of(WIDE as usize) {
             return None;
         }
-        let ahead = tree
-            .knobs
-            .get("lane_sum", "ahead")
-            .map_or(AHEAD, |v| v as u32);
+        let ahead = Tune::of(&tree.knobs).ahead() as u32;
         let kernel = LaneSum {
             rows,
             width,

@@ -524,6 +524,7 @@ impl Started {
         let mut text = String::new();
         while let Ok(step) = self.steps.recv() {
             match step {
+                Step::Logprob(_) => continue,
                 Step::Token { text: piece, .. } | Step::Text { text: piece, .. } => {
                     text.push_str(&piece)
                 }
@@ -605,6 +606,7 @@ impl Started {
         let mut called = false;
         while let Ok(step) = self.steps.recv() {
             let (piece, end) = match step {
+                Step::Logprob(_) => continue,
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
                     text,
@@ -785,6 +787,8 @@ fn open_block(
 pub(crate) fn failed(message: &str) -> Response {
     Fail::internal(message).response()
 }
+
+crate::endpoint!("POST", "/v1/messages", "tessera:messages_requests_total", "Requests to /v1/messages." => |ctx| messages(ctx.slot, ctx.request));
 
 /// Handles `POST /v1/messages`.
 pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {

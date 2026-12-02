@@ -3,6 +3,7 @@
 use super::linear_source_with;
 use crate::epi::{has_bias2, has_other, rocm_o_bf16};
 use crate::{Backend, io_defs, needs};
+use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD};
 use tessera_graph::Order;
 use tessera_linear::io::{RocmSource, epi_accepts, push_epi_reads, rocm_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
@@ -18,30 +19,12 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, 
     emits = mm_red_emits,
     needs = mm_red_needs(self.rocm.is_some()),
     order = Order::PerConfig,
-    source = if let Some(src) = self.rocm.0 {
-        tessera_lower::Source::rocm(src, "rocm_mm_reduce")
-    } else {
-        linear_source_with(
-            "tessera_mm_reduce",
-            io_defs(
-                self.min_blocks.map(|v| ("MM_RED_BLK", v as usize)),
-                false,
-                self.y_bf16,
-                self.o_bf16,
-            ),
-        )
-    },
+    source = red_source(self),
     launches = mm_red_launches,
     load = mm_red_load,
     load_key = tessera_lower::load_key((
-        self.m,
-        self.n,
-        self.ks,
-        self.mode,
-        self.rocm.is_some(),
-        self.min_blocks,
-        self.y_bf16,
-        self.o_bf16,
+        self.m, self.n, self.ks, self.mode, self.rocm.is_some(), self.min_blocks,
+        (self.y_bf16, self.o_bf16),
     )),
     unproven,
 )]
@@ -56,11 +39,28 @@ pub(super) struct FastMmReduce {
     pub(super) o_bf16: bool,
 }
 
+fn red_source(r: &FastMmReduce) -> tessera_lower::Source {
+    if let Some(src) = r.rocm.0 {
+        return tessera_lower::Source::rocm(src, "rocm_mm_reduce");
+    }
+    let rsa = epilogue::code(r.mode) == EPI_ROW_SCALE_ADD;
+    let blk = r.min_blocks.map(|v| ("MM_RED_BLK", v as usize));
+    let mut defs = io_defs(blk, false, r.y_bf16, r.o_bf16);
+    let entry = if rsa {
+        defs.push(("MM_ROW_SCALE_ADD", 1));
+        "tessera_mm_reduce_rsa"
+    } else {
+        "tessera_mm_reduce"
+    };
+    linear_source_with(entry, defs)
+}
+
 fn mm_red_accepts(r: &FastMmReduce, input: usize, form: &dyn Stored) -> bool {
     if input >= 1 {
-        return epi_accepts(r.mode, input, 1, r.o_bf16, form);
+        epi_accepts(r.mode, input, 1, r.o_bf16, form)
+    } else {
+        form.name() == "f32"
     }
-    form.name() == "f32"
 }
 
 fn mm_red_emits(r: &FastMmReduce, form: &dyn Stored) -> bool {
@@ -69,13 +69,13 @@ fn mm_red_emits(r: &FastMmReduce, form: &dyn Stored) -> bool {
 
 fn mm_red_needs(rocm: bool) -> Needs {
     if rocm {
-        return rocm_needs(0, 256, false);
+        rocm_needs(0, 256, false)
+    } else {
+        needs(Backend::Cuda, 0, 256)
     }
-    needs(Backend::Cuda, 0, 256)
 }
 
 fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
-    let y_elem = if r.y_bf16 { 2 } else { 4 };
     let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
     push_epi_reads(&mut reads, r.mode, r.o_bf16, r.m, r.n);
     Some(Load {
@@ -83,7 +83,7 @@ fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
         group: 256,
         trips: r.ks as f64,
         reads,
-        written: (y_elem * r.m * r.n) as f64,
+        written: (if r.y_bf16 { 2 } else { 4 } * r.m * r.n) as f64,
         flight: 512.0,
         ..Load::default()
     })
@@ -95,20 +95,11 @@ fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
         down: 1,
         threads: 256,
     };
-    let other = if has_other(r.mode) {
-        step.read(1)
-    } else {
-        step.read(0)
-    };
-    let bias = if has_bias2(r.mode) {
-        step.read(2)
-    } else {
-        step.read(0)
-    };
+    let pick = |ok, i| step.read(if ok { i } else { 0 });
     let args = vec![
         step.read(0),
-        other,
-        bias,
+        pick(has_other(r.mode), 1),
+        pick(has_bias2(r.mode), 2),
         step.out(),
         Arg::count(r.m),
         Arg::count(r.n),

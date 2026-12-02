@@ -164,8 +164,24 @@ TESSERA_FN void rocm_glu_pf(const u16* pre_g, const u16* pre_u, const u8* wg, co
 
 }  // namespace
 
+#define ROCM_GLU_THREADS 256
+#define ROCM_GLU_RED_THREADS 32
+#ifdef ROCM_GLU_WAVES
+#define ROCM_GLU_BOUNDS \
+    __launch_bounds__(ROCM_GLU_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_GLU_WAVES, 16)))
+#else
+#define ROCM_GLU_BOUNDS __launch_bounds__(ROCM_GLU_THREADS)
+#endif
+#ifdef ROCM_GLU_RED_WAVES
+#define ROCM_GLU_RED_BOUNDS                                                                  \
+    __launch_bounds__(ROCM_GLU_RED_THREADS)                                                  \
+        __attribute__((amdgpu_waves_per_eu(ROCM_GLU_RED_WAVES, 16)))
+#else
+#define ROCM_GLU_RED_BOUNDS __launch_bounds__(ROCM_GLU_RED_THREADS)
+#endif
+
 // Rotated PMCGX gate, up and SwiGLU, one row per tile.
-extern "C" __global__ __launch_bounds__(256) void rocm_pick_glu_pmcgx_t(
+extern "C" __global__ ROCM_GLU_BOUNDS void rocm_pick_glu_pmcgxt(
     const float* x, const u8* wg, const u8* wu, const u32* ids, const float* sug, const float* svg,
     const float* suu, const float* svu, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
     u32 first, u32 gbits, u32 ubits, u32 gpost, float gcap, u32 upost, float ucap, u32 ks) {
@@ -185,7 +201,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_glu_pmcgx_t(
 }
 
 // Rotated PMCGX gate, up and SwiGLU on eight grouped rows.
-extern "C" __global__ __launch_bounds__(256) void rocm_pick_glu_grp_pmcgx_t(
+extern "C" __global__ ROCM_GLU_BOUNDS void rocm_pick_glu_grpt(
     const float* x, const u8* wg, const u8* wu, const u32* meta, const float* sug, const float* svg,
     const float* suu, const float* svu, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat,
     u32, u32 gbits, u32 ubits, u32 gpost, float gcap, u32 upost, float ucap, u32 ks) {
@@ -206,7 +222,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_glu_grp_pmcgx_t(
 }
 
 // Sums split-K gate and up partials and applies SwiGLU.
-extern "C" __global__ __launch_bounds__(32) void rocm_pick_glu_reduce(
+extern "C" __global__ ROCM_GLU_RED_BOUNDS void rocm_pick_glu_reduce(
     const float* part, const u32* ids, const float* svg, const float* svu, float* out, u32 rows,
     u32 n, u32 count, u32 first, u32 ks, u32 gpost, float gcap, u32 upost, float ucap) {
     u32 ob = blockIdx.x, r = blockIdx.y, lane = threadIdx.x;
@@ -236,7 +252,7 @@ extern "C" __global__ __launch_bounds__(32) void rocm_pick_glu_reduce(
 }
 
 #define ROCM_GLU_PF_DEF(NAME, NT)                                                              \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                    \
+    extern "C" __global__ ROCM_GLU_BOUNDS void NAME(                                           \
         const u16* pre_g, const u16* pre_u, const u8* wg, const u8* wu, const u32* meta,       \
         const float* svg, const float* svu, float* out, u32 rows, u32 n, u32 k, u32 count,     \
         u32 gbits, u32 ubits, u32 gpost, float gcap, u32 upost, float ucap) {                  \
@@ -247,5 +263,9 @@ extern "C" __global__ __launch_bounds__(32) void rocm_pick_glu_reduce(
 ROCM_GLU_PF_DEF(rocm_pick_glu_pf16_pmcgx, 1u)
 ROCM_GLU_PF_DEF(rocm_pick_glu_pf32_pmcgx, 2u)
 #undef ROCM_GLU_PF_DEF
+#undef ROCM_GLU_BOUNDS
+#undef ROCM_GLU_RED_BOUNDS
+#undef ROCM_GLU_THREADS
+#undef ROCM_GLU_RED_THREADS
 
 #endif

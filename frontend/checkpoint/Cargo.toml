@@ -8,6 +8,7 @@ description = "Reads weights from safetensors files"
 
 [dependencies]
 ring = "0.17"
+scattered-collect = "0.22"
 thiserror = "2"
 tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }

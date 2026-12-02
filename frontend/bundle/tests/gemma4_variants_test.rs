@@ -5,49 +5,7 @@ use tessera_engine::Linear;
 use tessera_engine::gemma4::{Config, program, stepper};
 use tessera_engine::keys::{Keys, Offered};
 
-const MEDERTAS_31B: &str = r#"{
-    "model_type": "gemma4",
-    "text_config": {
-        "model_type": "gemma4_text",
-        "vocab_size": 262144,
-        "hidden_size": 5376,
-        "num_hidden_layers": 60,
-        "num_attention_heads": 32,
-        "num_key_value_heads": 16,
-        "num_global_key_value_heads": 4,
-        "head_dim": 256,
-        "global_head_dim": 512,
-        "intermediate_size": 21504,
-        "hidden_activation": "gelu_pytorch_tanh",
-        "attention_bias": false,
-        "attention_k_eq_v": true,
-        "enable_moe_block": false,
-        "use_double_wide_mlp": false,
-        "tie_word_embeddings": true,
-        "hidden_size_per_layer_input": 0,
-        "vocab_size_per_layer_input": 262144,
-        "num_kv_shared_layers": 0,
-        "sliding_window": 1024,
-        "rms_norm_eps": 1e-6,
-        "final_logit_softcapping": 30.0,
-        "layer_types": [
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
-            "sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"
-        ],
-        "rope_parameters": {
-            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
-            "full_attention": {"rope_type": "proportional", "rope_theta": 1000000.0, "partial_rotary_factor": 0.25}
-        }
-    }
-}"#;
+const MEDERTAS_31B: &str = r#"{"model_type":"gemma4","text_config":{"model_type":"gemma4_text","vocab_size":262144,"hidden_size":5376,"num_hidden_layers":60,"num_attention_heads":32,"num_key_value_heads":16,"num_global_key_value_heads":4,"head_dim":256,"global_head_dim":512,"intermediate_size":21504,"hidden_activation":"gelu_pytorch_tanh","attention_bias":false,"attention_k_eq_v":true,"enable_moe_block":false,"use_double_wide_mlp":false,"tie_word_embeddings":true,"hidden_size_per_layer_input":0,"vocab_size_per_layer_input":262144,"num_kv_shared_layers":0,"sliding_window":1024,"rms_norm_eps":1e-6,"final_logit_softcapping":30.0,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],"rope_parameters":{"sliding_attention":{"rope_type":"default","rope_theta":10000.0},"full_attention":{"rope_type":"proportional","rope_theta":1000000.0,"partial_rotary_factor":0.25}}}}"#;
 
 #[test]
 fn gemma4_variants_trace() {

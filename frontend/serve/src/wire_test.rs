@@ -267,21 +267,10 @@ fn caps_parallel_calls() {
 #[test]
 fn openai_neutral_fields() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
-    let ok = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "store": false,
-        "metadata": {},
-        "service_tier": "auto",
-        "prompt_cache_key": "session-1",
-        "safety_identifier": "acct-1",
-        "top_logprobs": null,
-        "modalities": ["text"],
-    });
+    let ok = json!({"messages": [{"role": "user", "content": "hi"}], "store": false, "metadata": {}, "service_tier": "auto", "prompt_cache_key": "session-1", "safety_identifier": "acct-1", "top_logprobs": null, "modalities": ["text"]});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(ok)).0, 200);
-    let default_tier = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "service_tier": "default",
-    });
+    let default_tier =
+        json!({"messages": [{"role": "user", "content": "hi"}], "service_tier": "default"});
     assert_eq!(
         json(&slot, "/v1/chat/completions", Some(default_tier)).0,
         200
@@ -290,7 +279,9 @@ fn openai_neutral_fields() {
         ("store", json!(true)),
         ("metadata", json!({"k": "v"})),
         ("service_tier", json!("priority")),
+        ("logprobs", json!("yes")),
         ("top_logprobs", json!(5)),
+        ("top_logprobs", json!(21)),
         ("modalities", json!(["text", "audio"])),
     ];
     for (key, value) in bad {
@@ -312,16 +303,7 @@ fn embeddings_mrl_and_multimodal() {
     let ids = json!({"input": [1, 2, 3]});
     assert_eq!(json(&slot, "/v1/embeddings", Some(ids)).0, 200);
     let png_b64 = crate::base64(b"imgbytes");
-    let mm = json!({
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png_b64}")}},
-                {"type": "text", "text": "hi"},
-            ],
-        }],
-        "dimensions": 3,
-    });
+    let mm = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png_b64}")}}, {"type": "text", "text": "hi"}]}], "dimensions": 3});
     let (status, got) = json(&slot, "/v1/embeddings", Some(mm));
     assert_eq!(status, 200);
     assert_eq!(got["data"][0]["embedding"].as_array().unwrap().len(), 3);
@@ -329,4 +311,13 @@ fn embeddings_mrl_and_multimodal() {
     assert_eq!(json(&slot, "/v1/embeddings", Some(bad_dim)).0, 400);
     let bad_fmt = json!({"input": "a", "encoding_format": "int8"});
     assert_eq!(json(&slot, "/v1/embeddings", Some(bad_fmt)).0, 400);
+}
+
+#[test]
+fn logprobs_wire_checks() {
+    let slot = loaded(&Arc::new(MockGenerator::default()), true);
+    for (flag, want) in [(true, 200), (false, 400)] {
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": flag, "top_logprobs": 3});
+        assert_eq!(json(&slot, "/v1/chat/completions", Some(body)).0, want);
+    }
 }

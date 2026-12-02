@@ -15,8 +15,8 @@ pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
-    Composite, DType, DimName, Graph, Lower, NodeId, Op, Outer, Parts, Pin, Placement, Region,
-    Role, Shape, Stage, View,
+    Composite, DType, DimName, Graph, Lower, NodeId, Op, Parts, Pin, Placement, Region, Role,
+    Shape, Stage, View,
 };
 
 /// Max rows per launch a sliding ring reserves.
@@ -396,6 +396,7 @@ impl<'a> Tree<'a> {
         let needed = needed(g, &roots);
         let roles = output_roles(g, entry);
         let in_moe = moe_nodes(g);
+        let exact = own::exact_f32(g);
         let wants_int4 = pins.kept.name() == "int4"
             || pins
                 .spots
@@ -462,74 +463,7 @@ impl<'a> Tree<'a> {
             };
             let n = &g.nodes[i];
             let mut extents = sized(g, sizes, upto, &n.ty.shape)?;
-            let mut share = None;
-            if let Placement::Split { axis } = n.ty.placement
-                && ranks > 1
-            {
-                let a = axis as usize;
-                let whole = extents[a].most();
-                let fixed = extents[a] == Extent::Fixed(whole);
-                let Some((first, count)) = tree.part(whole).filter(|_| fixed) else {
-                    let (shape, parts) = (n.ty.shape.clone(), parts.clone());
-                    return Err(Size::Split {
-                        axis: a,
-                        shape,
-                        parts,
-                    }
-                    .into());
-                };
-                extents[a] = Extent::Fixed(count);
-                let inner = extents[a + 1..].iter().map(Extent::most).product();
-                share = Some(Share {
-                    axis,
-                    first,
-                    count,
-                    whole,
-                    inner,
-                    outer_axis: None,
-                });
-            } else if let Placement::Group { axis, tp, outer } = n.ty.placement
-                && ranks > 1
-            {
-                let a = axis as usize;
-                let bad = |ax| {
-                    Error::from(Size::Split {
-                        axis: ax,
-                        shape: n.ty.shape.clone(),
-                        parts: parts.clone(),
-                    })
-                };
-                let (ep, tp_rank, ep_rank) =
-                    parts.group(tp, rank as usize).ok_or_else(|| bad(a))?;
-                let whole = extents[a].most();
-                let fixed = extents[a] == Extent::Fixed(whole);
-                let (first, count) = Parts::even(tp as usize)
-                    .part(whole, tp_rank)
-                    .filter(|_| fixed)
-                    .ok_or_else(|| bad(a))?;
-                extents[a] = Extent::Fixed(count);
-                let outer_axis = if outer == Outer::Split {
-                    let whole0 = extents[0].most();
-                    let fixed0 = extents[0] == Extent::Fixed(whole0);
-                    let (first0, count0) = Parts::even(ep)
-                        .part(whole0, ep_rank)
-                        .filter(|_| fixed0)
-                        .ok_or_else(|| bad(0))?;
-                    extents[0] = Extent::Fixed(count0);
-                    Some([first0, count0, whole0])
-                } else {
-                    None
-                };
-                let inner = extents[a + 1..].iter().map(Extent::most).product();
-                share = Some(Share {
-                    axis,
-                    first,
-                    count,
-                    whole,
-                    inner,
-                    outer_axis,
-                });
-            }
+            let share = own::split_extents(n, &mut extents, parts, rank)?;
             own::own_extents(n, &mut extents, parts, rank)?;
             let shape: Vec<usize> = extents.iter().map(Extent::most).collect();
             let from = NodeId(i as u32);
@@ -552,6 +486,7 @@ impl<'a> Tree<'a> {
                     }
                 }
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
+                _ if exact[i] => F32_FORM,
                 op => pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
             // Kernels read whole blocks, so a row holds whole ones.
@@ -570,7 +505,7 @@ impl<'a> Tree<'a> {
                 return Err(Unsupported::Turned { node: i }.into());
             }
             if let (Op::Weight(w), Some(codes)) = (&n.op, form.codes()) {
-                let parts = tree.turned(*w, (&shape, &extents), share, codes, from);
+                let parts = tree.turned(*w, (&shape, &extents), share, form, codes, from)?;
                 at[i] = Some(parts[0]);
                 turned[i] = Some(parts);
                 continue;
@@ -641,6 +576,7 @@ impl<'a> Tree<'a> {
                         let stage_args = [cur].into_iter().chain(operand).collect();
                         let stage_role = (idx == last).then_some(roles[i]).flatten();
                         let stage_form = match n.ty.dtype.is_float() {
+                            true if exact[i] => F32_FORM,
                             true => pinned_form(pins, &n.op, Some(stage), stage_role, in_moe[i]),
                             false => tessera_codegen::form::of(n.ty.dtype),
                         };
@@ -761,13 +697,16 @@ impl<'a> Tree<'a> {
         let width = *node.shape.last().unwrap_or(&0);
         let g = self.g.node(node.from);
         let last = g.ty.rank().saturating_sub(1) as u32;
-        if g.ty.placement != (Placement::Split { axis: last }) || self.parts.ranks() <= 1 {
+        let Placement::Split { axis, groups } = g.ty.placement else {
+            return (0, width);
+        };
+        if axis != last || self.parts.ranks() <= 1 {
             return (0, width);
         }
         let Some(whole) = self.eval(&g.ty.shape.0[last as usize]).map(|v| v as usize) else {
             return (0, width);
         };
-        let first = self.part(whole).map_or(0, |(f, _)| f);
+        let first = self.split_part(whole, groups).map_or(0, |(f, _)| f);
         (first, whole)
     }
 
@@ -887,8 +826,8 @@ impl<'a> Tree<'a> {
     }
 
     /// This rank's `(first, count)` of `whole` along a split axis.
-    pub(crate) fn part(&self, whole: usize) -> Option<(usize, usize)> {
-        self.parts.part(whole, self.rank as usize)
+    pub(crate) fn split_part(&self, whole: usize, groups: u32) -> Option<(usize, usize)> {
+        self.parts.split_part(whole, groups, self.rank as usize)
     }
 
     /// Roots inside a cover at `t`. `None` if one leaks.

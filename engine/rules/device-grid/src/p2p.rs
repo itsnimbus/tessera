@@ -61,11 +61,14 @@ const MAX_THREADS: u32 = 256;
 /// Payload bytes where `Auto` leaves fan-out, then picks scatter.
 pub(crate) const CROSS: [usize; 2] = [CROSSOVER, SCATTER_CROSSOVER];
 
-tessera_lower::knob!("p2p_sum", "threads", 32, 1024);
-tessera_lower::knob!("p2p_sum", "grid", 1, 128);
-tessera_lower::knob!("p2p_sum", "min_blocks", 1, 16);
-tessera_lower::knob!("p2p_sum", "crossover", 0, MAX_BYTES as u64);
-tessera_lower::knob!("p2p_sum", "scatter_crossover", 0, MAX_BYTES as u64);
+tessera_lower::knob_table! {
+    kernel "p2p_sum";
+    threads = MAX_THREADS as usize, knob 32..=1024;
+    grid, knob 1..=128, unset;
+    min_blocks, knob 1..=16, unset;
+    crossover = CROSS[0], knob 0..=MAX_BYTES as u64;
+    scatter_crossover = CROSS[1], knob 0..=MAX_BYTES as u64;
+}
 pub(crate) const LARGE_GRID: u32 = 16;
 const COLLECT_GRID_MAX: u32 = 64;
 const COLLECT_GRID_BYTES: usize = 1 << 20;
@@ -256,23 +259,17 @@ where
             return Err(Error::Comm(CommError::Fit(what)));
         }
         let options = Options::plain(backend::<D>()?);
-        let most = knobs
-            .get("p2p_sum", "threads")
-            .map_or(MAX_THREADS, |t| t as u32);
+        let tune = Tune::of(knobs);
+        let most = tune.threads() as u32;
         let limit = ctx.platform().limits.group_threads as u32;
         let threads = (limit.min(most) & !31).max(32);
         let units = (ctx.platform().units as u32).max(1);
-        let grid_knob = knobs.get("p2p_sum", "grid").map(|g| (g as u32).min(units));
+        let grid_knob = tune.grid().map(|g| (g as u32).min(units));
         let large_grid = grid_knob.unwrap_or(LARGE_GRID.min(units));
         let collect_grid =
             grid_knob.unwrap_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX).min(units));
-        let cross = [
-            knobs.get("p2p_sum", "crossover").unwrap_or(CROSS[0]),
-            knobs
-                .get("p2p_sum", "scatter_crossover")
-                .unwrap_or(CROSS[1]),
-        ];
-        let min_blocks = knobs.get("p2p_sum", "min_blocks");
+        let cross = [tune.crossover(), tune.scatter_crossover()];
+        let min_blocks = tune.min_blocks();
         let source = source();
         let text = flatten("p2p.kernel", &source, &|_| None, &options)?.text;
         let text = match min_blocks {

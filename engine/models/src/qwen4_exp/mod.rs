@@ -46,16 +46,16 @@ impl HyperConn {
         let inv_hc = (hc_count as f32).recip();
         let hn = grouped_norm(hyper, &self.norm, lead, eps);
         let down = hn.matmul(&self.down).scale(inv_hc).act(Act::Silu);
-        let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
-        let mixed = hn
-            .mul(&mix_w)
-            .reshape(cat(lead, [HC.into(), Hidden.into()]))
-            .mean(lead.len() as u32);
         let inj = hn
             .matmul(&self.inject)
             .scale(inv_hc)
             .act(Act::Sigmoid)
             .scale(2.0);
+        let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
+        let mixed = hn
+            .mul(&mix_w)
+            .reshape(cat(lead, [HC.into(), Hidden.into()]))
+            .mean(lead.len() as u32);
         [mixed, inj]
     }
 }

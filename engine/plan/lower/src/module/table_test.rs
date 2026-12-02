@@ -58,6 +58,7 @@ fn flags_take_tests() {
         name: "k",
         least: 1,
         most: 9,
+        default: None,
     });
     let mut knobs = Knobs::default();
     knobs.parse("table_test:k=5").unwrap();

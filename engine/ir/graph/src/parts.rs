@@ -40,6 +40,33 @@ impl Parts {
         Some((first, counts[rank]))
     }
 
+    /// Each rank's elements of `whole`, raggedly over `groups`.
+    pub fn split_counts(&self, whole: usize, groups: u32) -> Option<Vec<usize>> {
+        if groups == 0 {
+            return self.counts(whole);
+        }
+        let g = groups as usize;
+        let sum: u32 = self.0.iter().sum();
+        if sum == 0 || !whole.is_multiple_of(g) {
+            return None;
+        }
+        let unit = whole / g;
+        let counts: Vec<usize> = (0..self.ranks())
+            .map(|r| self.rows(g, r).1 * unit)
+            .collect();
+        if counts.contains(&0) {
+            return None;
+        }
+        Some(counts)
+    }
+
+    /// Rank `rank`'s `(first, count)` of `whole` over `groups`.
+    pub fn split_part(&self, whole: usize, groups: u32, rank: usize) -> Option<(usize, usize)> {
+        let counts = self.split_counts(whole, groups)?;
+        let first = counts[..rank].iter().sum();
+        Some((first, counts[rank]))
+    }
+
     /// Whether every rank holds an equal share.
     pub fn is_even(&self) -> bool {
         self.0

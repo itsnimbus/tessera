@@ -1,5 +1,6 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
+use crate::batch_spec::mode::Mode;
 use crate::batch_spec::{ActiveSeq, BatchMtp, DraftJob, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
@@ -10,7 +11,9 @@ use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
-use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut};
+use tessera_engine_hooks::{
+    EXACT_SPLIT_MIN_PROMPT, Error, Head, Hooks, Row, TapsBuf, TapsIn, VerifyOut,
+};
 use tessera_lower::Wants;
 
 mod dflash;
@@ -76,15 +79,12 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn grow_kv_pool(&mut self, min_pages: usize) -> Result<bool, Error> {
-        let Some(kept) = &self.core.kept else {
+        let max = self.max_pool_pages();
+        let percent = self.core.pool[0];
+        let grow = |k: &Kept| k.grow_target(min_pages, max, percent);
+        let Some((cur, target)) = self.core.kept.as_ref().and_then(grow) else {
             return Ok(false);
         };
-        let cur = kept.pool_pages();
-        let max = self.max_pool_pages();
-        if cur >= max || min_pages <= cur {
-            return Ok(false);
-        }
-        let target = (cur * 2).max(min_pages).min(max);
         let got = self.core.target.resize_kv_pool(target)?;
         if self.drafter.lanes().is_some()
             && let Err(e) = self.drafter.resize_kv_pool(got)
@@ -99,14 +99,22 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn maybe_shrink_kv_pool(&mut self) {
-        if !self.active.is_empty() || !self.prefilling.is_empty() || !self.core.waiting.is_empty() {
+        if !self.active.is_empty()
+            || !self.prefilling.is_empty()
+            || !self.paused_active.is_empty()
+            || !self.paused_prefill.is_empty()
+            || !self.core.waiting.is_empty()
+        {
             return;
         }
-        let Some(kept) = &self.core.kept else {
-            return;
-        };
         let min = self.core.target.min_pool_pages();
-        if min == 0 || kept.pool_pages() <= min * 2 || !kept.is_idle() {
+        let keep = self.core.pool[1];
+        if !self
+            .core
+            .kept
+            .as_ref()
+            .is_some_and(|k| k.oversized(min, keep))
+        {
             return;
         }
         if self.core.target.resize_kv_pool(min).is_ok() {
@@ -132,7 +140,7 @@ impl<'a> BatchMtp<'a> {
                     if cur >= max {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
-                    let target = (cur * 2).max(cur + extra).min(max);
+                    let target = self.core.grown(cur).max(cur + extra).min(max);
                     if !self.grow_kv_pool(target)? {
                         return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
                     }
@@ -207,6 +215,9 @@ impl<'a> BatchMtp<'a> {
             return Err(Error::Rows);
         }
         let width = target.draft_taps()?;
+        if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
+            return Err(Error::Stateful);
+        }
         let d_width = dflash.tap_width();
         let m_width = drafter.hidden();
         if width != d_width + m_width {
@@ -257,6 +268,7 @@ impl<'a> BatchMtp<'a> {
             &solo.m_tokens,
             &solo.m_taps,
             self.core.prefill_chunk,
+            false,
         )?;
         self.active[0].mtp_valid = solo.m_start as usize + solo.m_tokens.len();
         self.active[0].drafts.truncate(self.depth);
@@ -327,7 +339,7 @@ impl<'a> BatchMtp<'a> {
         let mut rows = Vec::with_capacity(1 + k);
         seq.verify(&mut rows, k);
         self.ensure_pages(&rows)?;
-        let sampling = !self.active[0].sampler.greedy();
+        let sampling = !self.active[0].request.fast_greedy();
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let ranked = self.core.target.rank().is_some();
         let prev_emitted = self.active[0].emitted;
@@ -355,6 +367,7 @@ impl<'a> BatchMtp<'a> {
                     &solo.m_tokens,
                     &solo.m_taps,
                     self.core.prefill_chunk,
+                    false,
                 )?;
                 seq.mtp_valid = solo.m_start as usize + solo.m_tokens.len();
             }
@@ -452,9 +465,17 @@ impl<'a> BatchMtp<'a> {
             active_idxs.push(idx);
             jobs.push(job);
         }
+        let mut chain_n = chain_n;
         if chain_n >= 2 && self.drafter.lanes().is_some() {
             for j in &jobs {
-                self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1)?;
+                match self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1) {
+                    Ok(()) => {}
+                    Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => {
+                        chain_n = 1;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         let mut batch_specs = Vec::new();
@@ -500,9 +521,13 @@ impl<'a> BatchMtp<'a> {
         shifted: Vec<u32>,
         taps: TapsBuf,
     ) -> Result<(), Error> {
-        let avail = self.depth.min(act.room(self.core.max_ctx));
+        let mut avail = self.depth.min(act.room(self.core.max_ctx));
         if avail >= 2 && self.drafter.lanes().is_some() {
-            self.ensure_slot_pages(act.slot, n + avail - 1)?;
+            match self.ensure_slot_pages(act.slot, n + avail - 1) {
+                Ok(()) => {}
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => avail = 1,
+                Err(e) => return Err(e),
+            }
         }
         if avail == 0 {
             act.drafts = Vec::new();
@@ -645,6 +670,7 @@ pub(crate) struct PackedSlice<P> {
 pub(crate) fn pack_prefill<P>(
     prefilling: &mut VecDeque<P>,
     mut budget: usize,
+    tail_split: usize,
     info: impl Fn(&P) -> (u32, usize, usize, bool),
     tokens: impl Fn(&P) -> &[u32],
 ) -> (Vec<Row>, Vec<PackedSlice<P>>) {
@@ -661,7 +687,16 @@ pub(crate) fn pack_prefill<P>(
             break;
         };
         let (slot, pos0, n, greedy) = info(&seq);
-        let len = prefill_len(n, pos0, budget, greedy);
+        let mut len = prefill_len(n, pos0, budget, greedy);
+        let off = if n >= EXACT_SPLIT_MIN_PROMPT {
+            tail_split
+        } else {
+            usize::from(n >= 2)
+        };
+        let target = n.saturating_sub(off);
+        if tail_split > 0 && n >= 2 && pos0 < target && pos0 + len > target {
+            len = target - pos0;
+        }
         let off = rows.len();
         span(
             &mut rows,
@@ -716,7 +751,12 @@ pub(crate) fn initial_dflash_base(
     block: usize,
     draft_ctx: usize,
     chunk: usize,
+    sliding_window: Option<usize>,
 ) -> usize {
+    if let Some(w) = sliding_window {
+        let keep = w.min(draft_ctx.saturating_sub(block));
+        return rem.saturating_sub(keep);
+    }
     if rem + block <= draft_ctx {
         return 0;
     }

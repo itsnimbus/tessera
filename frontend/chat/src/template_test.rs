@@ -283,3 +283,54 @@ fn multimodal_sentinel_fallback() {
         ("<|image|>describe [[tessera_img_slot_0]]".into(), vec![0])
     );
 }
+
+#[test]
+fn renders_hy4() {
+    use crate::ResponseParser;
+    let src = r#"{%- set HYTK = ':opensource' -%}{%- set t0 = '<think{}>'.format(HYTK) -%}{%- set t1 = '</think{}>'.format(HYTK) -%}{%- set tc0 = '<tool_call{}>'.format(HYTK) -%}{%- set ak0 = '<arg_key{}>'.format(HYTK) -%}{%- if not reasoning_effort is defined %}{%- set reasoning_effort = 'high' -%}{%- elif reasoning_effort not in ['max', 'high', 'no_think'] %}{{- raise_exception('bad effort') -}}{%- endif -%}{%- for m in messages %}{{ m.role }}:{{ m.content }}{%- endfor -%}{%- if reasoning_effort == 'no_think' %}{{ t0 }}{{ t1 }}{%- else %}{{ t0 }}{%- endif -%}{%- if false %}{{ tc0 }}{{ ak0 }}{%- endif -%}"#;
+    let tmpl = Template::new(src.into()).unwrap();
+    let parser = ResponseParser::builtin(&tmpl).unwrap().expect("hy4 parser");
+    let msg = [Message::text("user", "hi")];
+    let on = tmpl
+        .render_options(&msg, &RenderOptions::default())
+        .unwrap();
+    assert!(on.ends_with("<think:opensource>") && parser.starts_thinking(&on));
+    let low = tmpl
+        .render_options(
+            &msg,
+            &RenderOptions {
+                reasoning_effort: Some("low"),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(parser.starts_thinking(&low));
+    let off1 = tmpl
+        .render_options(
+            &msg,
+            &RenderOptions {
+                think: Some(false),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+    let off2 = tmpl
+        .render_options(
+            &msg,
+            &RenderOptions {
+                think: Some(false),
+                reasoning_effort: Some("none"),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        off1.ends_with("</think:opensource>") && !parser.starts_thinking(&off1) && off1 == off2
+    );
+    let parsed = parser.parse_finished("think</think:opensource>ok<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource><｜hy_end:opensource｜>", true, true, true);
+    assert_eq!(
+        (parsed.reasoning.as_str(), parsed.content.as_str()),
+        ("think", "ok")
+    );
+    assert_eq!(parsed.tool_calls[0].function.name, "get_weather");
+}

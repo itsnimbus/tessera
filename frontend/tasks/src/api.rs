@@ -87,6 +87,8 @@ pub struct Params {
     pub sequence: Sequence,
     /// Whether the prompt leaves a think block open.
     pub starts_thinking: bool,
+    /// Top alternative logprobs per generated token. `None` disables logprobs.
+    pub logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.
     pub tool_choice: ToolChoice,
 }
@@ -128,9 +130,58 @@ pub enum Finish {
     Length,
 }
 
+/// One alternative token log-probability entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopLogprob {
+    pub token: String,
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
+}
+
+/// Log-probabilities for one generated token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepLogprob {
+    pub token: String,
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
+    pub top_logprobs: Vec<TopLogprob>,
+}
+
+impl StepLogprob {
+    /// The OpenAI chat `logprobs.content` entry.
+    pub fn chat(&self) -> serde_json::Value {
+        let top: Vec<serde_json::Value> = (self.top_logprobs.iter())
+            .map(|t| serde_json::json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes}))
+            .collect();
+        serde_json::json!({
+            "token": self.token,
+            "logprob": self.logprob,
+            "bytes": self.bytes,
+            "top_logprobs": top,
+        })
+    }
+}
+
+/// OpenAI text-completion `logprobs` for `entries`.
+pub fn text_logprobs(entries: &[StepLogprob]) -> serde_json::Value {
+    let tokens: Vec<&str> = entries.iter().map(|e| e.token.as_str()).collect();
+    let token_lps: Vec<f32> = entries.iter().map(|e| e.logprob).collect();
+    let top: Vec<serde_json::Map<String, serde_json::Value>> = entries
+        .iter()
+        .map(|e| {
+            (e.top_logprobs.iter())
+                .map(|t| (t.token.clone(), serde_json::json!(t.logprob)))
+                .collect()
+        })
+        .collect();
+    serde_json::json!({"tokens": tokens, "token_logprobs": token_lps, "top_logprobs": top})
+}
+
 /// One step of an answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
+    /// Log-probability entry for the next token step.
+    Logprob(StepLogprob),
     /// A token, and the text it lets out, maybe none.
     Token { id: u32, text: String },
     /// Buffered text released from an earlier generated token.
@@ -370,11 +421,11 @@ pub trait Tune: Send + Sync {
     fn explain(&self, ask: &[u8]) -> Result<serde_json::Value, String>;
     /// Reloads the model under the recipe in `ask`.
     fn apply(&self, ask: &[u8]) -> Result<serde_json::Value, String>;
-    /// Answers `prompt` through `generator`, profiling each kernel.
+    /// Runs the answers `ask` sets through `generator`, profiling each kernel.
     fn measure(
         &self,
-        prompt: Vec<u32>,
-        tokens: usize,
+        ask: &[u8],
+        tokens: &dyn Tokens,
         generator: &dyn Generator,
     ) -> Result<serde_json::Value, String>;
 }

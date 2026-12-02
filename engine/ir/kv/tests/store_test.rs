@@ -1,5 +1,7 @@
 use std::path::PathBuf;
-use tessera_kv::{Keep, KvConfig, PageStore, RamStore, StoreKind, TieredStore, page_keys};
+use tessera_kv::{
+    DiskKv, DiskMsg, Keep, KvConfig, PageStore, RamStore, StoreKind, TieredStore, page_keys,
+};
 
 #[test]
 fn direct_load_keys() {
@@ -354,4 +356,65 @@ fn drops_page_cache() {
     assert_eq!(res_cached, total);
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn disk_reseed_isolation() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("tessera-kv-reseed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = KvConfig::parse(&format!(
+        "ssd:{},size=1M,persist=on,keep=all",
+        dir.display()
+    ))
+    .unwrap();
+    let meta = [(0u32, 0u32, 16usize, "f32")];
+    let mut kv = DiskKv::open_config(&cfg, 0, 1, 4, &meta).unwrap().unwrap();
+    let base = kv.seed;
+    let tokens = [1u32, 2, 3, 4];
+
+    kv.reseed(Some(&[]));
+    assert_eq!(kv.seed, base);
+    kv.reseed(Some(&[10, 20]));
+    let s1 = kv.seed;
+    assert_ne!(s1, base);
+    let spill = kv.spill_pairs(&[0], &tokens);
+    assert_eq!(spill.len(), 1);
+    kv.save_pairs(
+        &spill,
+        |e| e,
+        |_p, _g, buf| {
+            buf.fill(0x5a);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(kv.prefix_local(&tokens, 0, false), (0, 1));
+
+    kv.reseed(Some(&[10, 21]));
+    assert_ne!(kv.seed, s1);
+    assert_eq!(kv.prefix_local(&tokens, 0, false), (0, 0));
+
+    kv.reseed(None);
+    assert_eq!(kv.prefix_local(&tokens, 0, false), (0, 0));
+    assert!(kv.missing_keys(&tokens, 0).1.is_empty());
+    assert!(kv.spill_pairs(&[0], &tokens).is_empty());
+    let (n, sync) = kv
+        .exec(
+            &DiskMsg::Prefix(vec![spill[0].1]),
+            |e| e,
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!((n, sync), (0, true));
+    let (n, sync) = kv
+        .exec(&DiskMsg::Save(spill.clone()), |e| e, |_, _, _, _| Ok(()))
+        .unwrap();
+    assert_eq!((n, sync), (0, false));
+    assert_eq!(kv.load_pairs(&spill, |e| e, |_, _, _| Ok(())).unwrap(), 0);
+
+    kv.reseed(Some(&[10, 20]));
+    assert_eq!(kv.seed, s1);
+    assert_eq!(kv.prefix_local(&tokens, 0, false), (0, 1));
+    let _ = std::fs::remove_dir_all(&dir);
 }

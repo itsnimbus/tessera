@@ -4,36 +4,24 @@ use tessera_codegen::prelude::*;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Step, T, Tree, knob, load_key, sites,
+    Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Step, T, Tree, load_key, sites,
 };
 
 use crate::radix::{HIST_BINS, RADIX_MAX_K, RADIX_THREADS, RadixTopK};
 
-/// The most threads that share one row's scan.
-const PARTS: usize = 512;
-
-/// Threads per row in the final argmax reduction.
-const ARGMAX_THREADS: u32 = 256;
-
-/// Threads per winning chunk in parallel `chunk_top`.
-const CHUNK_THREADS: u32 = 128;
-
-/// Threads per row in shared-memory `merge_top`.
-const MERGE_THREADS: u32 = 256;
-
-/// Maximum candidate list cached in shared memory by `merge_top`.
-const MERGE_MAX: u32 = 1024;
-
-knob!("argmax", "parts", 1, 4096);
-knob!("argmax", "chunk_min_width", 1, 1_048_576);
-knob!("argmax", "chunk_max_k", 1, 64);
-knob!("argmax", "radix_min_k", 2, 8192);
-knob!("argmax", "argmax_threads", 32, 1024);
-knob!("argmax", "chunk_threads", 32, 1024);
-knob!("argmax", "merge_threads", 32, 1024);
-knob!("argmax", "merge_max", 32, 4096);
-knob!("argmax", "radix_threads", 64, 1024);
-knob!("argmax", "cache_keys", 0, 1);
+tessera_lower::knob_table! {
+    kernel "argmax" as ArgmaxTune;
+    parts = 512, knob 1..=4096;
+    chunk_min_width = 512, knob 1..=1_048_576;
+    chunk_max_k = 32, knob 1..=64;
+    radix_min_k = 33, knob 2..=8192;
+    argmax_threads = 256, knob 32..=1024;
+    chunk_threads = 128, knob 32..=1024;
+    merge_threads = 256, knob 32..=1024;
+    merge_max = 1024, knob 32..=4096;
+    radix_threads = RADIX_THREADS as usize, knob 64..=1024;
+    cache_keys, knob 0..=1, unset;
+}
 
 #[derive(Clone, Copy)]
 struct ArgmaxCfg {
@@ -51,18 +39,18 @@ struct ArgmaxCfg {
 
 impl ArgmaxCfg {
     fn of(knobs: &Knobs) -> Option<Self> {
-        let get = |name, default| knobs.get("argmax", name).unwrap_or(default);
+        let tune = ArgmaxTune::of(knobs);
         let cfg = Self {
-            parts: get("parts", PARTS),
-            chunk_min_width: get("chunk_min_width", 512),
-            chunk_max_k: get("chunk_max_k", 32),
-            radix_min_k: get("radix_min_k", 33),
-            argmax_threads: get("argmax_threads", ARGMAX_THREADS as usize) as u32,
-            chunk_threads: get("chunk_threads", CHUNK_THREADS as usize) as u32,
-            merge_threads: get("merge_threads", MERGE_THREADS as usize) as u32,
-            merge_max: get("merge_max", MERGE_MAX as usize) as u32,
-            radix_threads: get("radix_threads", RADIX_THREADS as usize) as u32,
-            cache_keys: knobs.get("argmax", "cache_keys").map(|v| v != 0),
+            parts: tune.parts(),
+            chunk_min_width: tune.chunk_min_width(),
+            chunk_max_k: tune.chunk_max_k(),
+            radix_min_k: tune.radix_min_k(),
+            argmax_threads: tune.argmax_threads() as u32,
+            chunk_threads: tune.chunk_threads() as u32,
+            merge_threads: tune.merge_threads() as u32,
+            merge_max: tune.merge_max() as u32,
+            radix_threads: tune.radix_threads() as u32,
+            cache_keys: tune.cache_keys().map(|v| v != 0),
         };
         let pow2 = cfg.argmax_threads.is_power_of_two()
             && cfg.chunk_threads.is_power_of_two()
@@ -693,8 +681,7 @@ impl Entry {
     /// Threads and group bytes. Each lane group keeps eight bytes.
     fn size(&self, tune: Tune) -> (usize, usize) {
         self.size.unwrap_or_else(|| {
-            const THREADS: usize = tessera_lower::module::at(&DEFINES, "threads");
-            let threads = tune.0[THREADS].expect("the text reads ARGMAX_THREADS");
+            let threads = tune.threads();
             (threads, threads / LANES * 8)
         })
     }

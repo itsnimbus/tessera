@@ -4,8 +4,7 @@ use crate::arch::{Arch, Ask, Built, Spot, arch};
 use crate::names::Rule;
 use crate::parts::{Cut, Part, from_streamed};
 use crate::{
-    DecoderVision, Loaded, LoadedVision, Overrides, Stream, VisionKind, Weights, numbered, pins,
-    pull_raw,
+    DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
 };
 use serde::Deserialize;
 use std::error::Error;
@@ -30,6 +29,12 @@ const GLM53_VISION_SIDECARS: [&str; 4] = [
 
 /// Whether `json` reads as a DeepSeek-style config.
 fn probe(json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    if v["model_type"].as_str() == Some("ernie5_5_moe") || v.get("compress_ratios").is_some() {
+        return false;
+    }
     config(json, 1, 1).is_ok()
 }
 
@@ -440,7 +445,7 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error +
         .as_u64()
         .unwrap_or(GLM53_IMAGE_TOKEN as u64) as u32;
     Ok(Some(DecoderVision {
-        kind: VisionKind::Glm53,
+        kind: "glm53",
         dir: ask.dir.to_path_buf(),
         vision_path: Some(path),
         manifest: ask.manifest.map(str::to_string),
@@ -452,6 +457,8 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error +
         max_merged: GLM53_MAX_MERGED as usize,
     }))
 }
+
+crate::vision!("glm53", load_vision);
 
 /// Loads GLM-5.3 vision weights and `row_break_embed` from sidecar.
 pub(crate) fn load_vision(

@@ -167,7 +167,7 @@ fn record_fault(engine: &Engine, fault: &Mutex<Option<String>>, err: Error) {
 }
 
 fn run_proxy(mut engine: Engine, fault: Arc<Mutex<Option<String>>>, ready: Arc<AtomicBool>) {
-    let _ = pin_cpu::isolate_current_thread();
+    let _pin = pin_cpu::isolate_current_thread();
     ready.store(true, Ordering::Release);
     if let Err(err) = proxy_loop(&mut engine, Spinning::default()) {
         record_fault(&engine, &fault, err);

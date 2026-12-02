@@ -53,7 +53,7 @@ fn tapped_mla_shards_head() {
             .iter()
             .find(|w| matches!(w.path.as_slice(), [PathSeg::Field(f)] if f == "head"))
             .expect("head weight");
-        assert_eq!(head.ty.placement, Placement::Split { axis: 0 });
+        assert_eq!(head.ty.placement, Placement::split(0));
         let gather = Op::Row(Row(vec![Stage::AllGather]));
         for entry in &sharded.graph.entries {
             let logits = entry

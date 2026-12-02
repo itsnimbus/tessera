@@ -1,7 +1,23 @@
 use crate::Slot;
 use crate::mocks::{MockGenerator, call, json, loaded};
-use serde_json::json;
-use std::sync::{Arc, OnceLock};
+use crate::start::Options;
+use crate::task::Load;
+use crate::task::draft::{SpecBatch, drive_batch, drive_tuned};
+use crate::task::intake::{Arrival, Feed};
+use crate::task::tune::{Served, Tuner};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use tessera_engine::progress::{Open, Progress, Unit};
+use tessera_engine::settings::FAST_MAX_ROWS;
+use tessera_engine::testing::{host_settings, open_engine};
+use tessera_engine::turns::{Rules, Turns};
+use tessera_engine::{Batch, Engine, Error, Fair, Graph, Norm, Recipe, Request, Sink};
+use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_tasks::api::{Info, Params};
+use tessera_tasks::{Generate, Steer};
+use tessera_testkit::{Noise, weights};
+use tessera_tokenize::hf::Hf;
 
 fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u16> {
     let headers = hdr.into_iter().map(|(a, b)| (a.into(), b.into())).collect();
@@ -147,3 +163,197 @@ fn warm_rows_buckets() {
         vec![2048, 1024, 512, 256, 128, 64, 48, 32]
     );
 }
+
+/// A plain batch for a speculative one. Fails once stopped.
+struct Plain<'a>(Batch<'a>, &'a AtomicBool);
+
+impl SpecBatch for Plain<'_> {
+    fn busy(&self) -> bool {
+        self.0.busy()
+    }
+
+    fn submit(&mut self, request: Request, sink: Sink) {
+        self.0.submit(request, sink);
+    }
+
+    fn step(&mut self) -> Result<bool, Error> {
+        match self.1.load(Ordering::Acquire) {
+            true => Err(Error::Stateful),
+            false => self.0.step(),
+        }
+    }
+
+    fn follow(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// A generator over 32 one-word tokens.
+fn words() -> Generate {
+    let vocab: Vec<String> = (0..32).map(|i| format!("\"w{i}\": {i}")).collect();
+    let file = format!(
+        r#"{{"model": {{"type": "WordLevel", "vocab": {{{}}}, "unk_token": "w0"}}}}"#,
+        vocab.join(", ")
+    );
+    Generate {
+        tokenizer: Hf::from_json(file.as_bytes()).unwrap(),
+        template: None,
+        response: None,
+        stop: Vec::new(),
+        steer: Steer::Unguided("speculative decoding"),
+        sampling: false,
+        vision: None,
+    }
+}
+
+/// Serves `served` on `engine` in the loop draft servers use.
+fn serving(load: &Load, engine: &mut Engine, served: Served, stop: &AtomicBool) -> String {
+    let mut batch = Plain(Batch::new(engine, Box::new(Fair)), stop);
+    drive_batch(load, &mut batch, served).unwrap_err()
+}
+
+/// A `--tune` host engine at `shape`, its load and slot.
+fn spec_load(
+    shape: &[&str],
+    peers: Option<&str>,
+    check: impl FnOnce(&Load, &mut Engine, (&Graph, &Recipe), &Slot),
+) {
+    let g = stepper::<Norm, Swiglu>(&Config::toy(2, 32));
+    let mut recipe = Recipe::default();
+    for knob in shape {
+        recipe.shape.parse(knob).unwrap();
+    }
+    let settings = host_settings();
+    let mut engine = open_engine(&g, &weights(&g, &mut Noise(3)), 32, &recipe, &settings);
+    let mut options = Options::default();
+    options.given.insert("--tune", String::new());
+    if let Some(peers) = peers {
+        options.ranks.flag("--peers", peers).unwrap();
+    }
+    let (slot, open) = (Arc::new(OnceLock::new()), Arc::new(Open::default()));
+    let (step, turns) = (
+        Progress::new(open).step("m", Unit::Items, None),
+        Turns::new(RULES),
+    );
+    let load = Load::new(&options, INFO, &slot, step, None, &turns);
+    check(&load, &mut engine, (&g, &recipe), &slot);
+}
+
+/// Answers that each take three steps.
+#[derive(Default)]
+struct Answers {
+    left: Vec<usize>,
+    submitted: usize,
+    steps: usize,
+}
+
+impl SpecBatch for Answers {
+    fn busy(&self) -> bool {
+        !self.left.is_empty()
+    }
+
+    fn submit(&mut self, _: Request, _: Sink) {
+        self.left.push(3);
+        self.submitted += 1;
+    }
+
+    fn step(&mut self) -> Result<bool, Error> {
+        self.steps += 1;
+        for left in &mut self.left {
+            *left -= 1;
+        }
+        self.left.retain(|&l| l > 0);
+        Ok(true)
+    }
+
+    fn follow(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Verifies `drive_tuned` drains running answers while an apply waits.
+fn drain_on_apply(tuner: &Tuner) {
+    let (queue, jobs) = mpsc::channel();
+    let mut feed = Feed::new(jobs, Box::new(Arrival::default()));
+    let mut batch = Answers::default();
+    batch.submit(Request::default(), Box::new(|_| true));
+    let sink: Sink = Box::new(|_| true);
+    queue.send((Request::default(), sink)).unwrap();
+    // The running answer finishes. The queued one waits.
+    let asked = drive_tuned(&mut batch, &mut feed, Some(tuner)).unwrap();
+    assert_eq!(
+        asked.unwrap().recipe.shape.get("attn_res", "warps"),
+        Some(4)
+    );
+    assert_eq!((batch.steps, batch.submitted), (3, 1));
+    assert_eq!(feed.ready(false).len(), 1);
+    drop(queue);
+    assert!(drive_tuned(&mut batch, &mut feed, None).unwrap().is_none());
+}
+
+#[test]
+fn spec_measures() {
+    spec_load(&[], None, |load, engine, at, slot| {
+        let (live, tuner) = Served::reloadable(load, words(), engine, Some(at), true);
+        let body = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
+        assert!(live.tune.unwrap().apply(body).is_ok());
+        drain_on_apply(&tuner.unwrap());
+        let served = Served::new(load, words(), engine, Some(at), true);
+        let stop = AtomicBool::new(false);
+        let (ended, (got, refused)) = std::thread::scope(|s| {
+            let asked = s.spawn(|| ask(slot, &stop));
+            (serving(load, engine, served, &stop), asked.join().unwrap())
+        });
+        let got = got.unwrap();
+        let made = got["launches"].as_u64() > Some(0) && got["tokens"] == 2;
+        assert!(made, "{got}");
+        assert!(refused.unwrap_err().contains("cannot reload"));
+        assert_eq!(ended, Error::Stateful.to_string());
+    });
+}
+
+#[test]
+fn spec_schema() {
+    let peers = Some("127.0.0.1:12001,127.0.0.1:12002");
+    spec_load(&["batch:rows=2"], peers, |load, engine, at, _| {
+        let (fixed, live) = Served::reloadable(load, words(), engine, Some(at), true);
+        assert!(live.is_none());
+        let refused = fixed.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
+        assert!(refused.contains("cannot reload"), "{refused}");
+        let mut schema = |batched| {
+            let served = Served::new(load, words(), engine, Some(at), batched);
+            served.tune.unwrap().schema()
+        };
+        let (one, many) = (schema(false), schema(true));
+        assert_eq!(one["ranked"], true);
+        let rows = [&one["prefill_rows"], &many["prefill_rows"]];
+        assert_eq!(rows, [&json!(FAST_MAX_ROWS), &json!(2)]);
+        assert_eq!([&one["slots"], &many["slots"]], [&json!(1), &json!(4)]);
+    });
+}
+
+/// Measures and applies through `slot`, then stops the loop.
+fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, String>) {
+    let model = slot.wait();
+    let (tune, generator) = (model.tune.as_deref().unwrap(), model.generator.as_deref());
+    let ask = br#"{"prompt_tokens": 3, "tokens": 2}"#;
+    let got = tune.measure(ask, model.tokens.as_ref(), generator.unwrap());
+    let refused = tune.apply(br#"{"recipe": {}}"#);
+    // A last job wakes the loop, which then stops.
+    stop.store(true, Ordering::Release);
+    let _ = generator
+        .unwrap()
+        .generate(vec![1], Params::default(), Box::new(|_| true));
+    (got, refused)
+}
+
+const RULES: Rules = Rules {
+    budget: None,
+    learn: false,
+    quantum: 4.0,
+};
+
+const INFO: Info = Info {
+    name: String::new(),
+    context: 32,
+};

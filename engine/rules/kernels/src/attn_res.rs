@@ -42,8 +42,7 @@ const fn required(_: &Port) -> &'static [&'static str] {
 
 /// Lane groups in one thread group.
 fn groups(tune: Tune) -> usize {
-    const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
-    tune.0[WARPS].expect("the text reads AR_WARPS")
+    tune.warps()
 }
 
 fn threads(tune: Tune) -> usize {

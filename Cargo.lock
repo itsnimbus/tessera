@@ -1891,6 +1891,7 @@ name = "tessera-chat"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
+ "include_dir",
  "jiff",
  "minijinja",
  "minijinja-contrib",
@@ -1903,6 +1904,7 @@ name = "tessera-checkpoint"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "scattered-collect",
  "serde",
  "serde_json",
  "tessera-engine",
@@ -1935,6 +1937,8 @@ dependencies = [
 name = "tessera-command"
 version = "0.1.0"
 dependencies = [
+ "include_dir",
+ "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
@@ -1960,6 +1964,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-attention"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kv",
+ "tessera-lower",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-cuda-kernels"
 version = "0.1.0"
 dependencies = [
@@ -1968,8 +1989,26 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-linear",
  "tessera-lower",
  "tessera-rocm-kernels",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-cuda-linear"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2605,7 +2644,9 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-cpu",
+ "tessera-cuda-attention",
  "tessera-cuda-kernels",
+ "tessera-cuda-linear",
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",
  "tessera-device-linear",
@@ -2622,6 +2663,7 @@ dependencies = [
 name = "tessera-run"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rayon",
  "scattered-collect",
  "serde",
@@ -2672,6 +2714,7 @@ name = "tessera-serve"
 version = "0.1.0"
 dependencies = [
  "httparse",
+ "scattered-collect",
  "serde",
  "serde_json",
  "tessera-bundle",
@@ -2748,6 +2791,7 @@ name = "tessera-tasks"
 version = "0.1.0"
 dependencies = [
  "image",
+ "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",

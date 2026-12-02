@@ -3,11 +3,13 @@
 use crate::Error;
 use crate::kernels::{fixed_text, group};
 use crate::run::{Outcome, Reload};
+use crate::watch::Watch;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
@@ -258,6 +260,9 @@ pub struct Overrides<K> {
     backend: Backend,
     dialect: Dialect,
     files: HashMap<String, File<K>>,
+    watch: Watch,
+    /// Set when a change may wait for a scan.
+    unread: bool,
 }
 
 /// Loads one entry override and optional sidecar for offline checks.
@@ -268,7 +273,16 @@ pub(crate) fn load_entry(
     resident: bool,
     planned: impl FnOnce() -> String,
 ) -> Result<Option<PreparedOverride>, String> {
-    prepare_entry(dir, backend, Dialect::of(backend), entry, resident, planned).0
+    prepare_entry(
+        dir,
+        backend,
+        Dialect::of(backend),
+        entry,
+        resident,
+        planned,
+        |_| false,
+    )
+    .0
 }
 
 /// Loads one standalone file with local headers and sidecar.
@@ -312,6 +326,7 @@ fn prepare_entry(
     entry: &str,
     resident: bool,
     planned: impl FnOnce() -> String,
+    known: impl Fn(&str) -> bool,
 ) -> (Result<Option<PreparedOverride>, String>, Observed) {
     let path = dir.join(format!("{entry}.{}", dialect.extension()));
     let sidecar = dir.join(format!("{entry}.launch.toml"));
@@ -353,7 +368,7 @@ fn prepare_entry(
         None => None,
     };
     let base = planned();
-    let src_over = expanded.filter(|t| *t != base);
+    let src_over = expanded.filter(|t| *t != base && !known(t));
     let out = match (src_over, launch_ov) {
         (Some(source), launch) => Some(PreparedOverride { source, launch }),
         (None, Some(launch)) => Some(PreparedOverride {
@@ -365,6 +380,19 @@ fn prepare_entry(
     (Ok(out), seen)
 }
 
+fn text_hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Planned text hashes by kernel file, for every runner.
+static VARIANTS: LazyLock<Mutex<HashMap<PathBuf, HashSet<u64>>>> = LazyLock::new(Mutex::default);
+
+fn variants() -> MutexGuard<'static, HashMap<PathBuf, HashSet<u64>>> {
+    VARIANTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl<K> Overrides<K> {
     pub fn new(dir: PathBuf, backend: Backend) -> Self {
         Self {
@@ -372,6 +400,8 @@ impl<K> Overrides<K> {
             backend,
             dialect: Dialect::of(backend),
             files: HashMap::new(),
+            watch: Watch::Closed,
+            unread: false,
         }
     }
 
@@ -383,6 +413,47 @@ impl<K> Overrides<K> {
     #[cfg(test)]
     pub fn launch_path(&self, entry: &str) -> PathBuf {
         self.dir.join(format!("{entry}.launch.toml"))
+    }
+
+    /// Whether a file may have changed since the last `settle`.
+    pub fn stale(&mut self) -> bool {
+        if self.watch.look(&self.dir) {
+            self.unread = true;
+            for file in self.files.values() {
+                for (path, _) in &file.deps {
+                    self.watch.follow(&self.dir, path);
+                }
+            }
+        }
+        self.unread
+    }
+
+    /// Marks changes read and records scanned entries without files.
+    pub fn settle<'a>(&mut self, scanned: impl IntoIterator<Item = &'a str>) {
+        for entry in scanned {
+            if !self.files.contains_key(entry) {
+                let absent = File {
+                    source: None,
+                    launch: None,
+                    deps: Vec::new(),
+                    active: None,
+                };
+                self.files.insert(entry.into(), absent);
+            }
+        }
+        self.unread = false;
+    }
+
+    /// Asks for a scan when an entry has no record.
+    pub fn want<'a>(&mut self, entries: impl IntoIterator<Item = &'a str>) {
+        let mut entries = entries.into_iter();
+        self.unread |= entries.any(|e| !self.files.contains_key(e));
+    }
+
+    /// Notes `text` as a planned text of `entry`.
+    pub fn know(&self, entry: &str, text: &str) {
+        let path = self.path(entry);
+        variants().entry(path).or_default().insert(text_hash(text));
     }
 
     /// Inspects `entry`'s file, headers and sidecar without mutating state.
@@ -415,6 +486,11 @@ impl<K> Overrides<K> {
             entry,
             resident,
             planned,
+            |text| {
+                variants()
+                    .get(&path)
+                    .is_some_and(|k| k.contains(&text_hash(text)))
+            },
         );
         Some(match res {
             Err(why) => Pending::Failed {
@@ -453,6 +529,9 @@ impl<K> Overrides<K> {
         file.source = ready.seen.source;
         file.launch = ready.seen.launch;
         file.deps = ready.seen.deps;
+        for (path, _) in &file.deps {
+            self.watch.follow(&self.dir, path);
+        }
         if let Some(active) = ready.active {
             file.active = active;
         }

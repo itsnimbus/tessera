@@ -3,9 +3,12 @@
 use crate::per_row;
 use tessera_codegen::prelude::*;
 use tessera_graph::Stage;
-use tessera_lower::{Arg, Kernel, Launch, Shape, Step, knob};
+use tessera_lower::{Arg, Kernel, Launch, Shape, Step};
 
-knob!("softmax", "threads", 1, 1024);
+tessera_lower::knob_table! {
+    kernel "softmax";
+    threads, knob 1..=1024, unset;
+}
 
 /// One thread per row: peak, sum, then the probabilities.
 #[kernel]
@@ -93,6 +96,6 @@ tessera_lower::stage_rule!("softmax", knobs: |site, knobs| {
     (site.stage == Stage::Softmax).then(|| Softmax {
         rows: site.len / site.width,
         width: site.width,
-        threads: knobs.get("softmax", "threads").unwrap_or(0),
+        threads: Tune::of(knobs).threads().unwrap_or(0),
     })
 });

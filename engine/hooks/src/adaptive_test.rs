@@ -28,6 +28,13 @@ fn adaptive_budget() {
     fast.observe(4, 10.2);
     assert!(fast.cost(4) < 15.0);
 
+    // Dense top_k == experts uses dense cost without NaN.
+    let mut dense = StepCost::new((44.0, 8.0, 6.0), Some((8, 8)));
+    dense.observe(4, 20.0);
+    dense.observe(4, 20.2);
+    dense.observe(8, 25.0);
+    assert!(dense.cost(4).is_finite() && dense.cost(8).is_finite());
+
     // Heterogeneous batch gives more drafts to easy slot.
     let mut ctl = BatchAdaptive::new(7, (44.0, 8.0, 6.0), Some((256, 8)));
     ctl.set_tokens(ModeTokens {

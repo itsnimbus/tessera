@@ -229,3 +229,43 @@ pub(crate) fn pack_batch(images: &[Prepared]) -> PackedBatch {
         bounds,
     }
 }
+
+fn encode_glm53(
+    tower: &super::tower::VisionTower,
+    raw_images: &[Vec<u8>],
+) -> Result<super::tower::EncodedBatch, Error> {
+    let mut prepped = Vec::with_capacity(raw_images.len());
+    for bytes in raw_images {
+        let p = prepare_bytes(bytes)?;
+        let merged = p.merged();
+        if merged > tower.max_merged {
+            return Err(format!(
+                "image needs {merged} merged tokens (max {})",
+                tower.max_merged
+            )
+            .into());
+        }
+        prepped.push(p);
+    }
+    tower.run_chunks(
+        &prepped,
+        |p| (p.vit_h / MERGE, p.vit_w / MERGE),
+        |slice| {
+            let b = pack_batch(slice);
+            Box::new(move || {
+                vec![
+                    tessera_engine::Tensor::f32(vec![b.total_m, 4, PATCH_DIM], b.patches),
+                    tessera_engine::Tensor::u32(vec![b.total_m, 4, 3], b.rot_coords),
+                    tessera_engine::Tensor::u32(vec![b.total_m, 4, 2], b.bounds),
+                ]
+            })
+        },
+    )
+}
+
+super::tower::codec!(super::tower::VisionCodec {
+    kind: "glm53",
+    model_name: "glm53v",
+    image_marks: Some(("<|image|>", "<|begin_of_image|><|image|><|end_of_image|>")),
+    encode: encode_glm53,
+});

@@ -33,9 +33,12 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// The most bytes in one relayed put.
 pub const RELAY: usize = ROOM as usize * 4;
 
-tessera_lower::knob!("grid_sum", "threads", 32, 1024);
-tessera_lower::knob!("grid_sum", "share", 1, 256);
-tessera_lower::knob!("grid_sum", "min_blocks", 1, 16);
+tessera_lower::knob_table! {
+    kernel "grid_sum";
+    threads = THREADS as usize, knob 32..=1024;
+    share = SHARE as usize, knob 1..=256;
+    min_blocks, knob 1..=16, unset;
+}
 
 /// One two-way pool of every rank, slots of `RELAY` bytes.
 pub(crate) fn pool(ranks: u32) -> PoolPlan {
@@ -284,13 +287,12 @@ where
     L: Link + 'static,
 {
     let options = Options::plain(tessera_device::resident::backend::<D>()?);
-    let most = knobs
-        .get("grid_sum", "threads")
-        .map_or(THREADS, |t| t as u32);
+    let tune = Tune::of(knobs);
+    let most = tune.threads() as u32;
     let limit = ctx.platform().limits.group_threads as u32;
     let threads = (limit.min(most) & !31).max(32);
-    let share = knobs.get("grid_sum", "share").map_or(SHARE, |s| s as u32);
-    let min_blocks = knobs.get("grid_sum", "min_blocks");
+    let share = tune.share() as u32;
+    let min_blocks = tune.min_blocks();
     let mut text = flatten("sum.cu", KERNEL, &|_| None, &options)?.text;
     let mut defs = Vec::new();
     if threads != THREADS {

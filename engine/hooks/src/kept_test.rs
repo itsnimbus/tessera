@@ -175,27 +175,96 @@ fn exact_tail_adopt() {
 #[test]
 fn prompt_boundary_adopt() {
     let mut dense = Kept::new(2, 32).with_slack(4);
-    let (s0, skip, restored) = dense.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap();
-    assert_eq!((skip, restored), (0, false));
-    dense.finish_exact_prompt(s0, vec![1, 2, 3, 4, 5, 6], Some(4), 6);
+    let a = dense.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap();
+    assert_eq!((a.skip, a.restored), (0, None));
+    dense.finish_exact_prompt(a.slot, vec![1, 2, 3, 4, 5, 6], Some(4), 6);
     // Exact tail wins without snapshot restore.
-    let (a0, k0, r0) = dense.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7], 6).unwrap();
-    assert_eq!((a0, k0, r0), (s0, 6, false));
-    dense.finish_exact_prompt(a0, vec![1, 2, 3, 4, 5, 6, 7, 8], Some(4), 8);
+    let a0 = dense.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7], 6).unwrap();
+    assert_eq!((a0.slot, a0.skip, a0.restored), (a.slot, 6, None));
+    dense.finish_exact_prompt(a0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], Some(4), 8);
     // Diverging reply rewinds to prompt boundary within ring slack.
-    let (a1, k1, r1) = dense.admit_exact_snap(&[1, 2, 3, 4, 9, 10], 5).unwrap();
-    assert_eq!((a1, k1, r1), (s0, 4, true));
+    let a1 = dense.admit_exact_snap(&[1, 2, 3, 4, 9, 10], 5).unwrap();
+    assert_eq!((a1.slot, a1.skip, a1.restored), (a.slot, 4, Some(0)));
     // Overrunning ring slack disables prompt-boundary fallback.
-    dense.finish_exact_prompt(a1, vec![1, 2, 3, 4, 9, 10], Some(4), 9);
-    let (_, miss, r2) = dense.admit_exact_snap(&[1, 2, 3, 4, 11], 4).unwrap();
-    assert_eq!((miss, r2), (0, false));
+    dense.finish_exact_prompt(a1.slot, vec![1, 2, 3, 4, 9, 10], Some(4), 9);
+    let miss = dense.admit_exact_snap(&[1, 2, 3, 4, 11], 4).unwrap();
+    assert_eq!((miss.skip, miss.restored), (0, None));
 
     let mut paged = Kept::paged(2, 64, 8, 4).with_slack(4);
     let mut lanes = Lanes::new(4, 8, 2, 8);
-    let (p0, _, _) = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
-    let rows: Vec<Row> = (0..8).map(|p| row(p0, p)).collect();
+    let p0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
+    let rows: Vec<Row> = (0..8).map(|p| row(p0.slot, p)).collect();
     paged.grow_rows(&rows, &mut lanes).unwrap();
-    paged.finish_exact_prompt(p0, vec![1, 2, 3, 4, 5, 6, 7, 8], Some(5), 8);
-    let (p1, kp, rp) = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
-    assert_eq!((p1, kp, rp), (p0, 5, true));
+    paged.finish_exact_prompt(p0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], Some(5), 8);
+    let p1 = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
+    assert_eq!((p1.slot, p1.skip, p1.restored), (p0.slot, 5, Some(0)));
+}
+
+#[test]
+fn multi_snap_prefix_adopt() {
+    use crate::SnapTrack;
+    let mut kept = Kept::paged(2, 64, 16, 4);
+    let mut lanes = Lanes::new(4, 16, 2, 16);
+    let doc: Vec<u32> = (1..=16).collect();
+    let a0 = kept.admit_exact_snap(&doc, 15).unwrap();
+    let rows: Vec<Row> = (0..20).map(|p| row(a0.slot, p)).collect();
+    kept.grow_rows(&rows, &mut lanes).unwrap();
+    let mut hist = doc.clone();
+    hist.extend_from_slice(&[21, 22, 23, 24]);
+    kept.finish_exact_snaps(a0.slot, hist, vec![(4, 0), (8, 1), (12, 2), (16, 3)], 20);
+
+    // Diverging at 10 hits snap 1 (pos 8).
+    let mut q2 = doc[..10].to_vec();
+    q2.extend_from_slice(&[99, 98, 97]);
+    let a1 = kept.admit_exact_snap(&q2, q2.len() - 1).unwrap();
+    assert_eq!((a1.slot, a1.skip, a1.restored), (a0.slot, 8, Some(1)));
+    assert_eq!(a1.snaps, vec![(4, 0), (8, 1)]);
+
+    // SnapTrack never clobbers pinned snap 1 across subsequent writes.
+    let mut tr = SnapTrack::adopted(a1.snaps, a1.restored);
+    let cid = tr.chunk_id();
+    assert_ne!(cid, 1);
+    tr.record(10, cid);
+    let tid = tr.tail_id();
+    assert_eq!(tid, 2);
+    tr.record(11, tid);
+    let pid = tr.prompt_id();
+    assert_eq!(pid, 3);
+    tr.record(13, pid);
+    let mut h2 = q2.clone();
+    h2.push(77);
+    let rows2: Vec<Row> = (8..h2.len() as u32).map(|p| row(a1.slot, p)).collect();
+    kept.grow_rows(&rows2, &mut lanes).unwrap();
+    kept.finish_exact_snaps(a1.slot, h2, tr.into_snaps(), 14);
+
+    // Query 3 diverging at 9 still hits snap 1.
+    let mut q3 = doc[..9].to_vec();
+    q3.extend_from_slice(&[88, 87]);
+    let a2 = kept.admit_exact_snap(&q3, q3.len() - 1).unwrap();
+    assert_eq!((a2.slot, a2.skip, a2.restored), (a0.slot, 8, Some(1)));
+
+    // Long sampled prompts keep n-64 distinct from n-1.
+    let mut long = SnapTrack::default();
+    let tail = long.pick_id(448, 512);
+    let pen = long.pick_id(511, 512);
+    assert_eq!(tail, 2);
+    assert_ne!(pen, tail);
+
+    // Landmarks stay separate from rolling chunks and fork without truncating.
+    let c4 = long.pick_id(4096, 16384);
+    long.record(4096, c4);
+    assert!(c4 >= 4 && long.pick_id(6144, 16384) < 2);
+    let mut fk = Kept::paged(2, 64, 16, 4);
+    let mut fl = Lanes::new(4, 16, 2, 16);
+    let p0 = fk.admit_exact_snap(&doc, 15).unwrap();
+    fk.grow_rows(&rows, &mut fl).unwrap();
+    fk.finish_exact_snaps(p0.slot, doc.clone(), vec![(8, 4)], 16);
+    let f1 = fk
+        .admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8, 99], 8)
+        .unwrap();
+    assert_ne!(f1.slot, p0.slot);
+    assert_eq!(
+        (f1.source_slot, f1.skip, f1.restored),
+        (p0.slot, 8, Some(4))
+    );
 }

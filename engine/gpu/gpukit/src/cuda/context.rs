@@ -336,29 +336,57 @@ impl Api for Driver {
         self.check(code, "cuMemcpyDtoDAsync")
     }
 
-    fn compile(ctx: &Context, name: &str, source: &str) -> Result<Vec<u8>, Error> {
-        Self::compile_with(ctx, name, source, &[])
-    }
-
-    fn compile_with(
+    fn compile_image(
         ctx: &Context,
         name: &str,
         source: &str,
         flags: &[&str],
-    ) -> Result<Vec<u8>, Error> {
+        allow_pack: bool,
+    ) -> Result<(Vec<u8>, bool), Error> {
         let (major, minor) = ctx.compute_capability();
         let target = format!("sm_{major}{minor}");
-        if driver::NVRTC.has_cubin() {
-            compile_cubin_with(&target, name, source, flags)
-        } else {
-            compile_ptx_with(&target, name, source, flags)
+        let has_cubin = driver::NVRTC.has_cubin();
+        let (arch, ext) = match has_cubin {
+            true => (sm_arch(&target)?, "cubin"),
+            false => (compute_arch(&target)?, "ptx"),
+        };
+        let local = with_key(&arch, name, source, flags, |key, _| {
+            cache::current().load_local(key, ext)
+        });
+        if let Some(bytes) = local {
+            return Ok((bytes, false));
         }
+        if allow_pack
+            && flags.is_empty()
+            && let Ok(Some(bytes)) = with_pack_args(&target, |a, base| {
+                cache::current().load_pack("cuda", a, base, source, "cubin")
+            })
+        {
+            return Ok((bytes, true));
+        }
+        let image = match has_cubin {
+            true => compile_cubin_with(&target, name, source, flags)?,
+            false => compile_ptx_with(&target, name, source, flags)?,
+        };
+        Ok((image, false))
     }
 
     fn cached(ctx: &Context, name: &str, source: &str) -> bool {
         let (major, minor) = ctx.compute_capability();
         image_cached(&format!("sm_{major}{minor}"), name, source, &[])
     }
+}
+
+const CUDA_FLAGS: [&str; 2] = ["--std=c++17", "--diag-suppress=177"];
+
+pub(super) fn with_pack_args<T>(
+    target: &str,
+    then: impl FnOnce(&str, &[&str]) -> T,
+) -> Result<T, Error> {
+    let arch = sm_arch(target)?;
+    let gpu_arch = format!("--gpu-architecture={arch}");
+    let base = [gpu_arch.as_str(), CUDA_FLAGS[0], CUDA_FLAGS[1]];
+    Ok(then(&arch, &base))
 }
 
 /// Normalizes a target string to `compute_XY[a|f]` for NVRTC PTX output.
@@ -386,7 +414,9 @@ fn with_key<T>(
     then: impl FnOnce(cache::CacheKey<'_>, &str) -> T,
 ) -> T {
     let gpu_arch = format!("--gpu-architecture={arch}");
-    let mut opts = vec![gpu_arch.as_str(), "--std=c++17", "--diag-suppress=177"];
+    let mut opts = Vec::with_capacity(1 + CUDA_FLAGS.len() + extra.len());
+    opts.push(gpu_arch.as_str());
+    opts.extend_from_slice(&CUDA_FLAGS);
     opts.extend_from_slice(extra);
     let compiler = driver::NVRTC.version_tag();
     let unit = match name.is_empty() {
@@ -418,18 +448,25 @@ fn compile_cached(
     })
 }
 
-/// Whether `compile_with` would find its image on disk.
+/// Whether `compile_image` would find its image on disk.
 fn image_cached(target: &str, name: &str, source: &str, flags: &[&str]) -> bool {
     let (arch, ext) = match driver::NVRTC.has_cubin() {
         true => (sm_arch(target), "cubin"),
         false => (compute_arch(target), "ptx"),
     };
-    let Ok(arch) = arch else {
-        return false;
-    };
-    with_key(&arch, name, source, flags, |key, _| {
-        cache::current().has(key, ext)
-    })
+    let local = arch.is_ok_and(|arch| {
+        with_key(&arch, name, source, flags, |key, _| {
+            cache::current().has(key, ext)
+        })
+    });
+    if local {
+        return true;
+    }
+    flags.is_empty()
+        && with_pack_args(target, |a, base| {
+            cache::current().has_pack("cuda", a, base, source, "cubin")
+        })
+        .unwrap_or(false)
 }
 
 /// Compiles CUDA `source` to PTX with extra NVRTC flags.

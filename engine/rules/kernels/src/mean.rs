@@ -1,9 +1,12 @@
 //! The mean or weighted sum over one axis.
 
+use crate::norm::lane_norm::{
+    WARPS, block_sum, block_sum_inline, block_threads, row_needs, row_shape,
+};
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, View};
+use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::{Draft, Extent, Kernel, Source, T, Term, Tree};
+use tessera_lower::{Arg, Draft, Extent, Kernel, Launch, Load, Ops, Source, Step, T, Term, Tree};
 
 /// Elements handled per thread on the vectorized path.
 const WIDE: usize = 4;
@@ -357,6 +360,147 @@ pub(crate) fn peel_mix_concat(
     Some((a_id, b_id, count_a, count_b))
 }
 
+/// Sums each contiguous row across threads (`inner == 1`).
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn mean_row(
+    #[form(x_form)] x: Buf<Dyn>,
+    #[form(out_form)] mut out: BufMut<Dyn>,
+    rows: u32,
+    count: u32,
+    #[build] lanes: u32,
+    #[build] warps: u32,
+    #[build] block: bool,
+    #[build] wide: bool,
+    #[build] x_form: &'static dyn Stored,
+    #[build] out_form: &'static dyn Stored,
+) {
+    let group_w = if block { warps * lanes } else { lanes };
+    let row = gid() / group_w;
+    if row >= rows {
+        return;
+    }
+    let at = row as u64 * count as u64;
+    let first = if block { lid() } else { lane() };
+    let mut acc = 0.0f32;
+    if wide {
+        for i in (first * 4..count).by(group_w * 4) {
+            let v = x.load4(at + i as u64);
+            acc += (v.x + v.y) + (v.z + v.w);
+        }
+    } else {
+        for i in (first..count).by(group_w) {
+            acc += x[at + i as u64];
+        }
+    }
+    acc = sum32(acc);
+    let tot = if block {
+        block_sum(acc, lanes, warps, warps)
+    } else {
+        acc
+    };
+    if first == 0 {
+        out[row as u64] = tot / count as f32;
+    }
+}
+
+/// Parallel row mean for wide `inner == 1` rows.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "mean",
+    sizes = [self.rows, self.count, 1],
+    work = self.rows * self.count,
+    launches = mean_row_launches,
+    shape = row_shape(self.rows, self.block, self.warps, self.lanes),
+    needs = row_needs(self.block, self.warps, self.lanes),
+    order = Order::PerConfig,
+    accepts = mean_row_accepts,
+    emits = mean_row_emits,
+    source = mean_row_source,
+    load = mean_row_load,
+    load_key = tessera_lower::load_key((
+        self.lanes, self.rows, self.count, self.block, self.warps,
+        self.x_form.name(), self.out_form.name(),
+    )),
+    unproven,
+)]
+struct MeanRow {
+    lanes: usize,
+    rows: usize,
+    count: usize,
+    block: bool,
+    warps: u32,
+    x_form: &'static dyn Stored,
+    out_form: &'static dyn Stored,
+}
+
+fn mean_row_accepts(k: &MeanRow, input: usize, form: &dyn Stored) -> bool {
+    input == 0 && form.name() == k.x_form.name()
+}
+
+fn mean_row_emits(k: &MeanRow, form: &dyn Stored) -> bool {
+    form.name() == k.out_form.name()
+}
+
+fn mean_row_launches(k: &MeanRow, step: &Step) -> Vec<Launch> {
+    let shape = row_shape(k.rows, k.block, k.warps, k.lanes);
+    let args = vec![
+        step.read(0),
+        step.out(),
+        Arg::count(k.rows),
+        Arg::count(k.count),
+    ];
+    vec![Launch { args, shape }]
+}
+
+fn mean_row_source(k: &MeanRow) -> Source {
+    let wide = k.count.is_multiple_of(WIDE);
+    let body = mean_row_ir(k.lanes as u32, k.warps, k.block, wide, k.x_form, k.out_form);
+    let mode = if k.block {
+        format!("b{}", k.warps)
+    } else {
+        "w".into()
+    };
+    let tag = if wide { "_x4" } else { "" };
+    let entry = match (k.x_form.name(), k.out_form.name()) {
+        ("f32", "f32") => format!("plan_mean_row_{mode}{tag}"),
+        (xf, of) => format!("plan_mean_row_{mode}{tag}_{xf}_{of}"),
+    };
+    Source::named(body, entry)
+}
+
+fn mean_row_load(k: &MeanRow, _: usize) -> Option<Load> {
+    let group = if k.block {
+        block_threads(k.warps, k.lanes) as usize
+    } else {
+        k.lanes
+    };
+    let wide = if k.count.is_multiple_of(WIDE) {
+        WIDE
+    } else {
+        1
+    };
+    let trips = k.count.div_ceil(group * wide).max(1) as f64;
+    let x_bytes = k.x_form.bytes(k.rows * k.count) as f64;
+    let out_bytes = k.out_form.bytes(k.rows) as f64;
+    Some(Load {
+        threads: k.rows * group,
+        group,
+        trips,
+        trip: Ops {
+            loads: 1.0,
+            float: wide as f64,
+            width: (wide * 4) as f64,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        reads: vec![x_bytes],
+        written: out_bytes,
+        flight: 16.0,
+        ..Load::default()
+    })
+}
+
 /// Axes before the mean fold into one, those after too.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
@@ -427,6 +571,26 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(vec![
             Draft::new(fused, [a_id, b_id, wt], outer.most() * inner).choice(0),
         ]);
+    }
+    if weights.is_none()
+        && inner == 1
+        && !outer.runtime()
+        && !x.extents[axis].runtime()
+        && x.extents[axis].most() >= 64
+        && tree.lanes >= 32
+    {
+        let count = x.extents[axis].most();
+        let block = count >= 256;
+        let row = MeanRow {
+            lanes: tree.lanes,
+            rows: outer.most(),
+            count,
+            block,
+            warps: if block { WARPS } else { 1 },
+            x_form,
+            out_form,
+        };
+        return Some(vec![Draft::new(row, [node.args[0]], outer.most())]);
     }
     let mean = Mean {
         outer,

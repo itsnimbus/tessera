@@ -48,6 +48,16 @@ fn speculative_engine_gate() {
     };
     solo.generate(vec![0], format.clone(), Box::new(|_| true))
         .unwrap();
+    batched
+        .generate(
+            vec![0],
+            Params {
+                logprobs: Some(2),
+                ..Params::default()
+            },
+            Box::new(|_| true),
+        )
+        .unwrap();
     assert!(queue.try_recv().unwrap().0.guide.is_some());
     let cases = [
         (&batched, format, "response_format"),

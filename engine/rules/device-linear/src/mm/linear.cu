@@ -5,6 +5,9 @@
 #ifndef MM_BF16_BLK
 #define MM_BF16_BLK 6
 #endif
+#ifndef MM_F32_NARROW_BLK
+#define MM_F32_NARROW_BLK 4
+#endif
 #ifndef MM_BF16_KS2_BLK
 #define MM_BF16_KS2_BLK 4
 #endif
@@ -527,7 +530,12 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
 }
 
 // Sums split-K partials in order and applies matmul epilogue.
-extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
+extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void
+#if defined(MM_ROW_SCALE_ADD)
+tessera_mm_reduce_rsa(
+#else
+tessera_mm_reduce(
+#endif
     const float* part, const mma::o_t* other, const u8* bias_p, mma::y_t* out, u32 m,
     u32 n, u32 ks, u32 mode) {
     u64 idx = u64(blockIdx.x) * 256u + threadIdx.x;
@@ -537,7 +545,11 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
     for (u32 p = 0u; p < ks; p++) {
         v += part[u64(p) * mn + idx];
     }
+#if defined(MM_ROW_SCALE_ADD)
+    mma::store_y(out, idx, v * matmul::load_b1(bias_p, u32(idx / n), epi::bias_bf16(mode)) + mma::load_o(other, idx));
+#else
     mma::store_y(out, idx, matmul::epilogue(v, other, idx, u32(idx % n), mode, bias_p));
+#endif
 }
 
 #define FG_MX_R_DEF(NAME, TH, BLK, SMEM, RUN)                                                \
@@ -734,5 +746,134 @@ FG_MX_DBUF_SK_DEF(tessera_mm_mxfp8_r64_dbuf_sk, 256, MM_MX_R64_DBUF_SK_BLK)
 #undef FG_MX_M3_DEF
 #undef FG_MX_M2_SK_DEF
 #undef FG_MX_M3_SK_DEF
+
+template <u32 MAX_N>
+static __device__ __forceinline__ void fg_mm_f32_narrow_body(
+    const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
+    u32 m, u32 n, u32 k, u32 mode) {
+    __shared__ float sm[8][16];
+#ifdef RMS_EPS_BITS
+    __shared__ float sm_ss[8];
+#endif
+    u32 row = blockIdx.x;
+    if (row >= m) return;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    const mma::x_t* xr = x + u64(row) * k;
+    float acc[MAX_N];
+#pragma unroll
+    for (u32 c = 0u; c < MAX_N; c++) acc[c] = 0.0f;
+#ifdef RMS_EPS_BITS
+    float ss = 0.0f;
+#endif
+    for (u32 i = tid << 2u; i < k; i += 1024u) {
+        float4 xv = mma::load_x4(xr + i);
+#ifdef RMS_EPS_BITS
+        ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
+#endif
+#pragma unroll
+        for (u32 c = 0u; c < MAX_N; c++) {
+            if (c < n) {
+                uint4 wv = fg_ld_nc4(w + u64(c) * k + i);
+                acc[c] = fmaf(__uint_as_float(wv.x), xv.x,
+                              fmaf(__uint_as_float(wv.y), xv.y,
+                                   fmaf(__uint_as_float(wv.z), xv.z,
+                                        fmaf(__uint_as_float(wv.w), xv.w, acc[c]))));
+            }
+        }
+    }
+#ifdef RMS_EPS_BITS
+    float wss = fg_warp_sum(ss);
+    if (lane == 0u) sm_ss[warp] = wss;
+#endif
+#pragma unroll
+    for (u32 c = 0u; c < MAX_N; c++) {
+        if (c < n) {
+            float ws = fg_warp_sum(acc[c]);
+            if (lane == 0u) sm[warp][c] = ws;
+        }
+    }
+    prim::block_sync();
+    if (tid < n) {
+        float s = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi][tid];
+#ifdef RMS_EPS_BITS
+        float ss_sum = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) ss_sum += sm_ss[wi];
+        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
+#endif
+        u64 idx = u64(row) * n + tid;
+        mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, tid, mode));
+    }
+}
+
+// Small-M 2D path: one 256-thread block per (col=blockIdx.x, row=blockIdx.y).
+static __device__ __forceinline__ void fg_mm_f32_narrow_elem(
+    const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
+    u32 m, u32 n, u32 k, u32 mode) {
+    __shared__ float sm[8];
+#ifdef RMS_EPS_BITS
+    __shared__ float sm_ss[8];
+#endif
+    u32 col = blockIdx.x;
+    u32 row = blockIdx.y;
+    if (row >= m || col >= n) return;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    const mma::x_t* xr = x + u64(row) * k;
+    const float* wr = w + u64(col) * k;
+    float acc = 0.0f;
+#ifdef RMS_EPS_BITS
+    float ss = 0.0f;
+#endif
+    for (u32 i = tid << 2u; i < k; i += 1024u) {
+        float4 xv = mma::load_x4(xr + i);
+#ifdef RMS_EPS_BITS
+        ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
+#endif
+        uint4 wv = fg_ld_nc4(wr + i);
+        acc = fmaf(__uint_as_float(wv.x), xv.x,
+                   fmaf(__uint_as_float(wv.y), xv.y,
+                        fmaf(__uint_as_float(wv.z), xv.z,
+                             fmaf(__uint_as_float(wv.w), xv.w, acc))));
+    }
+    float ws = fg_warp_sum(acc);
+    if (lane == 0u) sm[warp] = ws;
+#ifdef RMS_EPS_BITS
+    float wss = fg_warp_sum(ss);
+    if (lane == 0u) sm_ss[warp] = wss;
+#endif
+    prim::block_sync();
+    if (tid == 0u) {
+        float s = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi];
+#ifdef RMS_EPS_BITS
+        float ss_sum = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < 8u; wi++) ss_sum += sm_ss[wi];
+        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
+#endif
+        u64 idx = u64(row) * n + col;
+        mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, col, mode));
+    }
+}
+
+// Streaming narrow F32 matmul: 2D small-M, 1 block/row large-M.
+extern "C" __global__ __launch_bounds__(256, MM_F32_NARROW_BLK) void tessera_mm_f32_narrow(
+    const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out,
+    u32 m, u32 n, u32 k, u32 mode) {
+    if (m <= 32u) {
+        fg_mm_f32_narrow_elem(x, w, other, out, m, n, k, mode);
+    } else if (n <= 8u) {
+        fg_mm_f32_narrow_body<8u>(x, w, other, out, m, n, k, mode);
+    } else {
+        fg_mm_f32_narrow_body<16u>(x, w, other, out, m, n, k, mode);
+    }
+}
 
 #endif

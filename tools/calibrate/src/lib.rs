@@ -211,7 +211,7 @@ fn measure_with(
     (settings, cold): (&Settings, bool),
     (tries, burst): (usize, usize),
 ) -> Result<Vec<(Step, f64)>, Error> {
-    if device.platform != runner.platform() {
+    if device.platform != runner.platform().lower() {
         *device = device.clone().on(runner.platform());
     }
     let plans = pending((g, entry), sizes, device, settings, cold)?;

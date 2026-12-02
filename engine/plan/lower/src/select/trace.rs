@@ -10,7 +10,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tessera_graph::DimName;
-use tessera_platform::Platform;
+use tessera_platform::LowerPlatform;
 use tessera_platform::platform::{host_available, host_memory};
 use tessera_sim::Cluster;
 
@@ -126,7 +126,7 @@ struct Node {
 #[derive(Serialize)]
 struct Device<'a> {
     name: &'a str,
-    platform: &'a Platform,
+    platform: &'a LowerPlatform,
     cluster: &'a Cluster,
     ranks: &'a [u32],
     parts: &'a [u32],

@@ -12,32 +12,48 @@ pub(crate) struct Repack {
     pub form: &'static dyn Load,
     /// Required `[rows, cols]` divisibility for 2D weights.
     pub align: [usize; 2],
+    /// Minimum column count for 2D weights.
+    pub min_cols: usize,
 }
 
 impl Repack {
+    fn new(form: &'static dyn Load, align: [usize; 2], min_cols: usize) -> Self {
+        Self {
+            form,
+            align,
+            min_cols,
+        }
+    }
+
+    fn named(name: &str, align: [usize; 2], min_cols: usize) -> Option<Self> {
+        Some(Self::new(named(name)?, align, min_cols))
+    }
+
     /// Repack into `form` using its own storage block alignment.
     #[cfg(test)]
     pub(crate) fn into(form: &'static dyn Load) -> Self {
-        Self {
-            form,
-            align: [1, form.align()],
-        }
+        Self::new(form, [1, form.align()], 0)
     }
 
     /// Repack into MXFP8 with `fast_mm` tile alignment.
     pub(crate) fn mxfp8() -> Option<Self> {
-        Some(Self {
-            form: named("mxfp8")?,
-            align: [16, 256],
-        })
+        Self::named("mxfp8", [16, 256], 0)
+    }
+
+    /// Repack body weights into MXFP8 with 32-element block alignment.
+    pub(crate) fn mxfp8_body() -> Option<Self> {
+        Self::named("mxfp8", [16, 32], 256)
     }
 
     /// Repack into INT4_G32 with `fast_mm` and `fast_gemv` alignment.
     pub(crate) fn int4_g32() -> Option<Self> {
-        Some(Self {
-            form: named("int4_g32")?,
-            align: [16, 1024],
-        })
+        Self::named("int4_g32", [16, 256], 0)
+    }
+
+    /// Repack into Q4_0 with its native 32-element block alignment.
+    pub(crate) fn q4_0() -> Option<Self> {
+        let form = named("q4_0")?;
+        Some(Self::new(form, [1, form.align().max(1)], 0))
     }
 
     /// First candidate policy whose alignment fits `dims`.
@@ -48,6 +64,7 @@ impl Repack {
     /// Whether a 2D `[rows, cols]` matrix satisfies this policy.
     pub(crate) fn fits(self, [rows, cols]: [usize; 2]) -> bool {
         self.form.packs()
+            && cols >= self.min_cols
             && rows.is_multiple_of(self.align[0].max(1))
             && cols.is_multiple_of(self.align[1].max(1))
     }
@@ -163,12 +180,38 @@ fn keep_float(path: &[PathSeg]) -> bool {
     matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
 }
 
-/// Repacks matching float 2D weights of `bundle` into `target`.
+fn is_head(path: &[PathSeg]) -> bool {
+    matches!(path, [PathSeg::Field(f)] if f == "head")
+}
+
+fn weight_repack(form: &str) -> Result<Repack, Failure> {
+    match form {
+        "mxfp8" => Repack::mxfp8_body().ok_or("mxfp8 weight form unavailable".into()),
+        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
+        other => {
+            Err(format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into())
+        }
+    }
+}
+
+fn head_repack(form: &str) -> Result<Repack, Failure> {
+    match form {
+        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
+        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable".into()),
+        other => {
+            let loaded = named(other)
+                .filter(|f| f.packs())
+                .ok_or_else(|| format!("unsupported --head-dtype `{other}`"))?;
+            Ok(Repack::new(loaded, [1, loaded.align().max(1)], 0))
+        }
+    }
+}
+
+/// Repacks matching float 2D weights using `pick`.
 fn repack_matching(
     mut bundle: crate::Bundle,
-    target: Repack,
     ranks: usize,
-    select: impl Fn(usize, &[PathSeg]) -> bool,
+    pick: impl Fn(usize, &[PathSeg]) -> Option<Repack>,
 ) -> Result<crate::Bundle, Failure> {
     let ranks = ranks.max(1);
     let mut pins = bundle
@@ -183,13 +226,19 @@ fn repack_matching(
             }
         }
         let src = pins.form(&w.path);
-        let upgrade = select(idx, &w.path)
-            && matches!(src.name(), "bf16" | "f32" | "f16")
-            && src.name() != target.form.name()
-            && fixed_2d(&bundle.graph, &w.ty.shape.0).is_some_and(|[r, c]| {
-                target.fits([r, c]) && r.is_multiple_of(target.align[0] * ranks)
-            });
-        forms.push(if upgrade { target.form } else { src });
+        let next = pick(idx, &w.path)
+            .filter(|target| {
+                matches!(src.name(), "bf16" | "f32" | "f16")
+                    && src.name() != target.form.name()
+                    && fixed_2d(&bundle.graph, &w.ty.shape.0).is_some_and(|[r, c]| {
+                        let block = target.form.block();
+                        target.fits([r, c])
+                            && r.is_multiple_of(target.align[0] * ranks)
+                            && (block <= 1 || c.is_multiple_of(block * ranks))
+                    })
+            })
+            .map_or(src, |target| target.form);
+        forms.push(next);
     }
     let rebuilt = crate::gguf::pins(&bundle.graph, &forms, layers);
     pins.weights = rebuilt.weights;
@@ -215,24 +264,24 @@ fn repack_matching(
     Ok(bundle)
 }
 
-/// Repacks eligible float 2D weights of `bundle` into `form`.
-pub fn repack_bundle(
+/// Repacks float 2D weights, giving `head` precedence over `weight`.
+pub fn repack_weights(
     bundle: crate::Bundle,
-    form: &str,
+    weight: Option<&str>,
+    head: Option<&str>,
     ranks: usize,
 ) -> Result<crate::Bundle, Failure> {
-    let target = match form {
-        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
-        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,
-        other => {
-            return Err(
-                format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into(),
-            );
+    if weight.is_none() && head.is_none() {
+        return Ok(bundle);
+    }
+    let weight = weight.map(weight_repack).transpose()?;
+    let head = head.map(head_repack).transpose()?;
+    let matmuls = weight.map(|_| bundle.graph.matmul_weights());
+    repack_matching(bundle, ranks, |idx, path| {
+        if is_head(path) {
+            return head.or_else(|| weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx])));
         }
-    };
-    let matmuls = bundle.graph.matmul_weights();
-    repack_matching(bundle, target, ranks, |idx, path| {
-        matmuls[idx] && !keep_float(path)
+        weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx]) && !keep_float(path))
     })
 }
 
@@ -242,25 +291,7 @@ pub fn repack_head(
     form: &str,
     ranks: usize,
 ) -> Result<crate::Bundle, Failure> {
-    let target = match form {
-        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,
-        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
-        other => {
-            let loaded = named(other)
-                .filter(|f| f.packs())
-                .ok_or_else(|| format!("unsupported --head-dtype `{other}`"))?;
-            Repack {
-                form: loaded,
-                align: [1, loaded.align().max(1)],
-            }
-        }
-    };
-    repack_matching(
-        bundle,
-        target,
-        ranks,
-        |_, path| matches!(path, [PathSeg::Field(f)] if f == "head"),
-    )
+    repack_weights(bundle, None, Some(form), ranks)
 }
 
 /// Source view for row-parallel unpacking into f32 batches.
@@ -421,51 +452,16 @@ mod neon {
             dst[0] = e8m0;
             let s = if (1..=253).contains(&e8m0) {
                 let inv = vdupq_n_f32(f32::from_bits((254 - u32::from(e8m0)) << 23));
-                [
-                    vmulq_f32(v[0], inv),
-                    vmulq_f32(v[1], inv),
-                    vmulq_f32(v[2], inv),
-                    vmulq_f32(v[3], inv),
-                    vmulq_f32(v[4], inv),
-                    vmulq_f32(v[5], inv),
-                    vmulq_f32(v[6], inv),
-                    vmulq_f32(v[7], inv),
-                ]
+                v.map(|x| vmulq_f32(x, inv))
             } else if e8m0 == 0 {
-                let z = vdupq_n_f32(0.0);
-                [z; 8]
+                [vdupq_n_f32(0.0); 8]
             } else {
                 let st = vdupq_n_f32(f32::from_bits(u32::from(e8m0) << 23));
-                [
-                    vdivq_f32(v[0], st),
-                    vdivq_f32(v[1], st),
-                    vdivq_f32(v[2], st),
-                    vdivq_f32(v[3], st),
-                    vdivq_f32(v[4], st),
-                    vdivq_f32(v[5], st),
-                    vdivq_f32(v[6], st),
-                    vdivq_f32(v[7], st),
-                ]
+                v.map(|x| vdivq_f32(x, st))
             };
             let p = dst.as_mut_ptr().add(1);
-            store_16(
-                [
-                    encode_e4m3_x4(s[0]),
-                    encode_e4m3_x4(s[1]),
-                    encode_e4m3_x4(s[2]),
-                    encode_e4m3_x4(s[3]),
-                ],
-                p,
-            );
-            store_16(
-                [
-                    encode_e4m3_x4(s[4]),
-                    encode_e4m3_x4(s[5]),
-                    encode_e4m3_x4(s[6]),
-                    encode_e4m3_x4(s[7]),
-                ],
-                p.add(16),
-            );
+            store_16(std::array::from_fn(|i| encode_e4m3_x4(s[i])), p);
+            store_16(std::array::from_fn(|i| encode_e4m3_x4(s[i + 4])), p.add(16));
         }
     }
 
@@ -473,20 +469,14 @@ mod neon {
         // SAFETY: `raw` holds 32 little-endian u16 values.
         unsafe {
             let p = raw.as_ptr().cast::<u16>();
-            let h0 = vld1q_u16(p);
-            let h1 = vld1q_u16(p.add(8));
-            let h2 = vld1q_u16(p.add(16));
-            let h3 = vld1q_u16(p.add(24));
-            let v = [
-                vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h0))),
-                vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h0)),
-                vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h1))),
-                vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h1)),
-                vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h2))),
-                vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h2)),
-                vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h3))),
-                vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h3)),
-            ];
+            let h: [uint16x8_t; 4] = std::array::from_fn(|i| vld1q_u16(p.add(i * 8)));
+            let v = std::array::from_fn(|i| {
+                if i % 2 == 0 {
+                    vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h[i / 2])))
+                } else {
+                    vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h[i / 2]))
+                }
+            });
             pack_vecs(v, dst);
         }
     }
@@ -495,20 +485,15 @@ mod neon {
         // SAFETY: `raw` holds 32 little-endian u16 values.
         unsafe {
             let p = raw.as_ptr().cast::<u16>();
-            let h0 = vld1q_u16(p);
-            let h1 = vld1q_u16(p.add(8));
-            let h2 = vld1q_u16(p.add(16));
-            let h3 = vld1q_u16(p.add(24));
-            let v = [
-                widen_f16_x4(vget_low_u16(h0)),
-                widen_f16_x4(vget_high_u16(h0)),
-                widen_f16_x4(vget_low_u16(h1)),
-                widen_f16_x4(vget_high_u16(h1)),
-                widen_f16_x4(vget_low_u16(h2)),
-                widen_f16_x4(vget_high_u16(h2)),
-                widen_f16_x4(vget_low_u16(h3)),
-                widen_f16_x4(vget_high_u16(h3)),
-            ];
+            let h: [uint16x8_t; 4] = std::array::from_fn(|i| vld1q_u16(p.add(i * 8)));
+            let v = std::array::from_fn(|i| {
+                let half = if i % 2 == 0 {
+                    vget_low_u16(h[i / 2])
+                } else {
+                    vget_high_u16(h[i / 2])
+                };
+                widen_f16_x4(half)
+            });
             pack_vecs(v, dst);
         }
     }
@@ -517,16 +502,7 @@ mod neon {
         // SAFETY: `vals` holds 32 contiguous f32 values.
         unsafe {
             let p = vals.as_ptr();
-            let v = [
-                vld1q_f32(p),
-                vld1q_f32(p.add(4)),
-                vld1q_f32(p.add(8)),
-                vld1q_f32(p.add(12)),
-                vld1q_f32(p.add(16)),
-                vld1q_f32(p.add(20)),
-                vld1q_f32(p.add(24)),
-                vld1q_f32(p.add(28)),
-            ];
+            let v = std::array::from_fn(|i| vld1q_f32(p.add(i * 4)));
             pack_vecs(v, dst);
         }
     }

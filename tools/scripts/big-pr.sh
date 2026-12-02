@@ -3,7 +3,7 @@
 # Prints "big-pr <lines>" when the PR adds and deletes more than
 # BIG_PR_LINES lines in all, without the files that match
 # .github/generated-paths.txt. protected-label.sh reads the output.
-# pr-checks.yml runs this on main, so main's list applies.
+# ci-gate.yml runs this on main, so main's list applies.
 # The files API gives 0 lines for files past its diff size limit, so
 # the total comes from the PR and only generated files are subtracted.
 # Needs GH_TOKEN, PR, BIG_PR_LINES and GITHUB_REPOSITORY.

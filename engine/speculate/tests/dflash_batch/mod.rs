@@ -147,3 +147,23 @@ fn with_tp_batch<R>(
     follower.join().unwrap();
     out
 }
+
+/// Runs `prompts` on `batch`. Gives its steps and tokens.
+fn stepped(batch: &mut BatchDFlash<'_>, prompts: &[(&[u32], usize)]) -> (usize, Vec<Vec<u32>>) {
+    let rxs: Vec<_> = prompts
+        .iter()
+        .map(|&(p, max)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
+            rx
+        })
+        .collect();
+    let mut steps = 1;
+    while batch.step().unwrap() {
+        steps += 1;
+    }
+    let ids = rxs
+        .into_iter()
+        .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()));
+    (steps, ids.collect())
+}

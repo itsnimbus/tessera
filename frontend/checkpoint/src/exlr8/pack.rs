@@ -1,11 +1,12 @@
 //! Parallel packing helpers for exlr8 block and fp8-row matrices.
 
 use super::format::coded;
+use super::qheal::View;
 use crate::file::{Error, File};
 use crate::offer::narrow;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use tessera_engine::{E4M3, trellis};
+use tessera_engine::{E4M3, Reads, trellis};
 
 /// Lookup table for all 256 E4M3 byte values.
 pub(crate) fn e4m3_lut() -> &'static [f32; 256] {
@@ -67,7 +68,7 @@ pub(crate) fn pack_blocks(
 
 /// Rows `first..first + count` of an fp8-row matrix, as bf16.
 pub(crate) fn fp8_row_bf16(
-    f: &File,
+    f: View<'_>,
     name: &str,
     out_total: usize,
     inp: usize,
@@ -126,7 +127,7 @@ pub(crate) fn fp8_row_bf16(
 
 /// Packs a rotated trellis matrix in one allocation.
 pub(crate) fn pack_turned(
-    f: &File,
+    f: View<'_>,
     name: &str,
     out_total: usize,
     inp: usize,
@@ -172,13 +173,15 @@ pub(crate) fn pack_turned(
 }
 
 /// Opens a batch of local safetensors shards in parallel.
-pub(crate) fn open_local(dir: &Path, missing: &[&str]) -> Vec<(String, Arc<File>)> {
+pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(String, Arc<File>)> {
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(missing.len());
         for &file in missing {
             handles.push(scope.spawn(move || {
                 let path = dir.join(format!("{file}.safetensors"));
-                File::open(&path).ok().map(|f| (file.into(), Arc::new(f)))
+                File::open_with(&path, reads)
+                    .ok()
+                    .map(|f| (file.into(), Arc::new(f)))
             }));
         }
         let mut out = Vec::with_capacity(handles.len());
@@ -190,3 +193,14 @@ pub(crate) fn open_local(dir: &Path, missing: &[&str]) -> Vec<(String, Arc<File>
         out
     })
 }
+
+fn open_exlr8(
+    path: &std::path::Path,
+    manifest: Option<&str>,
+    reads: tessera_engine::Reads,
+) -> crate::Opened {
+    (!path.is_file() && super::is_release(path))
+        .then(|| Ok(Box::new(super::open_with(path, manifest, reads)?) as Box<dyn crate::Offer>))
+}
+
+crate::loader!(crate::SPECIFIC, open_exlr8);

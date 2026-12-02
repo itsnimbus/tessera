@@ -10,7 +10,7 @@ pub fn rank_plan(g: &Graph, recipe: &Recipe, ranks: u32, rank: u32) -> Plan {
     let mut g = trim(g, 0).unwrap();
     // A device with a compiler, so the kernel text fits.
     let mut device = Device::default().with(recipe);
-    device.platform = Platform::assumed(Limits::assumed());
+    device.platform = Platform::assumed(Limits::assumed()).into();
     if ranks > 1 {
         let parts = Parts::even(ranks as usize);
         let sharded = shard_aligned(&g, &parts, &recipe.pins.shares(&g));

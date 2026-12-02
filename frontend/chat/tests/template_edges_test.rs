@@ -275,3 +275,73 @@ fn glm53_multimodal_thinking() {
     assert_eq!(nat_ord, [0]);
     assert!(parser.starts_thinking(&nat_out));
 }
+
+#[test]
+fn ergo_response_template() {
+    let chat_src = concat!(
+        "{%- macro schema_of(parameters) -%}",
+        "{%- set schema = namespace(value={}) -%}",
+        "{%- if 'type' not in parameters -%}{%- set schema.value = {'type': 'object'} -%}",
+        "{%- if 'properties' not in parameters -%}{%- set schema.value = dict(schema.value, properties={}) -%}{%- endif -%}{%- endif -%}",
+        "{%- for key, value in parameters.items() -%}",
+        "{%- set schema.value = dict(schema.value, **{key: value}) -%}",
+        "{%- endfor -%}",
+        "{{- schema.value | tojson(ensure_ascii=false, separators=(',', ':'), sort_keys=false) -}}",
+        "{%- endmacro -%}",
+        "{%- if messages | selectattr('role', 'in', ['system', 'developer']) | list | length == 0 -%}System<ctrl0>default{%- if tools -%}{{- schema_of(tools[0].function.parameters) -}}{%- endif -%}<ctrl100>{%- endif -%}",
+        "{%- for m in messages -%}{{- '\n' ~ m.role ~ '<ctrl0>' ~ (m.content or '') ~ '<ctrl100>' -}}",
+        "{%- if m.role == 'assistant' and m.tool_calls -%}",
+        "{%- set ids = m.tool_calls | selectattr('id', 'defined') | map(attribute='id') | unique | list -%}",
+        "{%- for cid in ids -%}[{{ cid }}]{%- endfor -%}",
+        "{%- endif -%}{%- endfor -%}",
+        "{%- if add_generation_prompt -%}{{- '\nAssistant<ctrl0><ctrl1>' -}}{%- endif -%}",
+    );
+    let tmpl = Template::new(chat_src.into()).unwrap();
+    let tools = [json!({"type": "function", "function": {
+        "name": "ping",
+        "parameters": {"properties": {"x": {"type": "integer"}}}
+    }})];
+    let opts = RenderOptions {
+        tools: &tools,
+        ..Default::default()
+    };
+    let history = [
+        Message::text("user", "hi"),
+        Message {
+            role: "assistant".into(),
+            tool_calls: Some(vec![ToolCall {
+                id: Some("c1".into()),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "ping".into(),
+                    arguments: json!({"x": 1}),
+                },
+            }]),
+            ..Default::default()
+        },
+    ];
+    let rendered = tmpl.render_options(&history, &opts).unwrap();
+    assert!(rendered.contains(r#"{"type":"object","properties":{"x":{"type":"integer"}}}"#));
+    assert!(rendered.contains("[c1]"));
+
+    let cfg = r#"{"response_template":{"defaults":{"role":"assistant"},"start_anchor":"Assistant<ctrl0>","fields":{
+      "reasoning_content":{"open":"<ctrl1>","close":"<ctrl2>","content":"text"},
+      "tool_calls":{"open":"<ctrl3>","close":"<ctrl4>","repeats":true,"content":"json","transform":{"type":"function","function":"{content}"}},
+      "content":{"close":["<ctrl100>","<eos>"],"content":"text","repeats":true,"join":""}
+    }}}"#;
+    let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
+    assert!(parser.starts_thinking(&rendered));
+    let raw = "think<ctrl2>hello<ctrl3>{\"name\":\"ping\",\"arguments\":{\"x\":1}}<ctrl4><ctrl100>";
+    let parsed = parser.parse(raw, true, true);
+    assert_eq!(
+        (parsed.reasoning.as_str(), parsed.content.as_str()),
+        ("think", "hello")
+    );
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].function.name, "ping");
+    assert_eq!(parsed.tool_calls[0].function.arguments, json!({"x": 1}));
+    assert_eq!(
+        parser.call_prefix(Some("ping")).as_deref(),
+        Some(r#"<ctrl3>{"name": "ping", "arguments": "#)
+    );
+}

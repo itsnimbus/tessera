@@ -3,18 +3,18 @@
 use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
 use tessera_lower::{
-    Arg, Draft, Keeping, Kernel, KernelRef, Launch, Read, Shape, Step, T, Tree, ZoneKind, knob,
-    sites,
+    Arg, Draft, Keeping, Kernel, KernelRef, Launch, Read, Shape, Step, T, Tree, ZoneKind, sites,
 };
 use tessera_lower::{GUESS, small, source};
 
 /// Keys wider than this do not fit a thread's column.
 const WIDEST: usize = 128;
 
-/// Threads in a GPU group.
-const THREADS: usize = 128;
-
-knob!("delta", "threads", 32, 1024);
+tessera_lower::knob_table! {
+    kernel "delta";
+    // Threads in a GPU group.
+    threads = 128, knob 32..=1024;
+}
 
 /// Per row: decay, write the value, answer the query.
 #[kernel]
@@ -234,7 +234,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some(_) => tree.keeping(),
         None => Keeping::Stores,
     };
-    let threads = tree.knobs.get("delta", "threads").unwrap_or(THREADS);
+    let threads = Tune::of(&tree.knobs).threads();
     let kernel = Delta {
         site,
         zone,

@@ -3,9 +3,10 @@
 use crate::needs;
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Backend, Compute, Draft, Home, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T,
-    Term, Tree,
+    Arg, Backend, Compute, Draft, Home, Kernel, Knobs, Launch, Load, Needs, Ops, Shape, Source,
+    Step, T, Term, Tree,
 };
 
 const KERNEL: &str = include_str!("fused.cu");
@@ -18,6 +19,43 @@ const P64_SMEM: usize = 2 * 64 * 36 * 4;
 const P16_SMEM: usize = (16 + 32) * 36 * 4;
 const P16T_SMEM: usize = (16 + 64) * 36 * 4;
 const WIDE_SMEM: usize = 4 * WARPS * 128 * 4;
+
+tessera_lower::knob_table! {
+    kernel "stacked_fused_lanes" as LanesTune;
+    min_blocks, knob 1..=5, unset;
+}
+
+tessera_lower::knob_table! {
+    kernel "stacked_fused_wide" as WideTune;
+    min_blocks, knob 1..=6, unset;
+    max_k = 512, knob 64..=4096;
+}
+
+tessera_lower::knob_table! {
+    kernel "stacked_fused_mma" as MmaTune;
+    min_blocks, knob 1..=4, unset;
+    min_rows = 32, knob 1..=4096;
+}
+
+tessera_lower::knob_table! {
+    kernel "stacked_fused_mma_t" as MmaTTune;
+    min_blocks, knob 1..=4, unset;
+    min_rows = 32, knob 1..=4096;
+}
+
+tessera_lower::knob_table! {
+    kernel "stacked_fused_mma16" as Mma16Tune;
+    min_blocks, knob 1..=12, unset;
+    min_rows = 2, knob 1..=4096;
+    max_rows = 31, knob 1..=4096;
+}
+
+tessera_lower::knob_table! {
+    kernel "stacked_fused_mma16_t" as Mma16TTune;
+    min_blocks, knob 1..=8, unset;
+    min_rows = 2, knob 1..=4096;
+    max_rows = 31, knob 1..=4096;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -47,6 +85,7 @@ enum SfKind {
         self.k,
         self.wide,
         self.kind as u8,
+        self.min_blocks,
         self.x_form.name(),
         self.out_form.name(),
     )),
@@ -68,6 +107,7 @@ struct StackedFused {
     out_rstep: usize,
     wide: bool,
     kind: SfKind,
+    min_blocks: Option<u32>,
     form: &'static dyn Stored,
     x_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
@@ -110,15 +150,15 @@ fn sf_needs(k: &StackedFused) -> Needs {
 }
 
 fn sf_source(k: &StackedFused) -> Source {
-    let entry = match (k.kind, k.wide) {
-        (SfKind::Mma64, true) => "tessera_sf_mma_t",
-        (SfKind::Mma64, false) => "tessera_sf_mma",
-        (SfKind::Mma16, true) => "tessera_sf_mma16_t",
-        (SfKind::Mma16, false) => "tessera_sf_mma16",
-        (SfKind::Scalar, true) => "tessera_sf_wide",
-        (SfKind::Scalar, false) => "tessera_sf_lanes",
+    let (entry, def) = match (k.kind, k.wide) {
+        (SfKind::Mma64, true) => ("tessera_sf_mma_t", "SF_MMA_T_BLK"),
+        (SfKind::Mma64, false) => ("tessera_sf_mma", "SF_MMA_BLK"),
+        (SfKind::Mma16, true) => ("tessera_sf_mma16_t", "SF_MMA16_T_BLK"),
+        (SfKind::Mma16, false) => ("tessera_sf_mma16", "SF_MMA16_BLK"),
+        (SfKind::Scalar, true) => ("tessera_sf_wide", "SF_WIDE_BLK"),
+        (SfKind::Scalar, false) => ("tessera_sf_lanes", "SF_LANES_BLK"),
     };
-    Source::cuda(KERNEL, entry)
+    tessera_device::cuda_source_with(KERNEL, entry, k.min_blocks.map(|v| (def, v as usize)))
 }
 
 fn sf_load(k: &StackedFused, _: usize) -> Option<Load> {
@@ -423,6 +463,18 @@ fn peel_w(tree: &Tree, mut w: T) -> Option<(T, usize, usize, usize, bool, &'stat
     ))
 }
 
+fn sf_min_blocks(kind: SfKind, swapped: bool, knobs: &Knobs, target: Target) -> Option<u32> {
+    match (kind, swapped) {
+        (SfKind::Scalar, true) => WideTune::at(knobs, target).min_blocks(),
+        (SfKind::Scalar, false) => LanesTune::at(knobs, target).min_blocks(),
+        (SfKind::Mma64, true) => MmaTTune::at(knobs, target).min_blocks(),
+        (SfKind::Mma64, false) => MmaTune::at(knobs, target).min_blocks(),
+        (SfKind::Mma16, true) => Mma16TTune::at(knobs, target).min_blocks(),
+        (SfKind::Mma16, false) => Mma16Tune::at(knobs, target).min_blocks(),
+    }
+    .map(|v| v as u32)
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let root_node = tree.node(at);
     let out_form = root_node.form;
@@ -489,33 +541,53 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !counts.into_iter().all(fits_u32) {
         return None;
     }
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
     let mma_ok = tree.compute_at(mat) == Compute::Bf16 || x_form.name() == "bf16";
     let mma_u32 =
         n.checked_add(64).is_some_and(fits_u32) && k.checked_add(64).is_some_and(fits_u32);
     let align_mma = mma_ok
         && mma_u32
         && k.is_multiple_of(64)
-        && if swapped {
-            n.is_multiple_of(64)
+        && n.is_multiple_of(if swapped { 64 } else { 16 });
+    let (can_mma64, can_mma16) = if align_mma {
+        let (m64_min, m16_min, m16_max) = if swapped {
+            let (m, m16) = (
+                MmaTTune::at(&tree.knobs, target),
+                Mma16TTune::at(&tree.knobs, target),
+            );
+            (m.min_rows(), m16.min_rows(), m16.max_rows())
         } else {
-            n.is_multiple_of(16)
+            let (m, m16) = (
+                MmaTune::at(&tree.knobs, target),
+                Mma16Tune::at(&tree.knobs, target),
+            );
+            (m.min_rows(), m16.min_rows(), m16.max_rows())
         };
-    let can_mma64 =
-        rows >= 32 && align_mma && batches.saturating_mul(rows.div_ceil(64)) <= MAX_GRID_Y;
-    let can_mma16 = (2..32).contains(&rows)
-        && align_mma
-        && batches.saturating_mul(rows.div_ceil(16)) <= MAX_GRID_Y;
+        let g64 = batches.saturating_mul(rows.div_ceil(64)) <= MAX_GRID_Y;
+        let g16 = batches.saturating_mul(rows.div_ceil(16)) <= MAX_GRID_Y;
+        (
+            rows >= m64_min && g64,
+            rows >= m16_min && rows <= m16_max && g16,
+        )
+    } else {
+        (false, false)
+    };
     let scalar_ok = if swapped {
         n.is_multiple_of(BLOCK)
-            && k <= 512
+            && k <= WideTune::at(&tree.knobs, target).max_k()
             && batches.saturating_mul(rows.div_ceil(4)) <= MAX_GRID_Y
     } else {
         let bn_ok = batches
             .checked_mul(n)
             .and_then(|bn| bn.checked_add(WARPS - 1))
             .is_some_and(fits_u32);
-        let k_ok = k.checked_add(256).is_some_and(fits_u32);
-        k.is_multiple_of(8) && rows.div_ceil(8) <= MAX_GRID_Y && bn_ok && k_ok
+        k.is_multiple_of(8)
+            && rows.div_ceil(8) <= MAX_GRID_Y
+            && bn_ok
+            && k.checked_add(256).is_some_and(fits_u32)
     };
     if !scalar_ok && !can_mma64 && !can_mma16 {
         return None;
@@ -537,27 +609,26 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         out_rstep,
         wide: swapped,
         kind: SfKind::Scalar,
+        min_blocks: None,
         form,
         x_form,
         out_form,
     };
     let mut drafts = Vec::with_capacity(3);
-    if scalar_ok {
-        drafts.push(Draft::new(base, [x_src, leaf], len).choice(0));
-    }
-    if can_mma64 {
-        let m64 = StackedFused {
-            kind: SfKind::Mma64,
-            ..base
-        };
-        drafts.push(Draft::new(m64, [x_src, leaf], len).choice(1));
-    }
-    if can_mma16 {
-        let m16 = StackedFused {
-            kind: SfKind::Mma16,
-            ..base
-        };
-        drafts.push(Draft::new(m16, [x_src, leaf], len).choice(2));
+    for (ok, kind, ch) in [
+        (scalar_ok, SfKind::Scalar, 0),
+        (can_mma64, SfKind::Mma64, 1),
+        (can_mma16, SfKind::Mma16, 2),
+    ] {
+        if ok {
+            let min_blocks = sf_min_blocks(kind, swapped, &tree.knobs, target);
+            let k = StackedFused {
+                kind,
+                min_blocks,
+                ..base
+            };
+            drafts.push(Draft::new(k, [x_src, leaf], len).choice(ch));
+        }
     }
     Some(drafts)
 }

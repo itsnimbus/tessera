@@ -1,5 +1,6 @@
-use super::context::{compute_arch, sm_arch};
+use super::context::{compute_arch, sm_arch, with_pack_args};
 use super::{compile_ptx_with, nvrtc_version};
+use crate::cache::portable_key;
 
 #[test]
 fn normalizes_cuda_targets() {
@@ -37,4 +38,17 @@ fn compiles_ptx_offline() {
         .to_string();
     assert!(err.contains("bad_kernel.cu"), "{err}");
     assert!(err.contains("(2)"), "{err}");
+}
+
+#[test]
+fn portable_key_normalizes() {
+    let src = "extern \"C\" __global__ void k() {}\n";
+    let key = |t| with_pack_args(t, |arch, base| portable_key("cuda", arch, base, src));
+    let a = key("sm_121").unwrap();
+    let b = key("12.1").unwrap();
+    let c = key("compute_121a").unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+    assert_ne!(a, key("sm_89").unwrap());
+    assert!(key("sm_bad").is_err());
 }

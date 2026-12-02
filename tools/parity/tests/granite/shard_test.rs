@@ -17,8 +17,8 @@ fn routed_experts() {
     let g = shard(&small(), &Parts::even(2)).unwrap().graph;
     let placed = |p: Placement| g.weights.iter().filter(|w| w.ty.placement == p).count();
     // Per layer: q, k, v and both sets, then o.
-    assert_eq!(placed(Placement::Split { axis: 0 }), 10);
-    assert_eq!(placed(Placement::Split { axis: 1 }), 2);
+    assert_eq!(placed(Placement::split(0)), 10);
+    assert_eq!(placed(Placement::split(1)), 2);
     let sums = |n: &tessera_graph::Node| matches!(&n.op, tessera_graph::Op::Row(r) if r.0 == [Stage::AllReduce]);
     assert_eq!(g.nodes.iter().filter(|n| sums(n)).count(), 4);
     let routed = g
@@ -102,9 +102,9 @@ fn uneven_step_heads() {
     let g = &sharded.graph;
     let placed = |p: Placement| g.weights.iter().filter(|w| w.ty.placement == p).count();
     // Per layer: q, k, v and both sets, then o.
-    assert_eq!(placed(Placement::Split { axis: 0 }), 10);
-    assert_eq!(placed(Placement::Split { axis: 1 }), 2);
-    let heads = Placement::Split { axis: 2 };
+    assert_eq!(placed(Placement::split(0)), 10);
+    assert_eq!(placed(Placement::split(1)), 2);
+    let heads = Placement::split(2);
     assert!(g.kept.iter().all(|k| k.placement == heads));
 }
 

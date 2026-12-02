@@ -1,6 +1,6 @@
 //! `tesserax --cli-json`: commands, flags and words from usage text.
 
-use crate::task::ENTRIES;
+use crate::task::entries;
 use serde_json::{Map, Value, json};
 use tessera_serve::ranks::FLAGS as RANKS;
 use tessera_serve::start::flags;
@@ -72,7 +72,7 @@ pub fn json() -> Value {
     top.read(lines.next().unwrap_or_default());
     top.words = true;
     let mut groups: Map<String, Value> = Map::new();
-    for e in &ENTRIES {
+    for e in entries() {
         let mut command = Command::default();
         let usage = (e.usage)();
         command.read(&usage);

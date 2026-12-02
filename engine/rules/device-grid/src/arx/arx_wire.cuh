@@ -385,13 +385,21 @@ template <Wire W>
 TESSERA_FN void add_resid_16(const u8* mine, const u8* recv, u64 par, const float* resid,
                              bool r_al, u32 row_base, u32 col, u32 n, u32 me, u32 nr,
                              float4 s[4]) {
-    float4 a0, a1, a2, a3, r0, r1, r2, r3;
+    float4 a0, a1, a2, a3;
     sum_16<W>(mine, recv, par, row_base + col, n, me, nr, a0, a1, a2, a3);
-    load_f32x16(resid, col >> 4, r_al, r0, r1, r2, r3);
-    s[0] = prim::add4(a0, r0);
-    s[1] = prim::add4(a1, r1);
-    s[2] = prim::add4(a2, r2);
-    s[3] = prim::add4(a3, r3);
+    if (resid != nullptr) {
+        float4 r0, r1, r2, r3;
+        load_f32x16(resid, col >> 4, r_al, r0, r1, r2, r3);
+        s[0] = prim::add4(a0, r0);
+        s[1] = prim::add4(a1, r1);
+        s[2] = prim::add4(a2, r2);
+        s[3] = prim::add4(a3, r3);
+    } else {
+        s[0] = a0;
+        s[1] = a1;
+        s[2] = a2;
+        s[3] = a3;
+    }
 }
 
 // Norms 16 floats with `weight` and writes to `out`.

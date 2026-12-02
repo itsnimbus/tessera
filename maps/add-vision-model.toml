@@ -2,9 +2,9 @@
 [task.add-vision-model]
 steps = [
   { do = "register", with = "tessera_bundle::arch::arch!", like = "frontend/bundle/src/family/mla.rs" },
+  { do = "register", with = "tessera_bundle::vision!", like = "frontend/bundle/src/family/mla.rs" },
   { do = "define", with = "tessera_bundle::DecoderVision", like = "frontend/bundle/src/lib.rs" },
-  { do = "define", with = "tessera_bundle::VisionKind", like = "frontend/bundle/src/lib.rs" },
-  { do = "define", with = "tessera_tasks::vision::tower::VisionTower", like = "frontend/tasks/src/vision/tower.rs" },
+  { do = "register", with = "tessera_tasks::vision::tower::codec!", like = "frontend/tasks/src/vision/glm53.rs" },
   { do = "define", with = "tessera_tasks::vision::RgbImage", like = "frontend/tasks/src/vision/mod.rs" },
   { do = "define", with = "tessera_tasks::vision::tower::VisionTower", like = "frontend/serve/src/task/generate.rs" },
   { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_VISION_PATH = "<path>" }, args = ["--model", "<dir>", "serve", "--vision-path", "<path>"] },

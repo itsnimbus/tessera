@@ -108,7 +108,7 @@ fn check_head_mxfp8() {
     let g_wide = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(&target, true));
     let wide_bf16 = MockOffer(mock_slices(&g_wide, &r, Stored::BF16, Stored::BF16));
     let wide_pins = mtp_pins(&g_wide, &wide_bf16, &[&r]).unwrap();
-    assert_eq!(wide_pins.form(&head_path).name(), "mxfp8");
+    assert_eq!(wide_pins.form(&head_path).name(), "int4_g32");
     assert_eq!(wide_pins.form(&embed_path).name(), "bf16");
     assert_eq!(wide_pins.form(&router_path).name(), "bf16");
     let head_at = g_wide
@@ -137,9 +137,9 @@ fn check_head_mxfp8() {
     .unwrap();
     assert_eq!(
         got_head,
-        Some(("mxfp8", 32 * named("mxfp8").unwrap().bytes(512)))
+        Some(("int4_g32", 32 * named("int4_g32").unwrap().bytes(512)))
     );
-    target.stack.hidden = 1024;
+    target.stack.hidden = 256;
     let g_i4 = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(&target, true));
     let r_i4 = rules(layer, true, true);
     let i4_bf16 = MockOffer(mock_slices(&g_i4, &r_i4, Stored::BF16, Stored::BF16));

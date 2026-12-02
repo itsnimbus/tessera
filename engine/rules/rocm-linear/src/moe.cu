@@ -313,8 +313,32 @@ TESSERA_FN void rocm_pf_e4m3_body(rocm_pf_e4m3_smem& sm, const u32* row_ids, con
         CALL(trellis::BOOK_MCG, false, 0u);                                \
     }
 
+#define ROCM_MOE_THREADS 256
+#define ROCM_MOE_RED_THREADS 32
+#ifdef ROCM_MOE_WAVES
+#define ROCM_MOE_BOUNDS \
+    __launch_bounds__(ROCM_MOE_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_MOE_WAVES, 16)))
+#else
+#define ROCM_MOE_BOUNDS __launch_bounds__(ROCM_MOE_THREADS)
+#endif
+#ifdef ROCM_MOE_PREP_WAVES
+#define ROCM_MOE_PREP_BOUNDS                                                                 \
+    __launch_bounds__(ROCM_MOE_THREADS)                                                      \
+        __attribute__((amdgpu_waves_per_eu(ROCM_MOE_PREP_WAVES, 16)))
+#else
+#define ROCM_MOE_PREP_BOUNDS __launch_bounds__(ROCM_MOE_THREADS)
+#endif
+#ifdef ROCM_MOE_RED_WAVES
+#define ROCM_MOE_RED_BOUNDS                                                                  \
+    __launch_bounds__(ROCM_MOE_RED_THREADS)                                                  \
+        __attribute__((amdgpu_waves_per_eu(ROCM_MOE_RED_WAVES, 16)))
+#else
+#define ROCM_MOE_RED_BOUNDS __launch_bounds__(ROCM_MOE_RED_THREADS)
+#endif
+#define ROCM_MOE_AUX_BOUNDS __launch_bounds__(ROCM_MOE_THREADS)
+
 // Rotated PMCGX picked experts, uniform or mixed width.
-extern "C" __global__ __launch_bounds__(256) void rocm_pick_pmcgx_t(
+extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_pmcgx_t(
     const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
     const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32 first,
     u32 bits, u32, u32, u32 post, float cap, u32 ks) {
@@ -325,7 +349,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_pmcgx_t(
 }
 
 // Generic picked trellis experts for any width, book, rotation.
-extern "C" __global__ __launch_bounds__(256) void rocm_pick_gen(
+extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_gen(
     const float* x, const u8* w, const u32* ids, const float* su, const float* sv,
     const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32 first,
     u32 bits, u32 book, u32 turned, u32 post, float cap, u32 ks) {
@@ -338,7 +362,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_gen(
 }
 
 // Grouped rotated PMCGX decode across up to eight rows.
-extern "C" __global__ __launch_bounds__(256) void rocm_pick_grp_pmcgx_t(
+extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_grp_pmcgxt(
     const float* x, const u8* w, const u32* meta, const float* su, const float* sv,
     const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
     u32 bits, u32, u32, u32 post, float cap, u32 ks) {
@@ -349,7 +373,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_grp_pmcgx_t(
 }
 
 // Generic grouped decode sharing weights across up to eight rows.
-extern "C" __global__ __launch_bounds__(256) void rocm_pick_grp_gen(
+extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_grp_gen(
     const float* x, const u8* w, const u32* meta, const float* su, const float* sv,
     const float* extra, float* out, u32 rows, u32 n, u32 k, u32 count, u32 repeat, u32,
     u32 bits, u32 book, u32 turned, u32 post, float cap, u32 ks) {
@@ -362,7 +386,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_grp_gen(
 }
 
 // Reduces split-K picked partials and applies rotated epilogue.
-extern "C" __global__ __launch_bounds__(32) void rocm_pick_reduce(
+extern "C" __global__ ROCM_MOE_RED_BOUNDS void rocm_pick_reduce(
     const float* part, const u32* ids, const float* sv, const float* extra, float* out, u32 rows,
     u32 n, u32 count, u32 first, u32 ks, u32 turned, u32 post, float cap) {
     u32 ob = blockIdx.x, r = blockIdx.y, lane = threadIdx.x;
@@ -392,7 +416,7 @@ extern "C" __global__ __launch_bounds__(32) void rocm_pick_reduce(
 }
 
 // Groups routed rows by expert into work tiles.
-extern "C" __global__ __launch_bounds__(256) void rocm_pick_group(
+extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_pick_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
     __shared__ u32 tg_counts[ROCM_GROUP_BUCKETS];
     __shared__ u32 tg_cursor[ROCM_GROUP_BUCKETS];
@@ -434,7 +458,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_group(
 }
 
 // Pre-rotates active 16-row subtiles into packed WMMA f16 layout.
-extern "C" __global__ __launch_bounds__(256) void rocm_pick_prep(
+extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
     const float* x, const u32* meta, const float* su, u16* out, u32 rows, u32 k, u32 count,
     u32 repeat, u32 bm, u32 turned) {
     typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
@@ -477,7 +501,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_prep(
 }
 
 #define ROCM_PF_PMCGX_DEF(NAME, NT)                                                            \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                    \
+    extern "C" __global__ ROCM_MOE_BOUNDS void NAME(                                           \
         const u16* pre, const u8* w, const u32* meta, const float* sv, const float* extra,     \
         float* out, u32 rows, u32 n, u32 k, u32 count, u32 bits, u32, u32, u32 post,           \
         float cap) {                                                                           \
@@ -491,7 +515,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_pick_prep(
     }
 
 #define ROCM_PF_GEN_DEF(NAME, NT)                                                              \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                    \
+    extern "C" __global__ ROCM_MOE_BOUNDS void NAME(                                           \
         const u16* pre, const u8* w, const u32* meta, const float* sv, const float* extra,     \
         float* out, u32 rows, u32 n, u32 k, u32 count, u32 bits, u32 book, u32 turned,         \
         u32 post, float cap) {                                                                 \
@@ -515,7 +539,7 @@ ROCM_PF_GEN_DEF(rocm_pick_pf32_gen, 2u)
 ROCM_PF_GEN_DEF(rocm_pick_pf64_gen, 4u)
 ROCM_PF_GEN_DEF(rocm_pick_pf128_gen, 8u)
 // Decodes PMCGX trellis experts into tile-packed E4M3 weights.
-extern "C" __global__ __launch_bounds__(256) void rocm_decode_e4m3(
+extern "C" __global__ ROCM_MOE_AUX_BOUNDS void rocm_decode_e4m3(
     const u8* w, u8* dst, u32 n, u32 k, u32 count, u32 bits) {
     __shared__ rocm_dec_smem sm;
     u32 ob = blockIdx.x, e = blockIdx.y;
@@ -528,7 +552,7 @@ extern "C" __global__ __launch_bounds__(256) void rocm_decode_e4m3(
 }
 
 #define ROCM_PF_E4M3_DEF(NAME, NT)                                                             \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                    \
+    extern "C" __global__ ROCM_MOE_BOUNDS void NAME(                                           \
         const u16* pre, const u8* w_e4m3, const u32* meta, const float* sv, const float* extra,\
         float* out, u32 rows, u32 n, u32 k, u32 count, u32, u32, u32, u32 post, float cap) {   \
         __shared__ rocm_pf_e4m3_smem sm; __shared__ u32 row_ids[16u * NT];                     \
@@ -554,5 +578,11 @@ ROCM_PF_E4M3_DEF(rocm_pick_pf128_e4m3, 8u)
 #undef ROCM_PF_GEN_DEF
 #undef ROCM_DISPATCH_BOOK
 #undef ROCM_BY_WIDTH
+#undef ROCM_MOE_BOUNDS
+#undef ROCM_MOE_PREP_BOUNDS
+#undef ROCM_MOE_RED_BOUNDS
+#undef ROCM_MOE_AUX_BOUNDS
+#undef ROCM_MOE_THREADS
+#undef ROCM_MOE_RED_THREADS
 
 #endif

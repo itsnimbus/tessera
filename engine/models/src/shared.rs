@@ -638,6 +638,19 @@ impl ExpertSet for CodedExperts {
     }
 }
 
+/// Finishes a sparse candidate-scoring entry over `head`.
+pub(crate) fn sparse_pick(m: &Model, h: &Tensor, ids: &Tensor, head: &Embed, scale: f32) -> Graph {
+    let h = h.reshape(vec![Rows.into(), DimExpr::Const(1), Hidden.into()]);
+    let rows = m.embed(ids, head);
+    let logits = h.matmul_rows(&rows).reshape([Rows, Candidates]);
+    let logits = match scale == 1.0 {
+        true => logits,
+        false => logits.scale(scale),
+    };
+    let at = logits.top_k(1u64).reshape([Rows]);
+    m.finish([(Role::Tokens, &at), (Role::Logits, &logits)])
+}
+
 /// Injects residual `y` weighted by `weight` into `hyper`.
 pub(crate) fn hc_post(
     hyper: &Tensor,

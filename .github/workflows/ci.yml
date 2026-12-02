@@ -91,20 +91,16 @@ jobs:
           [ "$reuse" = false ] || BUILD=false
           printf 'build=%s\nreuse=%s\nmacos=%s\n' "$BUILD" "$reuse" "$macos" | tee -a "$GITHUB_OUTPUT"
 
-  lint:
-    # Code-shape rules and task maps (stickler lint), and formatting.
+  fmt:
+    # Formatting, unused dependencies and install-script smoke test.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
     # An orble runner for this org's branches. A fork's code runs on
     # a hosted runner instead.
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
-    # Labels new size limit breaches for review.
     permissions:
       contents: read
-      pull-requests: write
       actions: write
-    outputs:
-      review: ${{ steps.gate.outputs.review }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -121,28 +117,39 @@ jobs:
           tool: cargo-machete@0.9.2
       - run: cargo machete
       - run: tools/scripts/install-test.sh
-      # The report job renders this JSON into the PR comment.
-      # A new size limit breach on a PR needs a review, not a fix.
-      - id: gate
+      - if: failure() && github.event_name == 'merge_group'
+        uses: ./.github/actions/cancel-on-failure
+
+  stickler:
+    # Code-shape rules, task maps and prose style in one pass.
+    # Near-copy embeddings run in `similarity` on a hosted runner.
+    needs: changes
+    if: needs.changes.outputs.reuse != 'true'
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      # Lint reads the workspace through cargo metadata.
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - id: stickler
+        uses: kindlingai/tessera-stickler@v0.4.20
+        with:
+          exclude: simcheck
+          artifact-name: checks-stickler
+      # ci-gate.yml reads this artifact and applies size-review labels.
+      - if: always() && steps.stickler.outputs.review != ''
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/checks"
-          tools/scripts/lint-gate.sh "$RUNNER_TEMP/checks/lint.json" > "$RUNNER_TEMP/review"
-          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/review"
-      # Fork PRs get a read-only token. pr-gate.sh then fails success.
-      - if: steps.gate.outputs.review != ''
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          REVIEW: ${{ steps.gate.outputs.review }}
-        run: echo "$REVIEW" | tr ' ' '\n' | tools/scripts/protected-label.sh
-      - if: always()
+          REVIEW: ${{ steps.stickler.outputs.review }}
+        run: printf '%s\n' "$REVIEW" > "$RUNNER_TEMP/review.txt"
+      - if: always() && steps.stickler.outputs.review != ''
         uses: actions/upload-artifact@v4
         with:
-          name: checks-lint
-          path: ${{ runner.temp }}/checks/lint.json
+          name: stickler-review
+          path: ${{ runner.temp }}/review.txt
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
@@ -156,6 +163,9 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
+      - uses: kindlingai/tessera-stickler@v0.4.20
+        with:
+          include: none
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -169,11 +179,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features
       # Profiles and test groups live in .config/nextest.toml.
       - run: cargo nextest run --workspace --all-features --profile ci
-      # The report job renders failed and slow tests into the PR comment.
+      # ci-gate.yml renders failed and slow tests into the PR comment.
       - if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: >
           mkdir -p "$RUNNER_TEMP/checks" &&
-          tools/scripts/stickler.sh tests target/nextest/ci/junit.xml "$RUNNER_TEMP/checks/tests.json"
+          stickler tests target/nextest/ci/junit.xml "$RUNNER_TEMP/checks/tests.json"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -333,161 +343,18 @@ jobs:
     permissions:
       contents: read
       actions: write
-    env:
-      SIMCHECK: tools/scripts/stickler.sh simcheck
-      HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       # Full history, so new files count from the base branch.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.HEAD }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      # The model revision lives in stickler, so its version keys the cache.
-      - id: pin
-        run: echo "stickler=$(sed -n 's/^stickler\.version = "\(.*\)"$/\1/p' lint.toml)" >> "$GITHUB_OUTPUT"
-      - id: model
-        uses: actions/cache/restore@v4
+      - uses: kindlingai/tessera-stickler@v0.4.20
         with:
-          path: ${{ runner.temp }}/eg2-text
-          key: eg2-text-stickler-${{ steps.pin.outputs.stickler }}
-      - if: steps.model.outputs.cache-hit != 'true'
-        run: $SIMCHECK fetch "$RUNNER_TEMP/eg2-text"
-      - if: steps.model.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/eg2-text
-          key: eg2-text-stickler-${{ steps.pin.outputs.stickler }}
-      # Embeddings keyed by window text, in shard files. Each run saves
-      # a fresh copy.
-      - uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/simcheck
-          key: simcheck2-${{ github.run_id }}
-          restore-keys: simcheck2-
-      # On a pull request, new files that lean elsewhere get a note.
-      # Pull requests embed changed files and 300 other windows.
-      # Pushes to main only fill the cache, and never fail.
-      - run: >
-          mkdir -p "$RUNNER_TEMP/checks" &&
-          $SIMCHECK check "$RUNNER_TEMP/eg2-text" "$RUNNER_TEMP/simcheck" "$RUNNER_TEMP/checks/simcheck.json"
-          ${{ github.base_ref && format('origin/{0} --budget 300', github.base_ref) || '--warm --budget 2000' }}
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: checks-simcheck
-          path: ${{ runner.temp }}/checks/simcheck.json
-      - if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/simcheck
-          key: simcheck2-${{ github.run_id }}
-      # Each save is a new key. Older keys on this ref only take space
-      # and push other caches past the repository limit. A fork's token
-      # cannot delete caches.
-      - if: >
-          always() && (github.event_name == 'push' ||
-          github.event.pull_request.head.repo.full_name == github.repository)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEEP: simcheck2-${{ github.run_id }}
-        # Nothing goes unless this run's copy saved.
-        run: >
-          gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key simcheck2- --limit 100
-          --json id,key --jq "if any(.[]; .key == \"$KEEP\") then .[] | select(.key != \"$KEEP\") | .id else empty end" |
-          xargs -r -n1 gh cache delete --repo "$GITHUB_REPOSITORY"
+          include: simcheck
+          artifact-name: checks-simcheck
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
-
-  style:
-    # Comment and prose rules (stickler style) on a PR's added lines. The job
-    # fails on any hit, so `success` can need it. A push to main fills
-    # the spaCy cache, because a cache that a PR saves serves that PR alone.
-    if: github.event.pull_request.draft != true
-    # An orble runner for this org's branches. A fork's code runs on
-    # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
-    permissions:
-      contents: read
-      actions: write
-    env:
-      PULL: ${{ github.event_name == 'pull_request' }}
-      FILL: ${{ github.event_name == 'push' }}
-      BASE: ${{ github.event.pull_request.base.sha }}
-      HEAD: ${{ github.event.pull_request.head.sha }}
-      STYLE: tools/scripts/stickler.sh style
-    steps:
-      - if: env.PULL == 'true' || env.FILL == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.HEAD || github.sha }}
-          fetch-depth: ${{ env.PULL == 'true' && '0' || '1' }}
-      # The pipeline revision lives in stickler, so its version keys the cache.
-      - if: env.PULL == 'true' || env.FILL == 'true'
-        id: pin
-        run: echo "stickler=$(sed -n 's/^stickler\.version = "\(.*\)"$/\1/p' lint.toml)" >> "$GITHUB_OUTPUT"
-      - if: env.PULL == 'true' || env.FILL == 'true'
-        id: spacy
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/spacy
-          key: spacy-stickler-${{ steps.pin.outputs.stickler }}
-          lookup-only: ${{ env.FILL == 'true' }}
-      # A failed fill on main leaves the next push to try again.
-      - if: (env.PULL == 'true' || env.FILL == 'true') && steps.spacy.outputs.cache-hit != 'true'
-        id: fetch
-        continue-on-error: ${{ env.FILL == 'true' }}
-        run: $STYLE fetch "$RUNNER_TEMP/spacy"
-      - if: env.FILL == 'true' && steps.fetch.outcome == 'success'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/spacy
-          key: spacy-stickler-${{ steps.pin.outputs.stickler }}
-      - if: env.PULL == 'true'
-        run: >
-          mkdir -p "$RUNNER_TEMP/checks" &&
-          $STYLE diff "$RUNNER_TEMP/spacy" "$BASE" "$HEAD" "$RUNNER_TEMP/checks/style.json"
-      - if: always() && env.PULL == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: checks-style
-          path: ${{ runner.temp }}/checks/style.json
-      - if: failure() && github.event_name == 'merge_group'
-        uses: ./.github/actions/cancel-on-failure
-
-  report:
-    # One PR comment for lint, similarity, style and tests (stickler).
-    if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft != true
-    needs: [lint, linux, similarity, style]
-    # An orble runner for this org's branches. A fork's code runs on
-    # a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      HEAD: ${{ github.event.pull_request.head.sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.HEAD }}
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: checks-*
-          path: ${{ runner.temp }}/checks
-          merge-multiple: true
-      # Render the reports that exist. A job can fail before writing one.
-      - run: |
-          set -- "$RUNNER_TEMP"/checks/*.json
-          [ -e "$1" ] || exit 0
-          tools/scripts/stickler.sh render "$@" --markdown "$RUNNER_TEMP/checks.md" \
-            "https://github.com/${{ github.repository }}/blob/$HEAD"
-      # Fork PRs get a read-only token and cannot comment.
-      - continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: tools/scripts/pr-comment.sh "$RUNNER_TEMP/checks.md"
 
   platforms:
     # The platform table and every planned kernel against nvcc,
@@ -531,58 +398,3 @@ jobs:
       - run: cargo nextest run -p tessera-models --test kernels_test --profile ci --no-capture
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
-
-  success:
-    # The one check to require: every job above passed or was skipped
-    # by `changes`, and no human step is pending. Skipped on a draft.
-    if: always() && github.event.pull_request.draft != true
-    needs: [changes, commits, lint, linux, queue, features, grammar, macos, arm64, similarity, platforms, style]
-    # An orble runner, so success does not wait for one of the hosted
-    # runners that the build jobs fill. A fork's code runs on a hosted
-    # runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && 'orble-1' || 'ubuntu-slim' }}
-    steps:
-      - uses: actions/checkout@v4
-      # Skips come only from `changes`, so it must pass itself. A job
-      # left without a hosted runner counts as skipped, so a runner
-      # outage does not remove a merge queue entry. On main a newer push
-      # cancels the run, so a cancel there is not a failure.
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          CHANGES: ${{ needs.changes.result }}
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          echo "changes: $CHANGES, job results: $RESULTS"
-          for r in $RESULTS; do
-            case "$r" in
-            success | skipped) ;;
-            # A needed job left without a runner can show as abandoned.
-            cancelled | abandoned) cancelled=1 ;;
-            *) exit 1 ;;
-            esac
-          done
-          if [ -n "$cancelled" ] && [ "$EVENT" = push ]; then
-            echo "Jobs were cancelled on main, usually by a newer push."
-            exit 0
-          fi
-          [ "$CHANGES" = success ] || exit 1
-          [ -z "$cancelled" ] || tools/scripts/runner-missing.sh
-      # Title, body, protected files and fork settings: see pr-checks.yml.
-      - if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          REVIEW: ${{ needs.lint.outputs.review }}
-        run: tools/scripts/pr-gate.sh
-      - if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-        run: tools/scripts/pr-checks-ran.sh
-      # Shows the cause of a failed job here, as a cancelled merge group
-      # hides it.
-      - if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: tools/scripts/run-failures.sh

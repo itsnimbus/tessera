@@ -1,0 +1,15 @@
+{
+  "matches": [
+    "cuda sm_75*"
+  ],
+  "tile": null,
+  "fp16_tile": [
+    16,
+    8,
+    8
+  ],
+  "check": [
+    "sm_75"
+  ],
+  "note": "Turing tensor cores take f16 m16n8k8 with f32 sums. TF32 and bf16 need 8.0."
+}

@@ -1,15 +1,12 @@
 //! Fused residual add and RMS norm, per warp or block.
 
 use crate::WIDE;
-use crate::norm::lane_norm::norm_knobs;
 use crate::norm::lane_norm::{
     RowCfg, RowSpec, rms_plus_one, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
 };
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree, sites};
-
-norm_knobs!("add_rms_norm");
 
 /// Fused add + RMS norm over `rows` of `width`, one launch.
 #[derive(Clone, Copy, Debug, Kernel)]

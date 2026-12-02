@@ -8,7 +8,7 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segme
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Limits, Pins, Plan, Platform, lower};
+use tessera_lower::{Device, Knobs, Limits, Pins, Plan, Platform, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32};
@@ -609,5 +609,178 @@ fn sunk_dec_metal_edges() {
             got[3 * 128 + 1]
         );
         assert!(got[4 * 128].is_nan(), "h4 NaN sink kv={kv_heads}");
+    }
+}
+
+fn decode_spec(plan: &Plan) -> (usize, String) {
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == KERNEL)
+        .expect("missing sunk_dec_metal step");
+    (
+        step.kernel.sizes()[2],
+        step.kernel.source().entry().to_string(),
+    )
+}
+
+#[test]
+fn knobs_override_schedule() {
+    let c = case(Mask::Causal, 24, 8, 2, 64, true);
+    let g = trace_decode(c, 512);
+    let base_dev = Device::guess(&host())
+        .on(apple_m4_pro())
+        .pinned(Pins::all(BF16_FORM).kept(BF16_FORM));
+
+    // splits=1 disables split-K and bq32=1 selects q32 on m=1.
+    let mut k1 = Knobs::default();
+    k1.parse("sunk_dec_metal:splits=1").unwrap();
+    k1.parse("sunk_dec_metal:bq32=1").unwrap();
+    let mut d1 = base_dev.clone();
+    d1.knobs = k1;
+    let p1 = lower(&g, 0, &step_dims(&[(0, 320, 1)], 512), &d1).unwrap();
+    let n1 = plan_names(&p1);
+    assert!(n1.contains(&KERNEL));
+    assert!(!n1.contains(&REDUCE), "splits=1 must omit reduce: {n1:?}");
+    assert_eq!(decode_spec(&p1), (1, "sunk_dec_metal_q32".into()));
+
+    // splits=12 overrides auto cap and keeps reduce.
+    let mut k12 = Knobs::default();
+    k12.parse("sunk_dec_metal:splits=12").unwrap();
+    let mut d12 = base_dev.clone();
+    d12.knobs = k12;
+    let p12 = lower(&g, 0, &step_dims(&[(0, 512, 1)], 512), &d12).unwrap();
+    let n12 = plan_names(&p12);
+    assert!(n12.contains(&KERNEL));
+    assert!(n12.contains(&REDUCE));
+    assert_eq!(decode_spec(&p12).0, 12);
+
+    // target_groups=8 lowers auto splits to 1.
+    let mut ktg = Knobs::default();
+    ktg.parse("sunk_dec_metal:target_groups=8").unwrap();
+    let mut dtg = base_dev.clone();
+    dtg.knobs = ktg;
+    let ptg = lower(&g, 0, &step_dims(&[(0, 320, 1)], 512), &dtg).unwrap();
+    assert!(!plan_names(&ptg).contains(&REDUCE));
+
+    // min_keys=128 allows keys=128 to lower with sunk_dec_metal.
+    let mut kmk = Knobs::default();
+    kmk.parse("sunk_dec_metal:min_keys=128").unwrap();
+    let mut dmk = base_dev;
+    dmk.knobs = kmk;
+    let pmk = lower(&g, 0, &step_dims(&[(0, 128, 1)], 128), &dmk).unwrap();
+    assert!(plan_names(&pmk).contains(&KERNEL));
+}
+
+#[test]
+fn knobs_scoped_rows_chip() {
+    let c = case(Mask::Causal, 24, 8, 2, 64, true);
+    let g = trace_decode(c, 512);
+    let mut knobs = Knobs::default();
+    knobs
+        .parse("sunk_dec_metal:splits=12,rows=1,chip=apple9")
+        .unwrap();
+    knobs
+        .parse("sunk_dec_metal:bq32=1,rows=1,chip=apple9")
+        .unwrap();
+
+    let run_spec = |arch: &str, rows: u32| {
+        let mut p = apple_m4_pro();
+        p.arch = arch.into();
+        let mut dev = Device::guess(&host())
+            .on(p)
+            .pinned(Pins::all(BF16_FORM).kept(BF16_FORM));
+        dev.knobs = knobs.clone();
+        let plan = lower(&g, 0, &step_dims(&[(0, 512, rows)], 512), &dev).unwrap();
+        decode_spec(&plan)
+    };
+
+    // Matching (rows, chip) applies splits=12 and bq32=1.
+    assert_eq!(run_spec("apple9", 1), (12, "sunk_dec_metal_q32".into()));
+
+    // Non-matching chip falls back to defaults.
+    assert_eq!(run_spec("apple8", 1), (5, "sunk_dec_metal_q16".into()));
+
+    // Non-matching rows falls back to defaults.
+    assert_eq!(run_spec("apple9", 4), (5, "sunk_dec_metal_q16".into()));
+}
+
+#[test]
+fn knobs_tuned_parity() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+        return;
+    };
+    let plat = Device::guess(&settings).platform;
+    if plat.backend != "metal" || !plat.limits.msl_bfloat {
+        return;
+    }
+    let c = case(Mask::Causal, 12, 4, 2, 48, true);
+    let g = trace_decode(c, 448);
+    let mut draws = Noise(313);
+    let forms: &[&dyn tessera_lower::form::Load] = &[F32_FORM, BF16_FORM];
+    for &form in forms {
+        let raw_w = rand_f32(vec![c.win, 16], &mut draws);
+        let w_data = if form.name() == BF16_FORM.name() {
+            BF16_FORM.roundtrip(raw_w.floats().unwrap())
+        } else {
+            raw_w.floats().unwrap().to_vec()
+        };
+        let weights = vec![Tensor::f32(vec![c.win, 16], w_data)];
+        let base_dev = Device::guess(&settings).pinned(Pins::all(form).kept(form));
+        let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+
+        // Prefill to 132 keys so min_keys=128 runs at 133.
+        let mut step_run = |segs: &[(u32, u32, u32)], ctx: u64, specs: &[&str]| {
+            let mut dev = base_dev.clone();
+            for spec in specs {
+                dev.knobs.parse(spec).unwrap();
+            }
+            let inputs = make_inputs(c, segs, &mut draws);
+            let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
+            let plan = lower(&g, 0, &step_dims(segs, ctx), &dev).unwrap();
+            if let Some(active) = runner.as_mut() {
+                active.replan(&plan).unwrap();
+            } else {
+                let mut created = open(plan.clone(), &settings).unwrap();
+                created.load(0, weights[0].view()).unwrap();
+                runner = Some(created);
+            }
+            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+            let got = runner.as_mut().unwrap().run(&views).unwrap().remove(0);
+            let got_f = got.floats().unwrap();
+            let want_f = want[0].floats().unwrap();
+            assert_eq!(got_f.len(), want_f.len());
+            assert!(got_f.iter().all(|v| v.is_finite()), "non-finite {specs:?}");
+            assert!(want_f.iter().all(|v| v.is_finite()));
+            let cos = cosine_f32(got_f, want_f);
+            assert!(
+                cos > 0.999,
+                "{specs:?} {} ctx={ctx}: cos {cos}",
+                form.name()
+            );
+            plan
+        };
+
+        let _ = step_run(&[(0, 0, 64)], 64, &[]);
+        let _ = step_run(&[(0, 64, 68)], 132, &[]);
+
+        // min_keys=128 lowers odd-tail keys=133 with sunk_dec_metal.
+        let p_mk = step_run(&[(0, 132, 1)], 133, &["sunk_dec_metal:min_keys=128"]);
+        assert!(plan_names(&p_mk).contains(&KERNEL));
+
+        // Prefill to 388 keys for splits=12 and bq32=1 odd-tail tests.
+        let _ = step_run(&[(0, 133, 64)], 197, &[]);
+        let _ = step_run(&[(0, 197, 64)], 261, &[]);
+        let _ = step_run(&[(0, 261, 64)], 325, &[]);
+        let _ = step_run(&[(0, 325, 63)], 388, &[]);
+
+        // splits=12 on odd tail keys=389 exercises split-K reduction.
+        let p_s12 = step_run(&[(0, 388, 1)], 389, &["sunk_dec_metal:splits=12"]);
+        assert_eq!(decode_spec(&p_s12), (12, "sunk_dec_metal_q16".into()));
+        assert!(plan_names(&p_s12).contains(&REDUCE));
+
+        // bq32=1 on m=1 forces sunk_dec_metal_q32.
+        let p_q32 = step_run(&[(0, 389, 1)], 390, &["sunk_dec_metal:bq32=1"]);
+        assert_eq!(decode_spec(&p_q32).1, "sunk_dec_metal_q32");
     }
 }

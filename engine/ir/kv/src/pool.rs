@@ -170,6 +170,11 @@ impl Pool {
         live.filter(|r| !r.retained).map(|r| self.need(r)).sum()
     }
 
+    /// Whether `run` is currently retained rather than live.
+    pub fn is_retained(&self, run: RunId) -> bool {
+        self.run(run).is_ok_and(|r| r.retained)
+    }
+
     pub fn stats(&self) -> Stats {
         let mut stats = Stats {
             size: self.live.len() * self.page,
@@ -243,6 +248,19 @@ impl Pool {
         Ok(self.add(run))
     }
 
+    /// Whether `run`'s worst-case row limit can be raised to `worst`.
+    pub fn can_widen(&self, run: RunId, worst: usize) -> bool {
+        let Ok(at) = self.live_at(run) else {
+            return false;
+        };
+        let cur = self.run_at(at).worst;
+        if worst <= cur {
+            return true;
+        }
+        let extra = self.span(worst).saturating_sub(self.span(cur));
+        extra == 0 || self.fits(extra, 0).is_ok()
+    }
+
     /// Raises a live run's worst-case row limit when room allows.
     pub fn widen(&mut self, run: RunId, worst: usize) -> Result<(), Error> {
         let at = self.live_at(run)?;
@@ -255,6 +273,36 @@ impl Pool {
             self.fits(extra, 0)?;
         }
         self.run_mut(at).worst = worst;
+        debug_assert!(self.consistent());
+        Ok(())
+    }
+
+    /// Atomically raises each live run's worst-case row limit.
+    pub fn widen_all(&mut self, asks: &[(RunId, usize)]) -> Result<(), Error> {
+        let mut updates: Vec<(usize, usize)> = Vec::with_capacity(asks.len());
+        for &(run, worst) in asks {
+            let at = self.live_at(run)?;
+            if let Some((_, best)) = updates.iter_mut().find(|(i, _)| *i == at) {
+                *best = (*best).max(worst);
+            } else {
+                updates.push((at, worst));
+            }
+        }
+        let mut extra = 0usize;
+        for &(at, worst) in &updates {
+            let cur = self.run_at(at).worst;
+            if worst > cur {
+                extra += self.span(worst).saturating_sub(self.span(cur));
+            }
+        }
+        if extra > 0 {
+            self.fits(extra, 0)?;
+        }
+        for (at, worst) in updates {
+            if worst > self.run_at(at).worst {
+                self.run_mut(at).worst = worst;
+            }
+        }
         debug_assert!(self.consistent());
         Ok(())
     }

@@ -39,7 +39,7 @@ impl Default for Name {
     }
 }
 
-descriptor!(Properties, 3,
+descriptor!(Properties, 0x0002_0006,
     device_type: u32, vendor: u32, device_id: u32, flags: u32,
     subdevice: u32, clock: u32, max_alloc: u64, contexts: u32,
     priority: u32, threads_per_eu: u32, simd: u32, eus: u32,
@@ -54,11 +54,28 @@ descriptor!(Memory, 7, flags: u32, clock: u32, bus: u32, bytes: u64, name: Name)
 descriptor!(Driver, 1, uuid: [u8; 16], version: u32);
 descriptor!(ContextDesc, 0xd, flags: u32);
 descriptor!(QueueDesc, 0xe, ordinal: u32, index: u32, flags: u32, mode: u32, priority: u32);
+descriptor!(ListDesc, 0xf, ordinal: u32, flags: u32);
 descriptor!(AllocDesc, 0x15, flags: u32, ordinal: u32);
+descriptor!(HostDesc, 0x16, flags: u32);
 descriptor!(ModuleDesc, 0x1b, format: u32, len: usize, image: *const u8,
     build_flags: *const c_char, constants: *const c_void,
 );
 descriptor!(KernelDesc, 0x1d, flags: u32, name: *const c_char);
+descriptor!(KernelProps, 0x1e, args: u32, req_group: [u32; 3],
+    req_subgroups: u32, req_subgroup: u32, max_subgroup: u32,
+    max_subgroups: u32, local_bytes: u32, private_bytes: u32,
+    spill_bytes: u32, uuid: [u8; 32],
+);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct IpcMemHandle(pub [u8; 64]);
+
+impl Default for IpcMemHandle {
+    fn default() -> Self {
+        Self([0; 64])
+    }
+}
 
 type ResultCode = u32;
 type Destroy = unsafe extern "C" fn(Handle) -> ResultCode;
@@ -77,10 +94,20 @@ tessera_dl::library! {
         pub context_create: unsafe extern "C" fn(Handle, *const ContextDesc, *mut Handle) -> ResultCode = "zeContextCreate",
         pub context_destroy: Destroy = "zeContextDestroy",
         pub list_create: unsafe extern "C" fn(Handle, Handle, *const QueueDesc, *mut Handle) -> ResultCode = "zeCommandListCreateImmediate",
+        pub list_regular: unsafe extern "C" fn(Handle, Handle, *const ListDesc, *mut Handle) -> ResultCode = "zeCommandListCreate",
+        pub list_close: unsafe extern "C" fn(Handle) -> ResultCode = "zeCommandListClose",
         pub list_destroy: Destroy = "zeCommandListDestroy",
+        pub append_lists: unsafe extern "C" fn(Handle, u32, *const Handle, Handle, u32, WaitList) -> ResultCode = "zeCommandListImmediateAppendCommandListsExp",
+        pub barrier: unsafe extern "C" fn(Handle, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendBarrier",
+        pub write_stamp: unsafe extern "C" fn(Handle, *mut u64, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendWriteGlobalTimestamp",
         pub wait: unsafe extern "C" fn(Handle, u64) -> ResultCode = "zeCommandListHostSynchronize",
         pub alloc: unsafe extern "C" fn(Handle, *const AllocDesc, usize, usize, Handle, *mut *mut c_void) -> ResultCode = "zeMemAllocDevice",
+        pub alloc_host: unsafe extern "C" fn(Handle, *const HostDesc, usize, usize, *mut *mut c_void) -> ResultCode = "zeMemAllocHost",
         pub free: unsafe extern "C" fn(Handle, *mut c_void) -> ResultCode = "zeMemFree",
+        pub ipc_get: unsafe extern "C" fn(Handle, *const c_void, *mut IpcMemHandle) -> ResultCode = "zeMemGetIpcHandle",
+        pub ipc_put: unsafe extern "C" fn(Handle, IpcMemHandle) -> ResultCode = "zeMemPutIpcHandle",
+        pub ipc_open: unsafe extern "C" fn(Handle, Handle, IpcMemHandle, u32, *mut *mut c_void) -> ResultCode = "zeMemOpenIpcHandle",
+        pub ipc_close: unsafe extern "C" fn(Handle, *const c_void) -> ResultCode = "zeMemCloseIpcHandle",
         pub copy: unsafe extern "C" fn(Handle, *mut c_void, *const c_void, usize, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendMemoryCopy",
         pub fill: unsafe extern "C" fn(Handle, *mut c_void, *const c_void, usize, usize, Handle, u32, WaitList) -> ResultCode = "zeCommandListAppendMemoryFill",
         pub module_create: unsafe extern "C" fn(Handle, Handle, *const ModuleDesc, *mut Handle, *mut Handle) -> ResultCode = "zeModuleCreate",
@@ -88,6 +115,8 @@ tessera_dl::library! {
         pub log_string: unsafe extern "C" fn(Handle, *mut usize, *mut c_char) -> ResultCode = "zeModuleBuildLogGetString",
         pub log_destroy: Destroy = "zeModuleBuildLogDestroy",
         pub kernel_create: unsafe extern "C" fn(Handle, *const KernelDesc, *mut Handle) -> ResultCode = "zeKernelCreate",
+        pub kernel_props: unsafe extern "C" fn(Handle, *mut KernelProps) -> ResultCode = "zeKernelGetProperties",
+        pub indirect_access: unsafe extern "C" fn(Handle, u32) -> ResultCode = "zeKernelSetIndirectAccess",
         pub kernel_destroy: Destroy = "zeKernelDestroy",
         pub group_size: unsafe extern "C" fn(Handle, u32, u32, u32) -> ResultCode = "zeKernelSetGroupSize",
         pub argument: unsafe extern "C" fn(Handle, u32, usize, *const c_void) -> ResultCode = "zeKernelSetArgumentValue",
@@ -151,4 +180,279 @@ impl Drop for Owned {
     fn drop(&mut self) {
         unsafe { (self.destroy)(self.raw) };
     }
+}
+
+#[cfg(target_os = "linux")]
+mod ipc {
+    use super::{Api, Handle, IpcMemHandle, Owned, check};
+    use crate::Error;
+    use crate::device::IpcHandle;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    const MAGIC: [u8; 4] = [b'T', b'Z', b'E', 1];
+    static SEQ: AtomicU32 = AtomicU32::new(1);
+
+    pub(in crate::intel) struct Export {
+        pub ptr: u64,
+        raw: IpcMemHandle,
+        wake_wr: i32,
+        thread: Option<JoinHandle<()>>,
+        api: &'static Api,
+        context: Arc<Owned>,
+    }
+
+    impl Drop for Export {
+        fn drop(&mut self) {
+            let byte = 1u8;
+            unsafe {
+                libc::write(self.wake_wr, (&byte as *const u8).cast(), 1);
+                libc::close(self.wake_wr);
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            unsafe { (self.api.ipc_put)(self.context.raw(), self.raw) };
+        }
+    }
+
+    fn socket_addr(pid: u32, seq: u32) -> (libc::sockaddr_un, libc::socklen_t) {
+        let name = format!("tessera-ze-{pid}-{seq}");
+        let bytes = name.as_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        addr.sun_path[0] = 0;
+        for (dst, &src) in addr.sun_path[1..].iter_mut().zip(bytes) {
+            *dst = src as libc::c_char;
+        }
+        let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + bytes.len())
+            as libc::socklen_t;
+        (addr, len)
+    }
+
+    fn os_err(what: &str) -> Error {
+        Error::Intel(format!("{what}: {}", std::io::Error::last_os_error()))
+    }
+
+    fn send_handle(conn: i32, raw: &[u8; 64], fd: i32) {
+        let mut iov = libc::iovec {
+            iov_base: raw.as_ptr() as *mut c_void,
+            iov_len: raw.len(),
+        };
+        let mut cbuf = [0u8; 64];
+        let mut msg: libc::msghdr = unsafe { zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<i32>() as u32) as usize };
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<i32>() as u32) as usize;
+            std::ptr::copy_nonoverlapping(
+                fd.to_ne_bytes().as_ptr(),
+                libc::CMSG_DATA(cmsg),
+                size_of::<i32>(),
+            );
+            libc::sendmsg(conn, &msg, libc::MSG_NOSIGNAL);
+        }
+    }
+
+    fn serve(listen_fd: i32, wake_rd: i32, raw: [u8; 64], fd: i32) {
+        let mut fds = [
+            libc::pollfd {
+                fd: listen_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if fds[1].revents != 0 {
+                break;
+            }
+            if fds[0].revents & libc::POLLIN != 0 {
+                let conn =
+                    unsafe { libc::accept4(listen_fd, null_mut(), null_mut(), libc::SOCK_CLOEXEC) };
+                if conn >= 0 {
+                    send_handle(conn, &raw, fd);
+                    unsafe { libc::close(conn) };
+                }
+            }
+        }
+        unsafe {
+            libc::close(listen_fd);
+            libc::close(wake_rd);
+        }
+    }
+
+    pub(in crate::intel) fn export(
+        api: &'static Api,
+        context: &Arc<Owned>,
+        ptr: u64,
+    ) -> Result<(IpcHandle, Export), Error> {
+        let mut raw = IpcMemHandle::default();
+        check(
+            unsafe { (api.ipc_get)(context.raw(), ptr as *const c_void, &mut raw) },
+            "zeMemGetIpcHandle",
+        )?;
+        let fd = i32::from_ne_bytes(raw.0[0..4].try_into().expect("4 bytes"));
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let listen_fd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if listen_fd < 0 {
+            unsafe { (api.ipc_put)(context.raw(), raw) };
+            return Err(os_err("socket"));
+        }
+        let (addr, len) = socket_addr(pid, seq);
+        let bound = unsafe {
+            libc::bind(listen_fd, (&addr as *const libc::sockaddr_un).cast(), len) == 0
+                && libc::listen(listen_fd, 16) == 0
+        };
+        if !bound {
+            let err = os_err("bind/listen");
+            unsafe {
+                libc::close(listen_fd);
+                (api.ipc_put)(context.raw(), raw);
+            }
+            return Err(err);
+        }
+        let mut pipes = [-1i32; 2];
+        if unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            let err = os_err("pipe2");
+            unsafe {
+                libc::close(listen_fd);
+                (api.ipc_put)(context.raw(), raw);
+            }
+            return Err(err);
+        }
+        let raw_copy = raw.0;
+        let wake_rd = pipes[0];
+        let wake_wr = pipes[1];
+        let thread = thread::spawn(move || serve(listen_fd, wake_rd, raw_copy, fd));
+        let mut out = [0u8; 64];
+        out[0..4].copy_from_slice(&MAGIC);
+        out[4..8].copy_from_slice(&pid.to_le_bytes());
+        out[8..12].copy_from_slice(&seq.to_le_bytes());
+        Ok((
+            IpcHandle(out),
+            Export {
+                ptr,
+                raw,
+                wake_wr,
+                thread: Some(thread),
+                api,
+                context: context.clone(),
+            },
+        ))
+    }
+
+    pub(in crate::intel) fn open(
+        api: &Api,
+        context: Handle,
+        device: Handle,
+        handle: IpcHandle,
+    ) -> Result<u64, Error> {
+        if handle.0[0..4] != MAGIC {
+            return Err(Error::Intel("invalid Intel IPC handle".into()));
+        }
+        let pid = u32::from_le_bytes(handle.0[4..8].try_into().expect("4 bytes"));
+        let seq = u32::from_le_bytes(handle.0[8..12].try_into().expect("4 bytes"));
+        let sock =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if sock < 0 {
+            return Err(os_err("socket"));
+        }
+        let (addr, len) = socket_addr(pid, seq);
+        if unsafe { libc::connect(sock, (&addr as *const libc::sockaddr_un).cast(), len) } != 0 {
+            let err = os_err("connect");
+            unsafe { libc::close(sock) };
+            return Err(err);
+        }
+        let mut raw = [0u8; 64];
+        let mut iov = libc::iovec {
+            iov_base: raw.as_mut_ptr().cast(),
+            iov_len: raw.len(),
+        };
+        let mut cbuf = [0u8; 64];
+        let mut msg: libc::msghdr = unsafe { zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = cbuf.len();
+        let got = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        unsafe { libc::close(sock) };
+        if got != 64 {
+            return Err(Error::Intel(format!("short IPC recvmsg: {got}")));
+        }
+        let pfd = unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null()
+                || (*cmsg).cmsg_level != libc::SOL_SOCKET
+                || (*cmsg).cmsg_type != libc::SCM_RIGHTS
+            {
+                return Err(Error::Intel("IPC handle lacked DMA-BUF fd".into()));
+            }
+            let mut fd = -1i32;
+            std::ptr::copy_nonoverlapping(
+                libc::CMSG_DATA(cmsg),
+                (&mut fd as *mut i32).cast(),
+                size_of::<i32>(),
+            );
+            fd
+        };
+        raw[0..4].copy_from_slice(&pfd.to_ne_bytes());
+        let mut ptr = null_mut();
+        let opened = check(
+            unsafe { (api.ipc_open)(context, device, IpcMemHandle(raw), 0, &mut ptr) },
+            "zeMemOpenIpcHandle",
+        );
+        unsafe { libc::close(pfd) };
+        opened?;
+        Ok(ptr as u64)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use ipc::{Export, export as ipc_export, open as ipc_open};
+
+#[cfg(not(target_os = "linux"))]
+pub(super) struct Export {
+    pub ptr: u64,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn ipc_export(
+    _api: &'static Api,
+    _context: &std::sync::Arc<Owned>,
+    _ptr: u64,
+) -> Result<(crate::device::IpcHandle, Export), Error> {
+    Err(Error::Intel("Intel IPC requires Linux".into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn ipc_open(
+    _api: &Api,
+    _context: Handle,
+    _device: Handle,
+    _handle: crate::device::IpcHandle,
+) -> Result<u64, Error> {
+    Err(Error::Intel("Intel IPC requires Linux".into()))
 }

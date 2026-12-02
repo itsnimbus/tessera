@@ -516,3 +516,79 @@ fn qwen3_vl_release() {
     check_fp8_lut(&dir);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn group_profiles() {
+    let dir = tessera_testkit::scratch(&format!("{}-profiles", std::process::id()));
+    let asr = dir.join("asr");
+    let am = [
+        ("format", "exlr8-v2"),
+        ("model_profile", "qwen3_asr"),
+        (
+            "hf_names",
+            r#"{"embed_tokens":"thinker.model.embed_tokens","norm.weight":"thinker.model.norm.weight"}"#,
+        ),
+    ];
+    write_meta(
+        &asr.join("exlr8-vocab.safetensors"),
+        &am,
+        &[("norm.weight", "F32", vec![4], floats(&[1.0; 4]))],
+    );
+    write_meta(
+        &asr.join("exlr8-dense-audio-000.safetensors"),
+        &am[..2],
+        &[("q.bias", "F32", vec![4], floats(&[0.5; 4]))],
+    );
+    write_meta(
+        &asr.join("exlr8-dense-text-000.safetensors"),
+        &am[..2],
+        &[("ln.weight", "F32", vec![4], floats(&[2.0; 4]))],
+    );
+    let r = Release::open(&asr);
+    assert_eq!(r.floats("thinker.model.norm.weight").unwrap(), [1.0; 4]);
+    assert_eq!(
+        r.floats("thinker.audio_tower.layers.0.q.bias").unwrap(),
+        [0.5; 4]
+    );
+    assert_eq!(
+        r.floats("thinker.model.layers.0.ln.weight").unwrap(),
+        [2.0; 4]
+    );
+    let parse = dir.join("parse");
+    let pm = [
+        ("format", "exlr8-v2"),
+        ("model_profile", "nemotron_parse"),
+        ("hf_names", r#"{"embed_tokens":"decoder.embed_tokens"}"#),
+    ];
+    let vals: Vec<f32> = (0..8).map(|i| i as f32 + 0.25).collect();
+    write_meta(
+        &parse.join("exlr8-vocab.safetensors"),
+        &pm,
+        &[("embed_tokens.weight", "F32", vec![2, 4], floats(&vals))],
+    );
+    write_meta(
+        &parse.join("exlr8-dense-global-000.safetensors"),
+        &pm[..2],
+        &[
+            ("h.record", "I64", vec![8], record(7, 2, 4, 0)),
+            ("h.fp32", "F32", vec![2, 4], floats(&vals)),
+        ],
+    );
+    write_meta(
+        &parse.join("exlr8-dense-vision-000.safetensors"),
+        &pm[..2],
+        &[("n.weight", "F32", vec![4], floats(&[3.0; 4]))],
+    );
+    let p = Release::open(&parse);
+    assert_eq!(
+        p.floats("encoder.model_encoder.radio_model.model.blocks.0.n.weight")
+            .unwrap(),
+        [3.0; 4]
+    );
+    assert_eq!(Offer::packed(&p, "h.weight").unwrap(), floats(&vals));
+    assert_eq!(
+        Offer::packed_rows(&p, "h.weight", (1, 1)).unwrap(),
+        floats(&vals[4..])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

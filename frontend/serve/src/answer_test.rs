@@ -708,3 +708,60 @@ fn lookahead_closer_usage() {
     check_think_cases();
     check_lookahead_tools();
 }
+
+#[test]
+fn chat_logprobs_content() {
+    use tessera_tasks::api::{Finish, Step, StepLogprob, TopLogprob};
+    let cfg = json!({"response_template": {"fields": {}}}).to_string();
+    let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
+    let entry = |tok: &str, lp: f32| StepLogprob {
+        token: tok.into(),
+        bytes: tok.as_bytes().to_vec(),
+        logprob: lp,
+        top_logprobs: vec![
+            TopLogprob {
+                token: tok.into(),
+                bytes: tok.as_bytes().to_vec(),
+                logprob: lp,
+            },
+            TopLogprob {
+                token: "x".into(),
+                bytes: vec![b'x'],
+                logprob: -1.5,
+            },
+        ],
+    };
+    let slot = steps_slot(
+        vec![
+            Step::Logprob(entry("hi", -0.2)),
+            Step::Token {
+                id: 1,
+                text: "hi".into(),
+            },
+            Step::Done {
+                text: String::new(),
+                finish: Finish::Stop,
+                tokens: 1,
+                cached: 0,
+            },
+        ],
+        parser,
+    );
+    let req = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "logprobs": true,
+        "top_logprobs": 2,
+    });
+    let (status, got) = json(&slot, "/v1/chat/completions", Some(req.clone()));
+    assert_eq!(status, 200);
+    let content = got["choices"][0]["logprobs"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["token"], "hi");
+    assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
+
+    let mut stream_req = req;
+    stream_req["stream"] = json!(true);
+    let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(stream_req));
+    assert_eq!(s_status, 200);
+    assert!(sse.contains("top_logprobs"));
+}

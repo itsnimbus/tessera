@@ -2,11 +2,14 @@
 
 mod deepseek;
 mod eg2;
+mod ergo;
+mod ernie55;
 mod gemma4;
 mod glm53;
 mod granite;
 mod hy4;
 mod inkling2;
+mod kimi_k31;
 mod nanogpt;
 mod qwen2;
 mod qwen3;

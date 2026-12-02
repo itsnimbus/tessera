@@ -80,8 +80,8 @@ fn constants_fold() {
 fn metal_tile_direct() {
     assert!(crate::tile::METAL.contains("#define TILE_DIRECT 1"));
     assert!(crate::tile::METAL.contains("#define TILE_SCALE("));
-    assert!(!crate::tile::cuda().contains("TILE_DIRECT"));
-    assert!(!crate::tile::hip().contains("TILE_DIRECT"));
+    assert!(!crate::tile::cuda(crate::TILE_LANES).contains("TILE_DIRECT"));
+    assert!(!crate::tile::hip(crate::TILE_LANES).contains("TILE_DIRECT"));
 }
 
 /// Shadowing in a nested block and in the same block.

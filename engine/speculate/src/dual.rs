@@ -519,10 +519,6 @@ impl DualState {
             let probe_mtp = self.selector.should_probe_mtp();
             let live_dev = match live {
                 Some((TapsBuf::Device { slot, addr, .. }, commit)) if self.d_pending.is_empty() => {
-                    if probe_mtp {
-                        let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w)?;
-                        self.m_taps.extend_from_slice(&mt);
-                    }
                     Some((slot, addr, commit))
                 }
                 Some((taps, commit)) => {
@@ -534,11 +530,6 @@ impl DualState {
                 }
                 None => None,
             };
-            if probe_mtp {
-                let (ms, toks, taps) = self.take_mtp(step.start);
-                self.last_mtp_d1 = flush_mtp(target, mtp, step.slot, ms, &toks, &taps, step.chunk)?;
-                mtp_valid = Some(ms as usize + toks.len());
-            }
             let (mut drafts, lp) = match live_dev {
                 Some((slot, addr, commit)) => {
                     let wants = dflash.draft_wants();
@@ -557,14 +548,18 @@ impl DualState {
                         wants,
                     )?;
                     self.d_ctx_pos = d_start;
-                    if !probe_mtp {
-                        let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w)?;
-                        self.m_taps.extend_from_slice(&mt);
-                    }
+                    let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w)?;
+                    self.m_taps.extend_from_slice(&mt);
                     dflash.read_draft(&out)?
                 }
                 None => self.step_dflash(dflash, step.slot, step.anchor, d_start)?,
             };
+            if probe_mtp {
+                let (ms, toks, taps) = self.take_mtp(step.start);
+                self.last_mtp_d1 =
+                    flush_mtp(target, mtp, step.slot, ms, &toks, &taps, step.chunk, true)?;
+                mtp_valid = Some(ms as usize + toks.len());
+            }
             let k = self.selector.dflash.choose(
                 lp.as_deref(),
                 drafts.len().min(step.room),
@@ -626,6 +621,7 @@ impl DualState {
                 &toks[..split],
                 &taps[..split * m_w],
                 step.chunk,
+                false,
             )?;
         }
         let tail_taps = TapsBuf::Host(taps[split * m_w..].to_vec());
@@ -720,10 +716,13 @@ impl<'a> DualSpeculate<'a> {
             return Err(Error::Rows);
         }
         let width = target.draft_taps()?;
+        if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
+            return Err(Error::Stateful);
+        }
         if width != dflash.tap_width() + mtp.hidden() {
             return Err(Error::Rows);
         }
-        let d_len = SpecLen::fixed(dflash.block() - 1).with_cost(CostModel::dual_dflash());
+        let d_len = SpecLen::fixed(dflash.draft_k()).with_cost(CostModel::dual_dflash());
         let m_len = SpecLen::fixed(depth)
             .with_cost(CostModel::dual_mtp())
             .with_mtp_seeds();

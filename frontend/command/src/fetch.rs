@@ -35,3 +35,5 @@ impl Run<Source> for Fetch {
         Err(Stop::Usage.into())
     }
 }
+
+crate::task::register!(Fetch, crate::task::OnSource, "", false);

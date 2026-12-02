@@ -413,22 +413,21 @@ impl<'a> Printer<'a> {
                 }
             }
             Stmt::Shared { name, ty, len } => {
-                self.bind(name, Kind::Array(*ty));
-                let (name, ty) = (self.c_name(name), self.ty_name(*ty));
+                let name = self.declare(name, Kind::Array(*ty));
+                let ty = self.ty_name(*ty);
                 match self.wgsl {
                     true => {
                         (self.module).push(format!("var<workgroup> {name}: array<{ty}, {len}>;"))
                     }
-                    false => self.line(format!("f_group({ty}, {name}, {len});")),
+                    false => (self.module).push(format!("    f_group({ty}, {name}, {len});")),
                 }
             }
             Stmt::AtomicShared { name, len } => {
-                self.bind(name, Kind::Atomic);
-                let name = self.c_name(name);
+                let name = self.declare(name, Kind::Atomic);
                 match self.wgsl {
                     true => (self.module)
                         .push(format!("var<workgroup> {name}: array<atomic<u32>, {len}>;")),
-                    false => self.line(format!("f_atomic_group({name}, {len});")),
+                    false => (self.module).push(format!("    f_atomic_group({name}, {len});")),
                 }
             }
             Stmt::AtomicAdd { name, at, value } => {

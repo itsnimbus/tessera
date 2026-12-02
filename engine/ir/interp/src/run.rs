@@ -265,8 +265,14 @@ pub fn run_parts(
 }
 
 /// Rank `r`'s part of a `whole` axis.
-fn part(parts: &Parts, axis: u32, whole: usize, r: usize) -> Result<(usize, usize), Error> {
-    parts.part(whole, r).ok_or_else(|| {
+fn part(
+    parts: &Parts,
+    axis: u32,
+    groups: u32,
+    whole: usize,
+    r: usize,
+) -> Result<(usize, usize), Error> {
+    parts.split_part(whole, groups, r).ok_or_else(|| {
         let msg = format!("axis {axis} of {whole} does not divide by {:?}", parts.0);
         Error::Mismatch(msg)
     })
@@ -296,20 +302,26 @@ fn share<'w>(
     parts: &Parts,
 ) -> Result<Cow<'w, Tensor>, Error> {
     match placement {
-        Placement::Split { axis } => {
-            let (first, count) = part(parts, axis, w.shape[axis as usize], r)?;
+        Placement::Split { axis, groups } => {
+            let (first, count) = part(parts, axis, groups, w.shape[axis as usize], r)?;
             Ok(Cow::Owned(slice(w, axis as usize, first, count)))
         }
-        Placement::Group { axis, tp, outer } => {
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => {
             let (ep, tp_rank, ep_rank) = group_of(parts, tp, r)?;
             let mut cur = Cow::Borrowed(w);
             if outer == Outer::Split {
-                let (first, count) = part(&Parts::even(ep), 0, cur.shape[0], ep_rank)?;
+                let (first, count) = part(&Parts::even(ep), 0, 0, cur.shape[0], ep_rank)?;
                 cur = Cow::Owned(slice(&cur, 0, first, count));
             }
             let (first, count) = part(
                 &Parts::even(tp as usize),
                 axis,
+                groups,
                 cur.shape[axis as usize],
                 tp_rank,
             )?;
@@ -475,20 +487,27 @@ fn run_on(
         // Each rank holds its part of a split axis.
         let whole = sizes.shape(&n.ty.shape)?;
         let mut wants = vec![whole.clone(); ranks];
-        if let Placement::Split { axis } = n.ty.placement {
+        if let Placement::Split { axis, groups } = n.ty.placement {
             for (r, want) in wants.iter_mut().enumerate() {
-                want[axis as usize] = part(parts, axis, whole[axis as usize], r)?.1;
+                want[axis as usize] = part(parts, axis, groups, whole[axis as usize], r)?.1;
             }
         }
-        if let Placement::Group { axis, tp, outer } = n.ty.placement {
+        if let Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } = n.ty.placement
+        {
             for (r, want) in wants.iter_mut().enumerate() {
                 let (ep, tp_rank, ep_rank) = group_of(parts, tp, r)?;
                 if outer == Outer::Split {
-                    want[0] = part(&Parts::even(ep), 0, whole[0], ep_rank)?.1;
+                    want[0] = part(&Parts::even(ep), 0, 0, whole[0], ep_rank)?.1;
                 }
                 want[axis as usize] = part(
                     &Parts::even(tp as usize),
                     axis,
+                    groups,
                     whole[axis as usize],
                     tp_rank,
                 )?
@@ -534,8 +553,9 @@ fn run_on(
                     } else {
                         let idx = c.state.expect("checked") as usize;
                         let mut shape = sizes.shape(&g.kept[idx].shape)?;
-                        if let Placement::Split { axis } = g.kept[idx].placement {
-                            shape[axis as usize] = part(parts, axis, shape[axis as usize], r)?.1;
+                        if let Placement::Split { axis, groups } = g.kept[idx].placement {
+                            shape[axis as usize] =
+                                part(parts, axis, groups, shape[axis as usize], r)?.1;
                         }
                         let seqs = shape[0];
                         let a = [args[0], args[1], args[2], args[3]];
@@ -550,8 +570,9 @@ fn run_on(
                     } else {
                         let idx = d.state.expect("checked") as usize;
                         let mut shape = sizes.shape(&g.kept[idx].shape)?;
-                        if let Placement::Split { axis } = g.kept[idx].placement {
-                            shape[axis as usize] = part(parts, axis, shape[axis as usize], r)?.1;
+                        if let Placement::Split { axis, groups } = g.kept[idx].placement {
+                            shape[axis as usize] =
+                                part(parts, axis, groups, shape[axis as usize], r)?.1;
                         }
                         let seqs = shape[0];
                         let a = [
@@ -641,14 +662,23 @@ fn first_row(g: &Graph, n: &Node, sizes: &Sizes, parts: &Parts, r: usize) -> Res
     let table = n.args.first().map(|a| g.node(*a));
     match table {
         Some(t) if matches!(n.op, Op::Select(Select::Gather)) => match t.ty.placement {
-            Placement::Split { axis: 0 } => Ok(part(parts, 0, sizes.shape(&t.ty.shape)?[0], r)?.0),
+            Placement::Split { axis: 0, groups } => {
+                Ok(part(parts, 0, groups, sizes.shape(&t.ty.shape)?[0], r)?.0)
+            }
             Placement::Group {
                 tp,
                 outer: Outer::Split,
                 ..
             } => {
                 let (ep, _, ep_rank) = group_of(parts, tp, r)?;
-                Ok(part(&Parts::even(ep), 0, sizes.shape(&t.ty.shape)?[0], ep_rank)?.0)
+                Ok(part(
+                    &Parts::even(ep),
+                    0,
+                    0,
+                    sizes.shape(&t.ty.shape)?[0],
+                    ep_rank,
+                )?
+                .0)
             }
             _ => Ok(0),
         },
@@ -669,8 +699,10 @@ fn split_range(
     {
         let last = x.ty.rank().saturating_sub(1) as u32;
         let whole = *sizes.shape(&x.ty.shape)?.last().unwrap_or(&0);
-        if x.ty.placement == (Placement::Split { axis: last }) {
-            let (first, _) = part(parts, last, whole, r)?;
+        if let Placement::Split { axis, groups } = x.ty.placement
+            && axis == last
+        {
+            let (first, _) = part(parts, last, groups, whole, r)?;
             return Ok((first, whole));
         }
         return Ok((0, whole));

@@ -1,7 +1,8 @@
 //! RDNA 3/3.5 ROCm WMMA GEMM rule.
 
+use crate::plan_target;
 use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
-use tessera_device::{f32_only, rocm_rule};
+use tessera_device::{cuda_prefixed, f32_only, rocm_rule};
 use tessera_device_linear::{LOCAL, mm_draft};
 use tessera_graph::Order;
 use tessera_linear::io::{
@@ -15,6 +16,20 @@ const ROCM_MM: &str = include_str!("mm.cu");
 const MM_THREADS: usize = 128;
 
 tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM, LOCAL));
+
+tessera_lower::knob_table! {
+    kernel "rocm_mm";
+    waves_per_eu, knob 1..=16, unset;
+    reduce_waves_per_eu, knob 1..=16, unset;
+}
+
+fn mm_text(waves: Option<usize>, red_waves: Option<usize>) -> &'static str {
+    let defs = [
+        waves.map(|v| ("ROCM_MM_WAVES", v)),
+        red_waves.map(|v| ("ROCM_MM_RED_WAVES", v)),
+    ];
+    cuda_prefixed(rocm_mm_source(), defs.into_iter().flatten())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RocmMmForm {
@@ -111,7 +126,7 @@ impl RocmMmForm {
     ),
     order = Order::PerConfig,
     source = Source::rocm(
-        rocm_mm_source(),
+        mm_text(self.min_blocks, None),
         mm_entry(self.kind, self.m, self.n, self.k, self.ks > 1),
     ),
     launches = mm_launches,
@@ -130,6 +145,7 @@ struct RocmMm {
     mode: u32,
     kind: RocmMmForm,
     form: &'static dyn Stored,
+    min_blocks: Option<usize>,
 }
 
 fn is_bf16_mv(kind: RocmMmForm, m: usize, n: usize, k: usize) -> bool {
@@ -296,6 +312,8 @@ struct RocmSite {
     ks: usize,
     kind: RocmMmForm,
     form: &'static dyn Stored,
+    min_blocks: Option<usize>,
+    red_min_blocks: Option<usize>,
 }
 
 impl MmDims for RocmSite {
@@ -314,6 +332,7 @@ impl RocmSite {
             mode: if self.ks > 1 { 0 } else { mode },
             kind: self.kind,
             form: self.form,
+            min_blocks: self.min_blocks,
         };
         mm_draft(
             mm,
@@ -322,7 +341,7 @@ impl RocmSite {
             self.ks,
             mode,
             [other, bias2],
-            RocmSource(Some(rocm_mm_source())),
+            RocmSource(Some(mm_text(None, self.red_min_blocks))),
         )
     }
 }
@@ -404,6 +423,7 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
         }
     };
     let ks = rocm_mm_ks(kind, m, n, k);
+    let tune = Tune::at(&tree.knobs, plan_target(tree, m));
     Some(Ok(RocmSite {
         x,
         w,
@@ -413,6 +433,8 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<RocmSite, String>> {
         ks,
         kind,
         form,
+        min_blocks: tune.waves_per_eu(),
+        red_min_blocks: tune.reduce_waves_per_eu(),
     }))
 }
 

@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/trellis>
+#include "dot.cuh"
 
 using namespace tessera;
 
@@ -65,16 +66,6 @@ TESSERA_FN const u8* rocm_picked_mat(const u8* w, u32 n, u32 k, u32 bits, u32 e,
     return w + trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(32u * bits);
 }
 
-// Accumulates two f16x2 weight rows against four f16 inputs.
-TESSERA_FN void rocm_dot_f16(const u32 fa[4], const _Float16* xp, float& acc0, float& acc1) {
-    trellis::f16x2 x0 = *reinterpret_cast<const trellis::f16x2*>(xp);
-    trellis::f16x2 x1 = *reinterpret_cast<const trellis::f16x2*>(xp + 2u);
-    acc0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(trellis::f16x2, fa[0]), x0, acc0, false);
-    acc0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(trellis::f16x2, fa[2]), x1, acc0, false);
-    acc1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(trellis::f16x2, fa[1]), x0, acc1, false);
-    acc1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(trellis::f16x2, fa[3]), x1, acc1, false);
-}
-
 // Rotates four input lanes if turned and stages f16.
 template <bool TURNED>
 TESSERA_FN void rocm_stage_x(float v[4], const float sc[4], _Float16* dst) {
@@ -103,7 +94,10 @@ TESSERA_FN void rocm_ptr_u_loop(const u32* wtile, const _Float16 (&xs)[R][128],
         u32 xoff = u * 16u + (p << 2u);
 #pragma unroll
         for (u32 ri = 0u; ri < NR; ri++) {
-            if (NR == 1u || ri < nr) rocm_dot_f16(fa, &xs[ri][xoff], acc0[ri], acc1[ri]);
+            if (NR == 1u || ri < nr) {
+                const auto* xp = reinterpret_cast<const trellis::f16x2*>(&xs[ri][xoff]);
+                dot_frag_f16(fa, xp, acc0[ri], acc1[ri]);
+            }
         }
     }
 }

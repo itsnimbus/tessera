@@ -135,7 +135,7 @@ macro_rules! exports {
         $(rules: { $($rule:expr => $kind:expr),+ $(,)? },)?
         $(kernels: { $($file:literal: [$($kernel:expr),+ $(,)?]),+ $(,)? },)?
         $(files: [$($extra:literal),* $(,)?],)?
-        $(knobs: [ $(($kk:expr, $kn:expr, $kl:expr, $km:expr)),* $(,)? ],)?
+        $(knobs: [ $(($kk:expr, $kn:expr, $kl:expr, $km:expr $(, $kd:expr)?)),* $(,)? ],)?
         $(propose: $propose:path,)?
         $(ask: $ask:path,)?
         $(graph: $graph:path, tables: $tables:path,)?
@@ -178,6 +178,7 @@ macro_rules! exports {
                     name: $kn,
                     least: $kl,
                     most: $km,
+                    default: $crate::exports!(@opt $($kd)?),
                 },)*)?],
             })
         }
@@ -206,6 +207,12 @@ macro_rules! exports {
     };
     (@has $graph:path) => {
         true
+    };
+    (@opt) => {
+        None
+    };
+    (@opt $value:expr) => {
+        Some($value)
     };
     (@propose $answer:ident, $offer:path) => {
         /// The offers for a site that fits, else `null`.

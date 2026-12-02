@@ -72,7 +72,7 @@ pub struct Options {
     pub warm: bool,
     /// Weights may page from the host or load by stage.
     pub allow_weight_streaming: bool,
-    /// Borrow GB10 display carveout from `spark-attic` `atticd`.
+    /// Borrow GB10 display carveout from `atticd` or `dispramd`.
     pub attic: bool,
     /// Compiled kernel image cache directory, or `off`.
     pub kernel_cache: Option<String>,

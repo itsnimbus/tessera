@@ -93,3 +93,16 @@ fn accept_rules() {
     assert_eq!(drawn(&[0.3, 0.5]), (1, 2));
     assert_eq!(accept(&[], Target::Drawn(&rows[..1], &[0.6])), (0, 1));
 }
+
+#[test]
+fn top_logprobs_sorted() {
+    let logits = [1.0f32, 3.0, 2.0, f32::NEG_INFINITY];
+    let (chosen, top) = crate::sample::top_logprobs(&logits, 2, 3);
+    let max = 3.0f64;
+    let lse = max + ((1.0 - max).exp() + 1.0 + (2.0 - max).exp()).ln();
+    assert!((chosen - (2.0 - lse) as f32).abs() < 1e-5);
+    assert_eq!(top.len(), 3);
+    assert_eq!(top[0].0, 1);
+    assert_eq!(top[1].0, 2);
+    assert_eq!(top[2].0, 0);
+}

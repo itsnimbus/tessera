@@ -84,7 +84,7 @@ pub(crate) fn join(mut spans: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
     let mut joined: Vec<(u64, u64)> = Vec::new();
     for (from, to) in spans {
         match joined.last_mut() {
-            Some(last) if from <= last.1 + gap => last.1 = last.1.max(to),
+            Some(last) if from <= last.1.saturating_add(gap) => last.1 = last.1.max(to),
             _ => joined.push((from, to)),
         }
     }

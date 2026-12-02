@@ -22,7 +22,7 @@ fn top_k_graph(rows: u64, width: u64, k: u64, split: bool) -> Graph {
     ]);
     let mut ty = floats([Rows, Context]);
     if split {
-        ty.ty.placement = Placement::Split { axis: 1 };
+        ty.ty.placement = Placement::split(1);
     }
     let [x] = m.entry(EntryKind::Forward, [ty]);
     m.finish([(Role::Tokens, &x.top_k(TopK))])

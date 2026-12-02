@@ -165,7 +165,11 @@ pub struct DflySpeculate<'a> {
 impl<'a> DflySpeculate<'a> {
     /// Pairs a tapped Hy4-flash target with its built-in DFly2 drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut DflyDrafter) -> Result<Self, Error> {
-        if target.draft_taps()? != drafter.tap_width() {
+        let width = target.tap_width().ok_or(Error::Taps)?;
+        if drafter.draft_k() > target.exact_tail_slack() {
+            return Err(Error::Stateful);
+        }
+        if width != drafter.tap_width() {
             return Err(Error::Rows);
         }
         let spec_len = SpecLen::fixed(drafter.draft_k()).with_cost(CostModel::mtp());

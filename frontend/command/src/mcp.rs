@@ -1,8 +1,8 @@
 //! `mcp`: commands and tasks as MCP tools over stdio.
 
 use crate::progress::Notify;
-use crate::source::{CATALOG, Origin, Stop, split};
-use crate::task::{ENTRIES, Entry, describe};
+use crate::source::{Origin, Stop, builtins, split};
+use crate::task::{Entry, describe, entries as all_entries};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -170,12 +170,12 @@ fn initialize(params: &Value) -> Value {
 
 /// Entries a single call can run. Chat needs turns.
 fn entries() -> impl Iterator<Item = &'static Entry> {
-    ENTRIES.iter().filter(|e| e.name != Chat::NAME)
+    all_entries().into_iter().filter(|e| e.name != Chat::NAME)
 }
 
 /// Every entry, with the model arguments, then `stop`.
 pub fn tools() -> Vec<Value> {
-    let names: Vec<&str> = CATALOG.iter().map(|(name, _)| *name).collect();
+    let names: Vec<&str> = builtins().into_iter().map(|(name, _)| name).collect();
     let recipe = format!(
         "A recipe: a catalog name ({}), a directory or git+<url>#<commit>",
         names.join(", ")

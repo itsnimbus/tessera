@@ -11,7 +11,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 use tessera_engine_settings::Backend;
 use tessera_graph::{DType, DimName, Order};
-use tessera_platform::Platform;
+use tessera_platform::LowerPlatform;
 use tessera_sim::ZoneKind;
 use tessera_work::Load;
 
@@ -193,6 +193,8 @@ pub struct Needs {
     pub lacks: &'static [Backend],
     /// Tiles on a matrix unit.
     pub tile: bool,
+    /// fp16 tiles with f32 sums.
+    pub fp16_tile: bool,
     /// bf16 tiles with f32 sums.
     pub bf16_tile: bool,
     /// Block-scaled mxfp8 tiles with f32 sums.
@@ -217,6 +219,7 @@ impl Needs {
         compiler: false,
         lacks: &[],
         tile: false,
+        fp16_tile: false,
         bf16_tile: false,
         mxfp8_tile: false,
         msl_bfloat: false,
@@ -251,7 +254,7 @@ impl Needs {
         }
     }
 
-    pub fn fits(&self, platform: &Platform) -> bool {
+    pub fn fits(&self, platform: &LowerPlatform) -> bool {
         let limits = &platform.limits;
         let max_dyn = limits.dynamic_group_bytes.max(limits.group_bytes);
         (self.lanes == 0 || self.lanes == limits.lanes)
@@ -261,13 +264,14 @@ impl Needs {
             && (!self.compiler || limits.compiler)
             && !Backend::named(&platform.backend).is_some_and(|b| self.lacks.contains(&b))
             && (!self.tile || platform.tile().is_some())
+            && (!self.fp16_tile || platform.fp16_tile().is_some())
             && (!self.bf16_tile || platform.bf16_tile().is_some())
             && (!self.mxfp8_tile || platform.mxfp8_tile().is_some())
             && (!self.msl_bfloat || limits.msl_bfloat)
     }
 
     /// First unmet hardware requirement for `platform`, if any.
-    pub fn mismatch(&self, platform: &Platform) -> Option<String> {
+    pub fn mismatch(&self, platform: &LowerPlatform) -> Option<String> {
         let limits = &platform.limits;
         if let Some(b) = Backend::named(&platform.backend)
             && self.lacks.contains(&b)
@@ -285,6 +289,9 @@ impl Needs {
         }
         if self.bf16_tile && platform.bf16_tile().is_none() {
             return Some("requires bf16 tensor tiles".into());
+        }
+        if self.fp16_tile && platform.fp16_tile().is_none() {
+            return Some("requires fp16 tensor tiles".into());
         }
         if self.tile && platform.tile().is_none() {
             return Some("requires matrix tiles".into());

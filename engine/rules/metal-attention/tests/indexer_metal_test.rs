@@ -9,9 +9,9 @@ use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Backend, Device, Pins, Settings, View, lower};
+use tessera_lower::{Backend, Device, Knobs, Limits, Pins, Platform, Settings, Shape, View, lower};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::Noise;
 use tessera_trace::{Act, EntryKind, Mask, Model, Port, Role};
 
@@ -242,5 +242,123 @@ fn indexer_metal_whole_matches() {
         let got = runner.run(&views).unwrap().remove(0);
         let tag = format!("whole h={heads} d={dim} {mask:?}");
         assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), 1e-3, &tag);
+    }
+}
+
+fn metal_dev(arch: &str, specs: &[&str]) -> Device {
+    let mut knobs = Knobs::default();
+    for spec in specs {
+        knobs.parse(spec).unwrap();
+    }
+    let mut dev = Device::guess(&host())
+        .on(Platform {
+            backend: "metal".into(),
+            arch: arch.into(),
+            name: format!("Apple {arch}"),
+            units: 20,
+            bandwidth: 273e9,
+            ..Platform::assumed(Limits::assumed())
+        })
+        .favoring("indexer_metal");
+    dev.knobs = knobs;
+    dev
+}
+
+fn indexer_across(rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
+    let g = build_step_graph(32, 128, 4096, true);
+    let sizes = [(Seqs, 4), (Rows, rows), (Context, ctx)];
+    let plan = lower(&g, 0, &sizes, &metal_dev(arch, specs)).unwrap();
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "indexer_metal")
+        .expect("indexer_metal step");
+    let launch = step.kernel.launches(step).remove(0);
+    let Shape::Grid { across, .. } = launch.shape else {
+        panic!("expected grid launch");
+    };
+    across
+}
+
+#[test]
+fn knobs_override_schedule() {
+    // Default rows=1, ctx=1024 uses tile_keys=64 (16 blocks).
+    assert_eq!(indexer_across(1, 1024, "apple9", &[]), 16);
+
+    // Direct tile_keys overrides grid width.
+    assert_eq!(
+        indexer_across(1, 1024, "apple9", &["indexer_metal:tile_keys=256"]),
+        4
+    );
+    assert_eq!(
+        indexer_across(8, 1024, "apple9", &["indexer_metal:tile_keys=64"]),
+        16
+    );
+
+    // tiny_keys=512 switches rows=1, ctx=1024 from 64 to 128.
+    assert_eq!(
+        indexer_across(1, 1024, "apple9", &["indexer_metal:tiny_keys=512"]),
+        8
+    );
+
+    // small_rows=8 keeps rows=8 at tile_keys=128 instead of 256.
+    assert_eq!(indexer_across(8, 1024, "apple9", &[]), 4);
+    assert_eq!(
+        indexer_across(8, 1024, "apple9", &["indexer_metal:small_rows=8"]),
+        8
+    );
+}
+
+#[test]
+fn knobs_scoped_rows_chip() {
+    let specs = &["indexer_metal:tile_keys=256,rows=1,chip=apple9"];
+    assert_eq!(indexer_across(1, 1024, "apple9", specs), 4);
+    assert_eq!(indexer_across(1, 1024, "apple8", specs), 16);
+    assert_eq!(indexer_across(2, 1024, "apple9", specs), 8);
+}
+
+#[test]
+fn knobs_tuned_parity() {
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    let mut draws = Noise(277);
+    let g = build_step_graph(48, 128, 300, true);
+    let seqs = 2usize;
+    let steps = [(0u32, 64u32), (64, 64), (128, 9), (137, 1)];
+    for (kv_form, tol) in [(F32_FORM as &'static dyn Stored, 1e-3f32), (BF16_FORM, 0.5)] {
+        for spec in [
+            "indexer_metal:tile_keys=64",
+            "indexer_metal:tile_keys=128",
+            "indexer_metal:tile_keys=256",
+        ] {
+            let mut store = Store::default();
+            let mut runner = None;
+            for (start, cnt) in steps {
+                let n = cnt as usize;
+                let slots = vec![0u32; n];
+                let positions: Vec<u32> = (start..start + cnt).collect();
+                let inputs = [
+                    draw(vec![n, 48, 128], &mut draws),
+                    draw(vec![n, 128], &mut draws),
+                    draw(vec![n, 1, 48], &mut draws),
+                    Tensor::u32(vec![n], slots),
+                    Tensor::u32(vec![n], positions),
+                ];
+                let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+                let sizes = [
+                    (Seqs, seqs as u64),
+                    (Rows, n as u64),
+                    (Context, (start + cnt) as u64),
+                ];
+                let mut dev = Device::guess(&settings)
+                    .favoring("indexer_metal")
+                    .pinned(Pins::default().kept(kv_form));
+                dev.knobs.parse(spec).unwrap();
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                let got = run_indexed(&mut runner, plan, &settings, &inputs);
+                assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, spec);
+            }
+        }
     }
 }

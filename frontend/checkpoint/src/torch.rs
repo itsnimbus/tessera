@@ -217,12 +217,19 @@ impl Torch {
             }
             views.insert(name, (view, entry));
         }
+        crate::disk::evict_cache(&file);
         Ok(Self {
             path: path.to_path_buf(),
             file,
             size,
             views,
         })
+    }
+
+    fn read_bytes(&self, at: u64, len: u64) -> Result<Vec<u8>, Error> {
+        let bytes = zip::read_at(&self.file, at, len, self.size)?;
+        crate::disk::evict_cache(&self.file);
+        Ok(bytes)
     }
 
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
@@ -247,12 +254,14 @@ impl Torch {
         if is_contiguous(view) {
             #[cfg(all(unix, target_endian = "little"))]
             if view.storage.dtype == DType::F32 {
-                return read_f32_direct(&self.file, byte_start, count, self.size);
+                let out = read_f32_direct(&self.file, byte_start, count, self.size)?;
+                crate::disk::evict_cache(&self.file);
+                return Ok(out);
             }
-            let bytes = zip::read_at(&self.file, byte_start, byte_len, self.size)?;
+            let bytes = self.read_bytes(byte_start, byte_len)?;
             return Ok(widen_contiguous(view.storage.dtype, &bytes));
         }
-        let bytes = zip::read_at(&self.file, byte_start, byte_len, self.size)?;
+        let bytes = self.read_bytes(byte_start, byte_len)?;
         let mut out = Vec::with_capacity(count);
         let elem_w = width as usize;
         visit_strided(view, first, count, |at| {
@@ -294,9 +303,9 @@ impl Offer for Torch {
         let byte_start = entry.start + first * 2;
         let byte_len = (end - first) * 2;
         if is_contiguous(view) {
-            return zip::read_at(&self.file, byte_start, byte_len, self.size);
+            return self.read_bytes(byte_start, byte_len);
         }
-        let bytes = zip::read_at(&self.file, byte_start, byte_len, self.size)?;
+        let bytes = self.read_bytes(byte_start, byte_len)?;
         let mut out = Vec::with_capacity(count * 2);
         visit_strided(view, first, count, |at| {
             out.extend_from_slice(&bytes[at * 2..at * 2 + 2]);
@@ -324,7 +333,7 @@ impl Offer for Torch {
             let _ = view.end().ok_or_else(|| bad("a view overflows"))?;
             let off = entry.start + (view.offset + (first * row_elems) as u64) * 2;
             let len = (count * row_elems) as u64 * 2;
-            return zip::read_at(&self.file, off, len, self.size);
+            return self.read_bytes(off, len);
         }
         let stride = 2 * row_elems;
         let all = self.packed(name)?;
@@ -335,3 +344,15 @@ impl Offer for Torch {
         Some(self.path.display().to_string())
     }
 }
+
+fn open_torch(
+    path: &Path,
+    _: Option<&str>,
+    _: tessera_engine::Reads,
+) -> Option<Result<Box<dyn Offer>, Error>> {
+    let ext = path.extension().and_then(|e| e.to_str());
+    let is_pt = path.is_file() && matches!(ext, Some("pt" | "pth" | "bin"));
+    is_pt.then(|| Ok(Box::new(Torch::open(path)?) as Box<dyn Offer>))
+}
+
+crate::loader!(crate::SPECIFIC, open_torch);

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Source, T, Term, Tree, knob};
+use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Source, T, Term, Tree};
 
 type StackedTripKey = (&'static str, &'static str, &'static str, u32, u32, u32);
 
@@ -20,7 +20,10 @@ const WIDE: u32 = 4;
 /// Trips unrolled so each lane keeps loads in flight.
 const AHEAD: u32 = 4;
 
-knob!("stacked", "ahead", 1, 16);
+tessera_lower::knob_table! {
+    kernel "stacked";
+    ahead = AHEAD as usize, knob 1..=16;
+}
 
 /// Kernel mode: 0 scalar, 1 warp-laned, 2 wide-x.
 const MODE_SCALAR: u32 = 0;
@@ -286,10 +289,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         MODE_SCALAR
     };
-    let ahead = tree
-        .knobs
-        .get("stacked", "ahead")
-        .map_or(AHEAD, |v| v as u32);
+    let ahead = Tune::of(&tree.knobs).ahead() as u32;
     let kernel = Stacked {
         len: tree.elements(at),
         rows: xs[1],

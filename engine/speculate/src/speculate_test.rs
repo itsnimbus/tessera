@@ -64,6 +64,12 @@ fn warm_drafter_plans() {
     let wants = dr.draft_wants();
     let taps4 = vec![0.1f32; 4 * width];
     let taps12 = vec![0.1f32; 12 * width];
+    // Rejected tap launches must not mutate tap_stats.
+    assert!(matches!(
+        dr.run_taps(0, 1, 2, 0, TapsIn::Host(&[]), wants),
+        Err(tessera_engine_hooks::Error::Rows)
+    ));
+    assert_eq!(dr.tap_stats(), (0, 0));
     dr.run_taps(0, 1, 4, 0, TapsIn::Host(&taps4), wants)
         .unwrap();
     dr.run_taps(0, 1, 12, 0, TapsIn::Host(&taps12), wants)
@@ -78,6 +84,7 @@ fn warm_drafter_plans() {
         })
         .collect();
     dr.run_taps_batch(&jobs, wants).unwrap();
+    assert_eq!(dr.tap_stats(), (32, 12));
     assert_eq!(dr.cached_plans(), warmed);
 
     // Non-power-of-two block size warms runtime next-power-of-two buckets.

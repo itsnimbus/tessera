@@ -229,3 +229,55 @@ fn dfly_shards() {
     let sharded = shard(&g, &parts, &|_, _, _, _| true, false).expect("dfly shards tp=2");
     verify(&sharded.graph).expect("sharded dfly verifies");
 }
+
+#[test]
+fn glm53_tp3_ragged() {
+    use tessera_graph::{MoeShard, Parts, PathSeg, Placement, shard_mode, verify};
+    use tessera_models::mla::RotatedMoe;
+    let cfg = Config {
+        stack: Stack::sized([154_880, 6_144, 2, 64, 256, 2_048], 1, 64),
+        dense_layers: 1,
+        nope: 192,
+        rope: 64,
+        rope_theta: 1_000_000.0,
+        q_latent: 2_048,
+        latent: 512,
+        dense_ffn: 12_288,
+        experts: 256,
+        top_k: 8,
+        route_scale: 2.5,
+        index: None,
+        eps: 1e-5,
+        multimodal: false,
+    };
+    let g = stepper::<RotatedMoe>(&cfg);
+    let parts = Parts::even(3);
+    let trellis = |_: u32, shape: &[usize], axis: usize, count: usize| {
+        shape.len() < 2 || (shape.len() == 3 && axis == 0) || count.is_multiple_of(128)
+    };
+    let sharded = shard_mode(&g, &parts, &trellis, MoeShard::Tp).expect("glm53 tp=3");
+    verify(&sharded.graph).expect("glm53 tp=3 verifies");
+    let counts = |name: &str| {
+        let w = sharded
+            .graph
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let Placement::Split { axis, groups } = w.ty.placement else {
+            panic!("{name} stayed {:?}", w.ty.placement);
+        };
+        let whole = w.ty.shape.0[axis as usize]
+            .value(&sharded.graph.dims, &|_| None)
+            .unwrap() as usize;
+        parts.split_counts(whole, groups).unwrap()
+    };
+    assert_eq!(counts("attn.0.q_b"), vec![5120, 5632, 5632]);
+    assert_eq!(counts("attn.0.kv_b"), vec![8960, 9856, 9856]);
+    assert_eq!(counts("attn.0.o"), vec![5120, 5632, 5632]);
+    assert_eq!(counts("dense.0.gate"), vec![4096, 4096, 4096]);
+    assert_eq!(counts("moe.0.gate"), vec![640, 640, 768]);
+    assert_eq!(counts("moe.0.down"), vec![640, 640, 768]);
+    assert_eq!(counts("moe.0.shared.gate"), vec![640, 640, 768]);
+    assert_eq!(counts("head"), vec![51584, 51584, 51712]);
+}

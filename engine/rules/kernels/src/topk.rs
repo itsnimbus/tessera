@@ -23,9 +23,12 @@ const SPLIT_WIDTH: usize = 2048;
 /// Tie words the load estimate counts.
 const TIE_WORDS: usize = 2048;
 
-tessera_lower::knob!("fast_top_k", "target_ctas", 1, 1024);
-tessera_lower::knob!("fast_top_k", "splits", 1, MAX_SPLITS as u64);
-tessera_lower::knob!("fast_top_k", "min_width", 1024, 1_048_576);
+tessera_lower::knob_table! {
+    kernel "fast_top_k" as PlanTune;
+    target_ctas = TARGET_GROUPS, knob 1..=1024;
+    splits, knob 1..=MAX_SPLITS as u64, dynamic;
+    min_width = MIN_WIDTH, knob 1024..=1_048_576;
+}
 
 tessera_lower::kernel_base! {
     abstract {
@@ -63,13 +66,6 @@ const fn required(_: &Port) -> &'static [&'static str] {
     ]
 }
 
-const BINS: usize = tessera_lower::module::at(&DEFINES, "bins");
-const THREADS: usize = tessera_lower::module::at(&DEFINES, "threads");
-const SPLITS: usize = tessera_lower::module::at(&DEFINES, "max_splits");
-const CAND_CAP: usize = tessera_lower::module::at(&DEFINES, "cand_cap");
-const ROW_BUF: usize = tessera_lower::module::at(&DEFINES, "row_buf");
-const MAX_K: usize = tessera_lower::module::at(&DEFINES, "max_k");
-
 const HIST: usize = 0;
 const FILTER: usize = 1;
 const FINISH: usize = 2;
@@ -83,13 +79,8 @@ struct Text {
 }
 
 impl Text {
-    /// The text's value of the define at `slot`.
-    fn read(&self, slot: usize) -> usize {
-        self.tune.0[slot].expect("the text reads each define")
-    }
-
     fn threads(&self) -> usize {
-        self.read(THREADS)
+        self.tune.threads()
     }
 
     fn warps(&self) -> usize {
@@ -98,16 +89,16 @@ impl Text {
 
     /// Header words of one candidate row.
     fn header(&self) -> usize {
-        4 + 2 * self.read(SPLITS)
+        4 + 2 * self.tune.max_splits()
     }
 
     fn cand_stride(&self, k: usize) -> usize {
-        self.header() + 2 * k + 2 * self.read(CAND_CAP)
+        self.header() + 2 * k + 2 * self.tune.cand_cap()
     }
 
     /// Histogram words of each split of `rows`.
     fn hist_words(&self, rows: usize, splits: usize) -> usize {
-        rows * splits * self.read(BINS)
+        rows * splits * self.tune.bins()
     }
 
     /// The load of one group for each split.
@@ -130,12 +121,12 @@ impl Text {
 
     /// Shared words of the kernel `which`.
     fn shared(&self, which: usize) -> usize {
-        let (bins, threads, warps) = (self.read(BINS), self.threads(), self.warps());
+        let (bins, threads, warps) = (self.tune.bins(), self.threads(), self.warps());
         match which {
             HIST => bins,
             FILTER => threads + 2 * warps + 8,
-            FINISH => 2 * self.read(MAX_K) + bins + threads + warps + 8,
-            _ => (2 * self.read(ROW_BUF)).max(bins) + threads + 2 * warps + 10,
+            FINISH => 2 * self.tune.max_k() + bins + threads + warps + 8,
+            _ => (2 * self.tune.row_buf()).max(bins) + threads + 2 * warps + 10,
         }
     }
 
@@ -296,14 +287,11 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         port,
         tune: port.tune(&tree.knobs, &target),
     };
-    if !(MIN_K..=text.read(MAX_K)).contains(&k) || rows == 0 || width <= k {
+    if !(MIN_K..=text.tune.max_k()).contains(&k) || rows == 0 || width <= k {
         return None;
     }
-    let min_width = tree
-        .knobs
-        .get("fast_top_k", "min_width")
-        .unwrap_or(MIN_WIDTH);
-    if width < min_width {
+    let plan = PlanTune::of(&tree.knobs);
+    if width < plan.min_width() {
         return None;
     }
     if tree.node(x).form.name() != "f32" {
@@ -312,15 +300,10 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
             tree.node(x).form.name()
         )));
     }
-    let target = tree
-        .knobs
-        .get("fast_top_k", "target_ctas")
-        .unwrap_or(TARGET_GROUPS);
-    let max_splits = (width / SPLIT_WIDTH).clamp(1, text.read(SPLITS));
-    let splits = tree
-        .knobs
-        .get("fast_top_k", "splits")
-        .unwrap_or_else(|| (target / rows).clamp(1, max_splits.min(TARGET_SPLITS)))
+    let target = plan.target_ctas();
+    let max_splits = (width / SPLIT_WIDTH).clamp(1, text.tune.max_splits());
+    let splits = plan
+        .splits(|| (target / rows).clamp(1, max_splits.min(TARGET_SPLITS)))
         .clamp(1, max_splits);
     let stage = |stage, splits| Topk {
         text,

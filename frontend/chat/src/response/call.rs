@@ -130,7 +130,6 @@ pub(super) fn json_wrapper_keys(tmpl: Option<&Value>) -> Option<(&str, &str)> {
         return Some(("name", "arguments"));
     };
     let obj = tmpl.as_object()?;
-    let func = function(obj)?;
     if obj.get("id").is_some() {
         return None;
     }
@@ -140,6 +139,10 @@ pub(super) fn json_wrapper_keys(tmpl: Option<&Value>) -> Option<(&str, &str)> {
     {
         return None;
     }
+    if obj.get("function").and_then(Value::as_str) == Some("{content}") {
+        return Some(("name", "arguments"));
+    }
+    let func = function(obj)?;
     let name_key = content_field(func.get("name")?.as_str()?)?;
     let args_key = content_field(func.get("arguments")?.as_str()?)?;
     Some((name_key, args_key))

@@ -15,7 +15,8 @@ use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
-use tessera_lower::{Arg, Extent, Launch as Call, Launching, Plan, Shape, Slot, Step};
+use tessera_lower::module::Target;
+use tessera_lower::{Arg, Extent, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType};
 use tessera_profile::Marks;
 use tessera_run::grid::{self, Grid};
@@ -27,12 +28,31 @@ use tessera_run::{Backed, Error, HostPool};
 use tessera_steps::hazard::Waves;
 
 mod build;
+#[cfg(test)]
+mod build_test;
 mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
 mod replan;
+#[cfg(test)]
+mod replay_test;
 mod tally;
 mod timing;
+
+const METAL_FIRST_CHUNK: usize = 64;
+const METAL_NEXT_CHUNK: usize = 512;
+
+tessera_lower::knob_table! {
+    kernel "metal_replay" as ReplayKnobs;
+    first_chunk = METAL_FIRST_CHUNK, knob 8..=256;
+    next_chunk = METAL_NEXT_CHUNK, knob 32..=2048;
+}
+
+/// Resolves per-runner Metal replay chunk limits for `(rows, chip)`.
+pub(crate) fn replay_chunks_for(knobs: &Knobs, chip: &str, rows: u64) -> (usize, usize) {
+    let tune = ReplayKnobs::at(knobs, Target { rows, chip });
+    (tune.first_chunk(), tune.next_chunk())
+}
 
 pub(crate) struct Runner<D: Device> {
     ctx: &'static D,
@@ -95,10 +115,16 @@ pub(crate) struct Runner<D: Device> {
     pager: Option<Pager<D>>,
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
-    /// Per-slot device snapshots of recurrent kept state.
-    state_snaps: Vec<Option<DeviceBuffer<D>>>,
+    /// Per-slot device and host-landmark snapshots of recurrent kept state.
+    snaps: crate::kv::StateSnaps<D>,
     /// The ROCm token sampler, opened on the first sampled step.
     sampler: Option<tessera_gpukit::sample::RocmSampler<D>>,
+    /// Per-runner recipe knobs for runtime execution policies.
+    knobs: Knobs,
+    /// Per-runner chip arch for scoped knob resolution.
+    chip: String,
+    /// Kernel file reloads that changed kernels, so far.
+    swaps: u64,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -176,8 +202,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             spills: HashSet::new(),
             pager: None,
             kv: KvMem::default(),
-            state_snaps: Vec::new(),
+            snaps: crate::kv::StateSnaps::default(),
             sampler: None,
+            knobs: Knobs::default(),
+            chip: String::new(),
+            swaps: 0,
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -326,12 +355,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Whether `steps` can record into one device graph.
     pub(crate) fn can_record(&self, steps: &Range<usize>) -> bool {
-        // Skip Metal graphs when profiling or paging.
-        let metal_skip =
-            D::BACKEND == Backend::Metal && (self.base.profile.is_some() || self.pager.is_some());
+        // Non-CUDA dialects time steps with stamps, not in-graph marks.
+        let profile_skip = Dialect::of(D::BACKEND) != Dialect::Cuda && self.base.profile.is_some();
+        let metal_skip = D::BACKEND == Backend::Metal && self.pager.is_some();
         let marked_skip = self.base.profile.is_some() && self.has_marked_step(steps);
         self.launching.graphs
             && self.ctx.graphs()
+            && !profile_skip
             && !metal_skip
             && !marked_skip
             && !self.resident[steps.clone()].contains(&true)
@@ -448,9 +478,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if cross && let Some(grid) = sums {
             grid.sum(0, 0, 0, DType::F32)?;
         }
+        let rows =
+            self.base.plan.batch_rows.unwrap_or_else(|| {
+                self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
+            });
+        let chunks = replay_chunks_for(&self.knobs, &self.chip, rows);
         let replay = |r: &Self| {
             let graph = &r.graphs.get(&key).expect("captured above").ranges[&range];
-            Ok(r.ctx.replay(graph)?)
+            Ok(r.ctx.replay_chunks(graph, chunks)?)
         };
         let secs = self.waited(wait, timed, replay)?;
         if profiled && let Some(stamps) = &mut self.stamps {
@@ -458,31 +493,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.maintain_pager(wait, end)?;
         Ok((secs, None))
-    }
-
-    /// Notes each step's entry, once per distinct entry.
-    fn index(&mut self, plan: &Plan) {
-        (self.entries, self.uses) = (Vec::new(), Vec::new());
-        if self.overrides.is_none() {
-            return;
-        }
-        for (i, step) in plan.steps.iter().enumerate() {
-            let source = step.kernel.source();
-            let entry = overrides::entry(&source);
-            let at = self.entries.iter().position(|(e, _)| e == entry);
-            self.uses.push(at.unwrap_or(self.entries.len()));
-            if at.is_none() {
-                self.entries.push((entry.to_string(), i));
-            }
-        }
-        // A served model's kernels need files to edit too.
-        match self.write_files(plan) {
-            Ok(written) if !written.is_empty() => {
-                eprintln!("tessera: wrote {} kernel files", written.len())
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("tessera: kernel files: {e}"),
-        }
     }
 
     /// Writes `plan`'s kernel text as files, keeping existing ones.
@@ -687,6 +697,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.replan_with(plan, None)
     }
 
+    fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
+        let ctx = self.ctx;
+        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| build::ready(ctx, j)));
+    }
+
+    fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {
+        kernels::merge(&mut jobs);
+        self.build_jobs(&jobs, 0)
+    }
+
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
         let (ctx, uni) = (self.ctx, self.ctx.unified());
         self.base.held.stage_weights(plan, |zone, bytes, h| {
@@ -757,6 +777,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn launching(&mut self, launching: Launching) {
         self.launching = launching;
         self.drop_graphs();
+    }
+
+    fn knobs(&mut self, knobs: &Knobs, chip: &str) {
+        self.knobs = knobs.clone();
+        self.chip = chip.to_owned();
     }
 
     fn persist(&mut self, grid: Box<dyn Grid>) -> Result<(), Error> {
@@ -902,38 +927,38 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             .map_or(Ok(false), |h| h.copy(held, plan, kind, p))
     }
 
-    fn copy_state(&mut self, slot: u32, save: bool) -> Result<bool, Error> {
+    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         self.check_ready()?;
-        let (slices, total) = tessera_run::run::recurrent_slices(&self.base.plan, slot);
-        if total == 0 {
-            return Ok(true);
+        if !save {
+            return self.restore_state(slot, slot, snap);
         }
-        let idx = slot as usize;
-        if self.state_snaps.len() <= idx {
-            self.state_snaps.resize_with(idx + 1, || None);
-        }
-        if save
-            && self.state_snaps[idx]
-                .as_ref()
-                .is_none_or(|b| b.size() != total)
-        {
-            self.state_snaps[idx] = Some(DeviceBuffer::alloc(self.ctx, total)?);
-        }
-        let Some(buf) = self.state_snaps[idx].as_ref().filter(|b| b.size() == total) else {
-            return Ok(false);
-        };
-        let (snap_base, mut at) = (buf.device_ptr(), 0usize);
-        for (s, off, len) in slices {
-            let live = self.buffer(s).device_ptr() + (s.at(0) + off) as u64;
-            let (dst, src) = if save {
-                (snap_base + at as u64, live)
-            } else {
-                (live, snap_base + at as u64)
-            };
-            self.ctx.copy_d2d(dst, src, len)?;
-            at += len;
-        }
-        Ok(true)
+        let held = &self.base.held;
+        crate::kv::save_dev_state(
+            self.ctx,
+            &self.base.plan,
+            slot,
+            snap,
+            &mut self.snaps,
+            |s| device_buf::<D>(held.get(s)).device_ptr(),
+        )
+    }
+
+    fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
+        self.check_ready()?;
+        let held = &self.base.held;
+        crate::kv::restore_dev_state(
+            self.ctx,
+            &self.base.plan,
+            dst,
+            src,
+            snap,
+            &self.snaps,
+            |s| device_buf::<D>(held.get(s)).device_ptr(),
+        )
+    }
+
+    fn clear_state_snaps(&mut self, slot: u32) {
+        self.snaps.host.retain(|&(s, _), _| s != slot);
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {

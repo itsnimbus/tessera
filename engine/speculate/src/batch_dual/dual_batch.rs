@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::adaptive::{Mode, SlotRates};
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, TapsBuf, TapsIn};
+use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob};
 
 /// Per-sequence DFlash + MTP state during multi-slot dual decoding.
 pub(crate) struct BatchDfSeq {
@@ -105,7 +105,7 @@ fn batch_want_mtp(
 }
 
 fn is_sampled_final(seq: &PrefillSeq) -> bool {
-    !seq.request.sampling.greedy() && seq.request.tokens.len() - seq.pos == 1
+    !seq.request.fast_greedy() && seq.request.tokens.len() - seq.pos == 1
 }
 
 fn read_cols_at(
@@ -169,7 +169,13 @@ impl BatchMtp<'_> {
         let Some(peer) = &self.dual else {
             return 0;
         };
-        initial_dflash_base(rem, peer.block, peer.draft_ctx, self.core.prefill_chunk)
+        initial_dflash_base(
+            rem,
+            peer.block,
+            peer.draft_ctx,
+            self.core.prefill_chunk,
+            peer.dflash.sliding_window(),
+        )
     }
 
     /// Packed multi-slot prefill when `dflash.slots() > 1`.
@@ -177,20 +183,55 @@ impl BatchMtp<'_> {
         if self.prefilling.iter().any(is_sampled_final) {
             return self.dual_prefill_sampled_finals();
         }
-        let (rows, packed) = pack_prefill(
-            &mut self.prefilling,
-            self.core.prefill_chunk,
-            |s| {
-                (
-                    s.slot,
-                    s.pos,
-                    s.request.tokens.len(),
-                    s.request.sampling.greedy(),
-                )
-            },
-            |s| &s.request.tokens,
-        );
-        self.ensure_pages(&rows)?;
+        let (rows, packed) = loop {
+            let (rows, mut packed) = pack_prefill(
+                &mut self.prefilling,
+                self.core.prefill_chunk,
+                0,
+                |s| {
+                    (
+                        s.slot,
+                        s.pos,
+                        s.request.tokens.len(),
+                        s.request.fast_greedy(),
+                    )
+                },
+                |s| &s.request.tokens,
+            );
+            match self.ensure_pages(&rows) {
+                Ok(()) => break (rows, packed),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => {
+                    let paused_packed = packed
+                        .iter()
+                        .rposition(|s| !self.core.target.has_slot_visual(s.seq.slot))
+                        .or_else(|| (!packed.is_empty()).then(|| packed.len() - 1));
+                    if let Some(idx) = paused_packed
+                        && (packed.len() > 1 || !self.active.is_empty())
+                    {
+                        let victim = packed.remove(idx).seq;
+                        for s in packed.into_iter().rev() {
+                            self.prefilling.push_front(s.seq);
+                        }
+                        self.pause_prefill_seq(victim);
+                        if self.prefilling.is_empty() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    for s in packed.into_iter().rev() {
+                        self.prefilling.push_front(s.seq);
+                    }
+                    if self.preempt_other(false) {
+                        if self.prefilling.is_empty() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let (ids, raw_taps) =
             run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len())?;
         let (d_w, m_w, block, draft_ctx) = {
@@ -265,9 +306,15 @@ impl BatchMtp<'_> {
                     m_w,
                 )?;
                 let sampler = Sampler::new(s.seq.request.sampling);
-                if let Some(job) =
-                    self.accept_dual_prefill(s.seq, s.pos0, sampler, anchor, s.off, s.len, last_m)
-                {
+                if let Some(job) = self.accept_dual_prefill(
+                    s.seq,
+                    s.pos0,
+                    sampler,
+                    (anchor, None),
+                    s.off,
+                    s.len,
+                    last_m,
+                ) {
                     jobs.push(job);
                 }
             }
@@ -310,7 +357,8 @@ impl BatchMtp<'_> {
         for (i, seq) in ready.into_iter().enumerate() {
             let pos0 = seq.pos;
             let mut sampler = Sampler::new(seq.request.sampling);
-            let anchor = sampler.draw_row(&mut logits[i * vocab..(i + 1) * vocab], None, &[]);
+            let top_n = seq.request.logprobs;
+            let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
             let last_m = read_cols_at(self.core.target.runner(), &raw_taps, i, 1, total, d_w, m_w)?;
             if let Some(job) = self.accept_dual_prefill(seq, pos0, sampler, anchor, i, 1, last_m) {
                 jobs.push(job);
@@ -326,7 +374,7 @@ impl BatchMtp<'_> {
         seq: PrefillSeq,
         pos0: usize,
         sampler: Sampler,
-        anchor: u32,
+        anchor: (u32, Option<TokenLogprob>),
         off: usize,
         len: usize,
         last_m: Vec<f32>,
@@ -337,7 +385,7 @@ impl BatchMtp<'_> {
             self.core
                 .accept_prefill(seq.slot, seq.request, seq.sink, sampler, anchor);
         act.mtp_valid = mtp_valid;
-        act.history.push(anchor);
+        act.history.push(act.anchor);
         if ended {
             self.retire_slot(act.slot, act.history, act.mtp_valid);
             return None;
@@ -365,8 +413,8 @@ impl BatchMtp<'_> {
             d_base = n;
         }
         let tokens_ref = self.dual.as_ref().expect("dual peer").adaptive.tokens();
-        selector.scan_tokens(&[anchor]);
-        rates.scan(tokens_ref, &[anchor]);
+        selector.scan_tokens(&[act.anchor]);
+        rates.scan(tokens_ref, &[act.anchor]);
         let (slot, anchor) = (act.slot, act.anchor);
         act.batch_df = Some(BatchDfSeq {
             selector,
@@ -397,9 +445,17 @@ impl BatchMtp<'_> {
 
     /// Multi-slot verify and batched DFlash drafting with adaptive allocation.
     pub(crate) fn dual_verify_and_draft(&mut self) -> Result<(), Error> {
+        let (rows, spans, sampling) = loop {
+            let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
+            match self.ensure_pages(&rows) {
+                Ok(()) => break (rows, spans, sampling),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let s_count = self.active.len();
-        let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
-        self.ensure_pages(&rows)?;
         let t0 = Instant::now();
         let (mut out, raw_taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let (d_w, m_w, block, draft_ctx) = {
@@ -472,6 +528,7 @@ impl BatchMtp<'_> {
         }
         let mut df_jobs = Vec::with_capacity(jobs.len());
         let mut mtp_jobs = Vec::new();
+        let mut flush_to_mtp = Vec::new();
         let mut any_switched = false;
         let active_rows: usize = jobs.iter().map(|j| 1 + spans[j.active_idx].1).sum();
         let any_dflash = jobs.iter().any(|job| {
@@ -506,7 +563,7 @@ impl BatchMtp<'_> {
             any_switched |= switched;
             if want_mtp {
                 if switched {
-                    self.flush_df_mtp(job.active_idx)?;
+                    flush_to_mtp.push(job.active_idx);
                 }
                 mtp_jobs.push(job);
             } else {
@@ -528,8 +585,58 @@ impl BatchMtp<'_> {
                 }
             }
         }
+        // Consume raw_taps for DFlash before MTP unembed replans target.
+        let mut staged_m: Vec<(usize, Vec<f32>)> = Vec::with_capacity(df_jobs.len());
+        let df_raw = if !df_jobs.is_empty() {
+            let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
+            let runner = self.core.target.runner();
+            let p = self.dual.as_mut().expect("dual peer");
+            Some(run_dflash_chunks_with(
+                p.dflash,
+                p.draft_ctx,
+                p.block,
+                &df_jobs,
+                |job| TapJob {
+                    slot: job.slot,
+                    anchor: job.anchor,
+                    start: job.d_new,
+                    ctx_pos: job.d_old,
+                    taps: dual_d_taps(
+                        &raw_taps,
+                        host_d.as_deref(),
+                        job.tap_row_off,
+                        job.commit,
+                        d_w,
+                        total,
+                    ),
+                },
+                |chunk| {
+                    for job in chunk {
+                        let mt = read_cols_at(
+                            runner,
+                            &raw_taps,
+                            job.tap_row_off,
+                            job.commit,
+                            total,
+                            d_w,
+                            m_w,
+                        )?;
+                        staged_m.push((job.active_idx, mt));
+                    }
+                    Ok(())
+                },
+            )?)
+        } else {
+            None
+        };
+        for idx in flush_to_mtp {
+            self.flush_df_mtp(idx)?;
+        }
         if !mtp_jobs.is_empty() {
             self.run_dual_mtp_jobs(&mtp_jobs, &raw_taps)?;
+        }
+        if let Some(raw) = df_raw {
+            self.assign_dual_df_drafts(&df_jobs, raw, Some(&finished));
         }
         let adaptive_on = self
             .dual
@@ -543,50 +650,6 @@ impl BatchMtp<'_> {
             && !df_jobs.is_empty()
             && df_jobs.len() + mtp_jobs.len() == s_count
             && !finished.iter().any(|&f| f);
-        let mut staged_m: Vec<(usize, Vec<f32>)> = Vec::with_capacity(df_jobs.len());
-        if !df_jobs.is_empty() {
-            let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
-            let runner = self.core.target.runner();
-            let raw = {
-                let p = self.dual.as_mut().expect("dual peer");
-                run_dflash_chunks_with(
-                    p.dflash,
-                    p.draft_ctx,
-                    p.block,
-                    &df_jobs,
-                    |job| TapJob {
-                        slot: job.slot,
-                        anchor: job.anchor,
-                        start: job.d_new,
-                        ctx_pos: job.d_old,
-                        taps: dual_d_taps(
-                            &raw_taps,
-                            host_d.as_deref(),
-                            job.tap_row_off,
-                            job.commit,
-                            d_w,
-                            total,
-                        ),
-                    },
-                    |chunk| {
-                        for job in chunk {
-                            let mt = read_cols_at(
-                                runner,
-                                &raw_taps,
-                                job.tap_row_off,
-                                job.commit,
-                                total,
-                                d_w,
-                                m_w,
-                            )?;
-                            staged_m.push((job.active_idx, mt));
-                        }
-                        Ok(())
-                    },
-                )?
-            };
-            self.assign_dual_df_drafts(&df_jobs, raw, Some(&finished));
-        }
         if steady && self.core.target.rank().is_none_or(|r| r == 0) {
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             self.dual.as_mut().expect("dual peer").pending_timing = Some((rows.len() as u32, ms));
@@ -639,6 +702,7 @@ impl BatchMtp<'_> {
             &toks,
             &taps,
             self.core.prefill_chunk,
+            false,
         )?;
         self.active[idx].mtp_valid = ms as usize + toks.len();
         Ok(())

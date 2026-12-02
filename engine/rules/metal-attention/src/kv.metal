@@ -39,6 +39,48 @@ static inline half4 kv_fp8_h4(uchar4 raw) {
     return select(norm, sub, abs(norm) < half4(0.015625h));
 }
 
+// E4M3 to float4 preserving NaN.
+static inline float4 kv_fp8_f4(uchar4 raw) {
+    bool4 is_nan = (raw & uchar4(0x7Fu)) == uchar4(0x7Fu);
+    return select(float4(kv_fp8_h4(raw)), float4(NAN), is_nan);
+}
+
+// Loads 8 bf16 or fp8 elements into packed bf16 ulong2.
+template <bool CHECK_V>
+static inline ulong2 kv_load8_bf16(
+    device const void *src,
+    ulong off,
+    uint kv_fmt,
+    thread bool &odd) {
+    if (kv_fmt == 2u) {
+        device const uchar *p = (device const uchar *)src + off;
+        uchar4 r0 = *(device const uchar4 *)p;
+        uchar4 r1 = *(device const uchar4 *)(p + 4u);
+        float4 f0 = kv_fp8_f4(r0);
+        float4 f1 = kv_fp8_f4(r1);
+        if constexpr (CHECK_V) {
+            odd = odd
+                || any((r0 & uchar4(0x7Fu)) == uchar4(0x7Fu))
+                || any((r1 & uchar4(0x7Fu)) == uchar4(0x7Fu));
+            f0 *= 0.25f;
+            f1 *= 0.25f;
+        }
+        return ulong2(as_type<ulong>(bfloat4(f0)), as_type<ulong>(bfloat4(f1)));
+    }
+    ulong2 out8 = *(device const ulong2 *)((device const bfloat *)src + off);
+    if constexpr (CHECK_V) {
+        ushort4 u0 = as_type<ushort4>(out8.x);
+        ushort4 u1 = as_type<ushort4>(out8.y);
+        odd = odd
+            || any((u0 & ushort4(0x7F80u)) == ushort4(0x7F80u))
+            || any((u1 & ushort4(0x7F80u)) == ushort4(0x7F80u));
+        bfloat4 b0 = bfloat4(float4(as_type<bfloat4>(out8.x)) * 0.25f);
+        bfloat4 b1 = bfloat4(float4(as_type<bfloat4>(out8.y)) * 0.25f);
+        out8 = ulong2(as_type<ulong>(b0), as_type<ulong>(b1));
+    }
+    return out8;
+}
+
 template <uint FMT>
 static inline float4 kv_load4_f32(device const uchar *base, ulong elem_off) {
     if constexpr (FMT == KV_F32) {

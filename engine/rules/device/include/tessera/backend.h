@@ -259,6 +259,11 @@ TESSERA_FN u32 to_fp16x2(float lo, float hi) {
     u32 d;
     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(hi), "f"(lo));
     return d;
+#elif defined(TESSERA_CUDA)
+    u16 h0, h1;
+    asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h0) : "f"(lo));
+    asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h1) : "f"(hi));
+    return u32(h0) | (u32(h1) << 16u);
 #else
     u32 out = 0;
     float v[2] = {lo, hi};

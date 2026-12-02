@@ -3,13 +3,15 @@
 use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{
     DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role, Row,
-    Shape, Stage, TensorType,
+    Shape, Stage, TensorType, Weight,
 };
+use tessera_lower::form::named;
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{
-    ByBackend, Cluster, Device, Draft, Error, Kernel, Launch, Limits, Link, Load, Needs, Platform,
-    Rejection, Rule, Source, Step, T, Term, Tree, Uncovered, Unsupported, Zone, ZoneKind, lower,
+    ByBackend, Cluster, Device, Draft, Error, Kernel, Launch, Limits, Link, Load, Needs, Pins,
+    Platform, Rejection, Rule, Source, Step, T, Term, Tree, Uncovered, Unsupported, Wants, Zone,
+    ZoneKind, lower,
 };
 use tessera_sim::Tag;
 
@@ -279,4 +281,162 @@ fn uncovered_names_refusal() {
         reason: "requires kernel compiler".into(),
     };
     assert_eq!(u.refused, [refused]);
+}
+
+#[test]
+fn turned_weight_rank() {
+    let rot = named("trellis_k4_rot").expect("trellis_k4_rot registered");
+    let dev = Device::default().pinned(Pins::all(rot));
+    let parts = dev.division();
+    for dims in [&[][..], &[128][..], &[2, 128, 128][..]] {
+        let ty = TensorType {
+            dtype: DType::F32,
+            shape: Shape(dims.iter().copied().map(Into::into).collect()),
+            placement: Placement::Replicated,
+        };
+        let mut g = Graph::new(Vec::new());
+        g.weights.push(Weight {
+            path: Vec::new(),
+            ty: ty.clone(),
+        });
+        g.nodes.push(Node {
+            op: Op::Weight(0),
+            args: Vec::new(),
+            ty,
+            numerics: None,
+        });
+        g.entries.push(Entry {
+            kind: EntryKind::Step,
+            inputs: Vec::new(),
+            outputs: vec![Output {
+                role: Role::Logits,
+                node: NodeId(0),
+            }],
+        });
+        let Err(err) = Tree::upto(&g, 0, Wants::ALL, &[], &[], &dev.pins, dev.kept, &parts, 0)
+        else {
+            panic!("non-2D rotated weight should fail for {dims:?}");
+        };
+        assert!(
+            matches!(
+                err,
+                Error::Unsupported(Unsupported::TurnedRank {
+                    node: 0,
+                    form: "trellis_k4_rot",
+                    rank,
+                }) if rank == dims.len()
+            ),
+            "unexpected error for {dims:?}: {err:?}"
+        );
+    }
+}
+
+tessera_lower::knob_table! {
+    kernel "trace_k" as TraceTune;
+    def_k = 16, knob 1..=64;
+    dyn_k, knob 1..=64, dynamic;
+    raw_k, knob 1..=64, unset;
+    def_k = 20, rows 1..=3;
+    def_k = 24, chip "sm_100";
+}
+
+fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let node = tree.node(at);
+    if !matches!(node.term, Term::Stage(Stage::Softmax)) {
+        return None;
+    }
+    let target = tessera_lower::module::Target {
+        rows: tree.size(Rows).unwrap_or(0),
+        chip: &tree.chip,
+    };
+    let tune = TraceTune::of(&tree.knobs);
+    let tune_at = TraceTune::at(&tree.knobs, target);
+    assert_eq!(tune.def_k(), tune_at.def_k());
+    let _ = tune.dyn_k(|| 12);
+    let _ = tune_at.dyn_k(|| 12);
+    let _ = tune.raw_k();
+    Some(vec![Draft::new(
+        Map::plain(vec![MapStage::Scale(1.0)]),
+        [node.args[0]],
+        tree.elements(at),
+    )])
+}
+
+fn propose_trace_lose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if matches!(tree.node(at).term, Term::Stage(Stage::Softmax)) {
+        let _ = TraceTune::of(&tree.knobs).def_k();
+    }
+    None
+}
+
+#[test]
+fn knob_explain_trace() {
+    use tessera_lower::{explain, find_knob, knob_faults};
+
+    assert_eq!(find_knob("trace_k", "def_k").unwrap().default, Some(16));
+    assert_eq!(find_knob("trace_k", "dyn_k").unwrap().default, None);
+    assert!(knob_faults().is_empty());
+
+    let win = Rule::made("trace_win", "way_zone_test", propose_trace_win as ProposeFn);
+    let lose = Rule::made(
+        "trace_lose",
+        "way_zone_test",
+        propose_trace_lose as ProposeFn,
+    );
+    let g = stage_chain(vec![Dim::bounded(Rows, 16)], &[Stage::Softmax]);
+    let mut dev = Device::default()
+        .zoned(Cluster::cpu("cpu"))
+        .adding(win)
+        .adding(lose)
+        .favoring("trace_win");
+    let rep = explain(&g, 0, &[(Rows, 8)], &dev).unwrap();
+    let got: Vec<_> = rep
+        .knobs
+        .iter()
+        .map(|r| {
+            (
+                r.rule,
+                r.name.as_str(),
+                r.value,
+                r.default,
+                r.from,
+                r.chosen,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("trace_lose", "def_k", Some(16), Some(16), "default", false),
+            ("trace_win", "def_k", Some(16), Some(16), "default", true),
+            ("trace_win", "dyn_k", Some(12), None, "dynamic", true),
+            ("trace_win", "raw_k", None, None, "unset", true),
+        ]
+    );
+
+    dev.knobs.parse("trace_k:def_k=32,rows=4..12").unwrap();
+    dev.knobs.parse("trace_k:dyn_k=24").unwrap();
+    let hit = explain(&g, 0, &[(Rows, 8)], &dev).unwrap();
+    assert!(hit.knobs.iter().any(|r| r.rule == "trace_win"
+        && r.name == "def_k"
+        && r.value == Some(32)
+        && r.from == "recipe"));
+    assert!(hit.knobs.iter().any(|r| r.rule == "trace_win"
+        && r.name == "dyn_k"
+        && r.value == Some(24)
+        && r.from == "recipe"));
+    let miss = explain(&g, 0, &[(Rows, 2)], &dev).unwrap();
+    assert!(miss.knobs.iter().any(|r| r.rule == "trace_win"
+        && r.name == "def_k"
+        && r.value == Some(20)
+        && r.from == "entry"));
+    let mut plat = Platform::host(Limits::host(32));
+    plat.arch = "sm_100".into();
+    let chip_dev = dev.clone().on(plat);
+    let chip_hit = explain(&g, 0, &[(Rows, 2)], &chip_dev).unwrap();
+    assert!(chip_hit.knobs.iter().any(|r| r.rule == "trace_win"
+        && r.name == "def_k"
+        && r.value == Some(24)
+        && r.from == "entry"));
+    assert!(lower(&g, 0, &[(Rows, 8)], &dev).is_ok());
 }

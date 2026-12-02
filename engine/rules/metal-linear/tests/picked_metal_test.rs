@@ -169,7 +169,8 @@ fn mixed_takes_fast_entry() {
 fn uniform_takes_general_entry() {
     for rotated in [false, true] {
         let plan = plan(&picked(rotated, false), "trellis_k3_pmcgx", apple());
-        assert_eq!(entries(&plan), [GENERAL], "rotated {rotated}");
+        let want = if rotated { MIXED } else { GENERAL };
+        assert_eq!(entries(&plan), [want], "rotated {rotated}");
         let args = plan.steps[0].kernel.launches(&plan.steps[0]).remove(0).args;
         assert_eq!(args[13].u32(), Some(3));
         assert_eq!(args[15].u32(), Some(u32::from(rotated)));
@@ -229,9 +230,13 @@ fn grouped_decode_select() {
     );
     assert_eq!(
         entries(&plan_rows(&mix, "trellis_k3_pmcgx", 8, apple())),
-        ["tm_pick_group", "tm_pickgrp_gen"]
+        ["tm_pick_group", "tm_pickgrp_pmcgx_t"]
     );
     let plain = picked_graph_experts(128, false, 0, 8);
+    assert_eq!(
+        entries(&plan_rows(&plain, "trellis_k3_pmcgx", 8, apple())),
+        ["tm_pick_group", "tm_pickgrp_gen"]
+    );
     assert_eq!(
         entries(&plan_rows(&plain, "trellis_mix_pmcgx", 4, apple())),
         ["tm_pick_group", "tm_pickgrp_gen"]
@@ -305,7 +310,7 @@ fn metal_picked_matches_cpu() {
             (COUNT, true, true, 1, 1, 5, 0, vec![MIXED]),
             (COUNT, true, true, 2, 2, 5, 0, vec![MIXED]),
             (COUNT, true, false, 0, 1, 5, 0, vec![GENERAL]),
-            (COUNT, false, true, 1, 2, 5, 0, vec![GENERAL]),
+            (COUNT, false, true, 1, 2, 5, 0, vec![MIXED]),
             (COUNT, false, false, 0, 1, 5, 0, vec![GENERAL]),
             (
                 GRP_COUNT,
@@ -355,7 +360,7 @@ fn metal_picked_matches_cpu() {
                 4,
                 8,
                 2,
-                vec!["tm_pick_group", "tm_pickgrp_gen"],
+                vec!["tm_pick_group", "tm_pickgrp_pmcgx_t"],
             ),
             (
                 GRP_COUNT,

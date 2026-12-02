@@ -340,6 +340,20 @@
           "words": false,
           "commands": {}
         },
+        "embed": {
+          "flags": [
+            {
+              "flag": "--dimensions",
+              "takes": true
+            },
+            {
+              "flag": "--image",
+              "takes": true
+            }
+          ],
+          "words": true,
+          "commands": {}
+        },
         "image": {
           "flags": [
             {
@@ -366,20 +380,6 @@
           "words": true,
           "commands": {}
         },
-        "embed": {
-          "flags": [
-            {
-              "flag": "--dimensions",
-              "takes": true
-            },
-            {
-              "flag": "--image",
-              "takes": true
-            }
-          ],
-          "words": true,
-          "commands": {}
-        },
         "tag": {
           "flags": [],
           "words": true,
@@ -391,6 +391,7 @@
   "env": [
     "CUDA_HOME",
     "CUDA_PATH",
+    "DISPRAM_SOCKET",
     "HF_HOME",
     "HF_HUB_CACHE",
     "HF_TOKEN",
@@ -408,6 +409,7 @@
     "TESSERA_EMULATE",
     "TESSERA_KERNELS",
     "TESSERA_KERNEL_CACHE",
+    "TESSERA_KERNEL_PACK",
     "TESSERA_LANES",
     "TESSERA_LOWER_REPORT",
     "TESSERA_MEMORY",

@@ -5,12 +5,12 @@ use tessera_engine::Settings;
 use tessera_tasks::Worker;
 use tessera_tasks::paint::Painter;
 
-pub static ENTRY: Entry = Entry {
+super::entry!(Entry {
     task: "image",
     pick: Pick::Class("TesseraSmallPipeline"),
     flags: &[Flag::text("--clip", "<dir>")],
     open,
-};
+});
 
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;

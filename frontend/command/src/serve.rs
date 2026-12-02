@@ -19,3 +19,5 @@ impl Run<Source> for Serve {
         Ok(tessera_serve::start::run(options)?)
     }
 }
+
+crate::task::register!(Serve, crate::task::OnSource, "", true);

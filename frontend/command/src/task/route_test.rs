@@ -1,5 +1,5 @@
 use super::route::{argv, brief, knobs, prompt, schema, tools};
-use crate::source::{CATALOG, Origin, catalog, split};
+use crate::source::{Origin, builtins, catalog, split};
 use serde_json::json;
 use tessera_recipe::Catalog;
 
@@ -8,10 +8,10 @@ use tessera_recipe::Catalog;
 fn picks_become_commands() {
     let catalog = catalog();
     let known = Catalog::embedded().unwrap();
-    assert_eq!(catalog.len(), CATALOG.len());
+    assert_eq!(catalog.len(), builtins().len());
     let tools = tools(&catalog);
     let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
-    assert_eq!(names, ["serve", "fetch", "machine", "image", "embed"]);
+    assert_eq!(names, ["serve", "fetch", "machine", "embed", "image"]);
     // A tool without a model has one branch.
     let branches = schema(&catalog, &tools)["anyOf"].as_array().map(Vec::len);
     assert_eq!(branches, Some(2 * tools.len()));

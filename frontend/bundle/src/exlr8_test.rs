@@ -180,6 +180,16 @@ fn module_picks_manifest() {
     assert!(err.to_string().contains("pick one"), "got: {err}");
     let picked = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("a"));
     assert!(crate::offer(picked.dir, picked.manifest).is_ok());
+    let qh_hdr = br#"{"__metadata__":{"format":"exlr8-v4-manifest","manifest":"{}"}}"#;
+    let mut qh = Vec::from((qh_hdr.len() as u64).to_le_bytes());
+    qh.extend_from_slice(qh_hdr);
+    std::fs::write(dir.join("manifests/exlr8-manifest-qh.safetensors"), &qh).unwrap();
+    let safe = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("qh"));
+    assert!(crate::offer(safe.dir, safe.manifest).is_ok());
+    std::fs::write(dir.join("manifests/exlr8-manifest-qh.json"), "{}").unwrap();
+    let dup = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("qh"));
+    let err = crate::offer(dup.dir, dup.manifest).err().unwrap();
+    assert!(err.to_string().contains("ambiguous manifest"), "got: {err}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

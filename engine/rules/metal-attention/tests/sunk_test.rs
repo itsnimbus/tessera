@@ -7,7 +7,7 @@ use tessera_metal_attention as _;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Dialect, Limits, Pins, Platform, Source, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
@@ -955,7 +955,7 @@ fn empty_picks_zero() {
     }
 }
 
-/// Runs on a Metal GPU with f32 and bf16 KV.
+/// Runs on Metal with f32, bf16, and fp8 KV.
 #[test]
 fn sunk_metal_matches() {
     let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
@@ -974,7 +974,11 @@ fn sunk_metal_matches() {
     ];
     for c in wide {
         let g = graph(c);
-        for kv_form in [F32_FORM, BF16_FORM] {
+        for (kv_form, min_cos) in [
+            (F32_FORM, 0.9999f32),
+            (BF16_FORM, 0.9999),
+            (FP8_FORM, 0.995),
+        ] {
             let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
             for launch in LAUNCHES {
                 let inputs = feeds(c, launch, &mut draws);
@@ -986,11 +990,7 @@ fn sunk_metal_matches() {
                 assert!(kernels(&plan).contains(&METAL), "{c:?}: {launch:?}");
                 let got = advance(&mut runner, plan, |p| open(p, &settings).unwrap(), &inputs);
                 let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(
-                    cos > 0.9999,
-                    "{c:?} kv={} on {launch:?}: cos {cos}",
-                    kv_form.name()
-                );
+                assert!(cos > min_cos, "{c:?} kv={}: {cos}", kv_form.name());
             }
         }
     }

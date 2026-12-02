@@ -4,8 +4,8 @@ mod common;
 
 use common::{
     check_sharded_head, check_spec, collect_ids, dim_max, float_weights, gen_events, gen_ids,
-    host_settings, kept_count, loopback_links, open_mtp, open_target, open_tp_mtp, plan_gathers,
-    req, spec_events, two_place, zero_last,
+    greedy_answers, host_settings, kept_count, loopback_links, mla_cfg, open_mtp, open_target,
+    open_tp_mtp, plan_gathers, req, spec_events, two_place, zero_last,
 };
 use tessera_engine::{
     Allowed, Engine, Event, Fault, Guide, Penalties, Prefix, Program, Reason, Recipe, Request,
@@ -20,22 +20,6 @@ use tessera_models::{mla, mtp};
 use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchMtp, Drafter, MtpDrafter, MtpSpeculate, SpecStats};
 use tessera_testkit::{Noise, weights};
-
-fn mla_cfg(indexed: bool, ffn: u64) -> mla::Config {
-    let mut cfg = mla::Config::deepseek_small();
-    cfg.stack.max_seqs = 1;
-    cfg.stack.max_context = 24;
-    cfg.stack.ffn = ffn;
-    cfg.index = indexed.then_some(mla::Index {
-        heads: 2,
-        dim: 16,
-        keep: 8,
-        every: 1,
-        rope_interleave: true,
-    });
-    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
-    cfg
-}
 
 fn run_single(
     t_graph: &Graph,
@@ -238,6 +222,23 @@ fn batch_mtp_matches_target() {
 
 #[test]
 fn batch_mtp_ranked_matches() {
+    ranked_matches(|batch| batch.with_prefill_chunk(3));
+}
+
+#[test]
+fn batch_mtp_ranked_knobs() {
+    ranked_matches(|batch| {
+        batch.with_knobs(|kernel, name| match (kernel, name) {
+            ("batch", "rows") => Some(2),
+            ("kv", "grow_percent") => Some(150),
+            ("spec", "solo_least") => Some(1),
+            _ => None,
+        })
+    });
+}
+
+/// Leader batch rows 3. `setup` sets the follower batch.
+fn ranked_matches(setup: for<'a> fn(BatchMtp<'a>) -> BatchMtp<'a>) {
     let mut t_cfg = mla_cfg(true, 512);
     t_cfg.stack.vocab = 128;
     t_cfg.stack.max_seqs = 2;
@@ -255,9 +256,7 @@ fn batch_mtp_ranked_matches() {
             &s_f,
             (Box::new(s1), c1),
         );
-        BatchMtp::new(&mut te, &mut dr, 2)
-            .unwrap()
-            .with_prefill_chunk(3)
+        setup(BatchMtp::new(&mut te, &mut dr, 2).unwrap())
             .follow()
             .unwrap();
     });
@@ -493,13 +492,6 @@ fn penalties_guide(prompt: &[u32]) -> Option<Box<dyn Guide>> {
         ..Penalties::default()
     };
     penalties.guide(prompt)
-}
-
-fn greedy_answers(base: &mut Engine, prompts: &[(Vec<u32>, usize)]) -> Vec<Vec<u32>> {
-    prompts
-        .iter()
-        .map(|(toks, max_tokens)| gen_ids(base, req(toks, *max_tokens)))
-        .collect()
 }
 
 fn run_batch_seq(

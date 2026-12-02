@@ -23,9 +23,27 @@ enum Executor {
     Interpreted(Vec<Tensor>),
 }
 
+/// Releases unused glibc heap pages back to Linux.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn trim_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is safe to call anytime.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+/// Non-glibc targets have no `malloc_trim`.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn trim_heap() {}
+
 pub struct Model {
     graph: Graph,
     executor: Executor,
+    /// How filed weights are read on the interpreter path.
+    reads: Reads,
     /// Dimensions each launch sizes from its inputs.
     bounded: Vec<DimName>,
     /// Dimensions planned at power-of-two buckets.
@@ -133,6 +151,7 @@ impl Model {
         Ok(Self {
             graph,
             executor,
+            reads: settings.reads,
             bounded,
             buckets: Vec::new(),
         })
@@ -161,6 +180,7 @@ impl Model {
             step.add(1);
         }
         step.finish();
+        trim_heap();
         Ok(model)
     }
 
@@ -169,6 +189,7 @@ impl Model {
         for (at, w) in weights.iter().enumerate() {
             self.load_one(at as u32, w)?;
         }
+        trim_heap();
         Ok(())
     }
 
@@ -177,7 +198,7 @@ impl Model {
         match &mut self.executor {
             Executor::Planned(p) => p.runner.load_weight(at, w)?,
             Executor::Interpreted(kept) => {
-                let read = w.held(Reads::Cached);
+                let read = w.held(self.reads);
                 let read = read.map_err(|e| tessera_run::Error::WeightRead(at, e))?;
                 let w = read.as_ref().unwrap_or(w);
                 let at = at as usize;

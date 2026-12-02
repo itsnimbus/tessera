@@ -246,21 +246,47 @@ fn numerics(op: &Op, n: Option<&Numerics>) -> Result<(), TypeError> {
     })
 }
 
+fn split_axis(
+    dims: &[Dim],
+    t: &TensorType,
+    axis: u32,
+    groups: u32,
+    kind: &str,
+) -> Result<(), TypeError> {
+    need((axis as usize) < t.rank(), ErrorKind::Placement, || {
+        format!("{kind} axis {axis} is outside {}", t.shape)
+    })?;
+    if groups > 0
+        && let Some(whole) = crate::infer::poly(dims, &t.shape.0[axis as usize])?.as_const()
+    {
+        need(
+            whole.is_multiple_of(u64::from(groups)),
+            ErrorKind::Placement,
+            || {
+                format!(
+                    "{kind} axis {axis} of {} does not divide by {groups}",
+                    t.shape
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn declared(dims: &[Dim], t: &TensorType) -> Result<(), TypeError> {
     elements(dims, &t.shape)?;
     match t.placement {
-        Placement::Split { axis } => {
-            need((axis as usize) < t.rank(), ErrorKind::Placement, || {
-                format!("split axis {axis} is outside {}", t.shape)
-            })?;
-        }
-        Placement::Group { axis, tp, outer } => {
+        Placement::Split { axis, groups } => split_axis(dims, t, axis, groups, "split")?,
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => {
             need(tp > 1, ErrorKind::Placement, || {
                 format!("group tp {tp} must exceed 1")
             })?;
-            need((axis as usize) < t.rank(), ErrorKind::Placement, || {
-                format!("group axis {axis} is outside {}", t.shape)
-            })?;
+            split_axis(dims, t, axis, groups, "group")?;
             need(
                 outer != Outer::Split || axis > 0,
                 ErrorKind::Placement,

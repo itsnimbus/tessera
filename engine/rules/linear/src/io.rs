@@ -1,6 +1,6 @@
 //! Input forms, epilogue reads and needs for device matmuls.
 
-use tessera_device::epilogue::{bias_bf16, has_bias2, has_other, per_col, per_out};
+use tessera_device::epilogue::{bias_bf16, has_bias2, has_other, per_col, per_out, per_row_bias2};
 use tessera_device::{Backend, needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Needs, Step};
@@ -124,6 +124,7 @@ pub fn push_epi_reads(reads: &mut Vec<f64>, mode: u32, o_bf16: bool, m: usize, n
     }
     if has_bias2(mode) {
         let b_elem = if bias_bf16(mode) { 2 } else { 4 };
-        reads.push((b_elem * n) as f64);
+        let b_len = if per_row_bias2(mode) { m } else { n };
+        reads.push((b_elem * b_len) as f64);
     }
 }

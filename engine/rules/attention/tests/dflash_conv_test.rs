@@ -130,7 +130,10 @@ fn dflash_conv_matches() {
             }
             let tol = if bf16 { 5e-2 } else { 1e-4 };
             for settings in runs() {
-                let device = Device::guess(&settings).pinned(pins.clone());
+                let mut device = Device::guess(&settings).pinned(pins.clone());
+                if side == 1 {
+                    device.knobs.parse("dflash_conv:vec=1").unwrap();
+                }
                 let plan = lower(&g, 0, &[(Picks, picks as u64)], &device).unwrap();
                 let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
                 assert!(names.contains(&"dflash_conv"), "{names:?}");

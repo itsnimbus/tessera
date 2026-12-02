@@ -1,6 +1,8 @@
 //! Reads weights from safetensors, GGUF and PyTorch files.
 
 mod disk;
+#[cfg(test)]
+mod disk_test;
 pub mod exlr8;
 #[cfg(test)]
 mod exlr8_experts_test;
@@ -37,21 +39,70 @@ pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
 pub use offer::{Offer, Slice, Stored};
+pub(crate) use scattered_collect::declarative::{gather, scatter};
 pub use torch::Torch;
 
 use std::path::Path;
+use tessera_engine::Reads;
+
+/// Extension or marker-checked formats run first.
+pub(crate) const SPECIFIC: u8 = 0;
+/// Fallback formats run when specific loaders decline.
+pub(crate) const FALLBACK: u8 = 1;
+
+/// Result of attempting to open a checkpoint with one loader.
+pub(crate) type Opened = Option<Result<Box<dyn Offer>, Error>>;
+/// Opens a checkpoint path if the loader recognizes it.
+pub(crate) type OpenFn = fn(&Path, Option<&str>, Reads) -> Opened;
+
+/// One checkpoint format that may open a path.
+pub(crate) struct Loader {
+    pub order: u8,
+    pub open: OpenFn,
+}
+
+gather! {
+    /// Every checkpoint format loader linked into this binary.
+    #[gather]
+    pub(crate) static LOADERS: scattered_collect::ScatteredSlice<Loader>;
+}
+
+/// Registers a checkpoint format loader.
+macro_rules! loader {
+    ($order:expr, $open:expr $(,)?) => {
+        const _: () = {
+            $crate::scatter! {
+                #[scatter($crate::LOADERS)]
+                static LOADER: $crate::Loader = $crate::Loader {
+                    order: $order,
+                    open: $open,
+                };
+            }
+        };
+    };
+}
+pub(crate) use loader;
 
 /// Opens a checkpoint file or directory as an `Offer`.
 pub fn open(path: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>, Error> {
-    if path.is_file() {
-        return match path.extension().and_then(|e| e.to_str()) {
-            Some("safetensors") => quant::wrap_file(path, File::open(path)?),
-            Some("pt" | "pth" | "bin") => Ok(Box::new(Torch::open(path)?)),
-            _ => Ok(Box::new(Gguf::open(path)?)),
-        };
+    open_with(path, manifest, tessera_frontend_settings::current_reads())
+}
+
+/// As `open`, using `reads` for local safetensors reads.
+pub fn open_with(
+    path: &Path,
+    manifest: Option<&str>,
+    reads: Reads,
+) -> Result<Box<dyn Offer>, Error> {
+    let mut loaders: Vec<&'static Loader> = LOADERS.iter().collect();
+    loaders.sort_by_key(|l| l.order);
+    for loader in loaders {
+        if let Some(res) = (loader.open)(path, manifest, reads) {
+            return res;
+        }
     }
-    if exlr8::is_release(path) {
-        return Ok(Box::new(exlr8::open_manifest(path, manifest)?));
-    }
-    quant::wrap(path, Shards::open(path)?)
+    Err(Error::Format(format!(
+        "unsupported checkpoint: {}",
+        path.display()
+    )))
 }

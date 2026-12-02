@@ -1,5 +1,7 @@
 //! Native MTP speculative decoding: one-layer MLA drafter and loop.
 
+mod kv;
+
 use crate::SpecStats;
 use crate::draft_vocab::DraftVocabState;
 pub(crate) use crate::mtp_headless::take_cols;
@@ -158,20 +160,8 @@ impl MtpDrafter {
         self.hidden
     }
 
-    /// Copies leading rows of shared KV pages on this drafter.
-    pub(crate) fn copy_kept_pages(
-        &mut self,
-        page: usize,
-        copies: &[tessera_kv::PageCopy],
-    ) -> Result<(), Error> {
-        self.core
-            .runner
-            .copy_kept_pages(page, copies, None)?
-            .then_some(())
-            .ok_or(Error::RowPlace)
-    }
-
-    pub(crate) fn lanes(&self) -> Option<&Lanes> {
+    /// Read-only access to the drafter's paged KV map.
+    pub fn lanes(&self) -> Option<&Lanes> {
         self.core.lanes.as_ref()
     }
 
@@ -521,12 +511,17 @@ pub(crate) fn flush_mtp(
     tokens: &[u32],
     taps: &[f32],
     chunk: usize,
+    want_tok: bool,
 ) -> Result<Option<u32>, Error> {
     if tokens.is_empty() {
         return Ok(None);
     }
     let width = drafter.hidden();
-    let wants = drafter.wants();
+    let wants = if want_tok {
+        drafter.wants()
+    } else {
+        Wants::NONE
+    };
     let mut off = 0usize;
     let mut last_tok = None;
     while off < tokens.len() {
@@ -542,7 +537,7 @@ pub(crate) fn flush_mtp(
             if last { wants } else { Wants::NONE },
             true,
         )?;
-        if last {
+        if want_tok && last {
             last_tok = Some(if drafter.has_head() {
                 drafter.ids(outs[0])?[0]
             } else {

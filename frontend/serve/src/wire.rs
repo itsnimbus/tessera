@@ -69,7 +69,7 @@ fn neutral(key: &str, value: &Value) -> Option<bool> {
     let numbers: &[f64] = match key {
         "user" | "prompt_cache_key" | "safety_identifier" => return Some(true),
         "n" | "best_of" => &[1.0],
-        "logprobs" | "echo" | "store" => return Some(value.is_null() || *value == json!(false)),
+        "echo" | "store" => return Some(value.is_null() || *value == json!(false)),
         "metadata" => return Some(value.is_null() || *value == json!({})),
         "service_tier" => {
             return Some(value.is_null() || ["auto", "default"].map(Value::from).contains(value));
@@ -80,7 +80,7 @@ fn neutral(key: &str, value: &Value) -> Option<bool> {
             return Some(value.is_null() || ["none", "auto"].map(Value::from).contains(value));
         }
         "encoding_format" => return Some(value.is_null() || *value == json!("float")),
-        "dimensions" | "top_logprobs" => return Some(value.is_null()),
+        "dimensions" => return Some(value.is_null()),
         _ => return None,
     };
     Some(value.is_null() || value.as_f64().is_some_and(|v| numbers.contains(&v)))
@@ -246,6 +246,8 @@ pub(crate) struct Common {
     pub(crate) top_k: Option<i64>,
     pub(crate) min_p: Option<f32>,
     pub(crate) seed: Option<i64>,
+    pub(crate) logprobs: Option<Value>,
+    pub(crate) top_logprobs: Option<i64>,
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) frequency_penalty: Option<f32>,
     pub(crate) repetition_penalty: Option<f32>,

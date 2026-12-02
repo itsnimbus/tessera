@@ -161,7 +161,7 @@ fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
 
 /// Completes a non-streamed response and saves it when requested.
 pub(super) fn whole(started: Started) -> Response {
-    let Some((text, finish, tokens, reasoning, cached)) = collect_steps(
+    let Some((text, finish, tokens, reasoning, cached, _)) = collect_steps(
         &started.steps,
         started.parser.as_ref(),
         started.tools_on,

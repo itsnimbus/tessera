@@ -2,12 +2,13 @@
 
 use crate::Dense;
 use tessera_device::epilogue::{
-    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL, EPI_SIGMOID,
-    EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL, EPI_TANH, EPI_TANH_MUL, code,
+    EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_GELU, EPI_GELU_TANH, EPI_MUL,
+    EPI_ROW_SCALE_ADD, EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL, EPI_TANH,
+    EPI_TANH_MUL, code,
 };
-use tessera_graph::{Act, Op, Stage};
+use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{T, Term, Tree};
+use tessera_lower::{Compute, T, Term, Tree};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Epi {
@@ -315,12 +316,103 @@ fn match_mm_site_with<S: MmDims>(
     Some((site, epi))
 }
 
+fn peel_row_scale(
+    tree: &Tree,
+    exp_t: T,
+    target_shape: &[usize],
+    m: usize,
+    n: usize,
+    allow_bf16_io: bool,
+) -> Option<T> {
+    if tree.root(exp_t) {
+        return None;
+    }
+    let exp = tree.node(exp_t);
+    let Term::Op(Op::View(View::Expand { axis, .. })) = exp.term else {
+        return None;
+    };
+    let rank = exp.shape.len();
+    if rank < 2
+        || axis as usize + 1 != rank
+        || exp.shape != target_shape
+        || exp.shape[rank - 1] != n
+        || tree.elements(exp_t) != m * n
+        || !is_io(exp.form, allow_bf16_io)
+    {
+        return None;
+    }
+    let scale = *exp.args.first()?;
+    let snode = tree.node(scale);
+    if snode.shape.len() == rank
+        && snode.shape[..rank - 1] == target_shape[..rank - 1]
+        && snode.shape[rank - 1] == 1
+        && tree.elements(scale) == m
+        && is_io(snode.form, allow_bf16_io)
+    {
+        Some(scale)
+    } else {
+        None
+    }
+}
+
+fn match_row_scale_add<S: MmDims>(
+    tree: &Tree,
+    inner_t: T,
+    resid: T,
+    target_shape: &[usize],
+    y_bf16: bool,
+    pick: fn(&Tree, T) -> Option<S>,
+    allow_bf16_io: bool,
+) -> Option<(S, Epi)> {
+    let mul = tree.node(inner_t);
+    if mul.term != Term::Stage(Stage::Mul) || !is_io(mul.form, allow_bf16_io) {
+        return None;
+    }
+    let [ma, mb] = mul.args[..] else {
+        return None;
+    };
+    for (mat, exp_t) in [(ma, mb), (mb, ma)] {
+        if mat == exp_t || mat == resid || tree.root(mat) {
+            continue;
+        }
+        let Some(site) = pick(tree, mat) else {
+            continue;
+        };
+        let x = tree.node(mat).args[0];
+        if tree.node(x).form.name() != "bf16" && tree.compute_at(mat) != Compute::Bf16 {
+            continue;
+        }
+        let (m, n) = site.dims();
+        if tree.elements(resid) != m * n || tree.node(resid).shape != target_shape {
+            continue;
+        }
+        let Some(scale) = peel_row_scale(tree, exp_t, target_shape, m, n, allow_bf16_io) else {
+            continue;
+        };
+        if scale == mat {
+            continue;
+        }
+        let scale_bf16 = tree.node(scale).form.name() == "bf16";
+        let epi = Epi {
+            mode: EPI_ROW_SCALE_ADD | if scale_bf16 { EPI_BIAS_BF16 } else { 0 },
+            other: Some(resid),
+            bias2: Some(scale),
+            y_bf16,
+            o_bf16: tree.node(resid).form.name() == "bf16",
+            ..Epi::default()
+        };
+        return Some((site, epi));
+    }
+    None
+}
+
 fn match_epi_with<S: MmDims>(
     tree: &Tree,
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
     allow_bf16_io: bool,
     extra_acts: bool,
+    row_scale: bool,
 ) -> Option<(S, Epi)> {
     let bf16_bias_bit = !allow_bf16_io;
     let node = tree.node(at);
@@ -377,6 +469,19 @@ fn match_epi_with<S: MmDims>(
                         return Some((site, epi));
                     }
                 }
+                if row_scale
+                    && let Some(hit) = match_row_scale_add(
+                        tree,
+                        inner_t,
+                        resid,
+                        &node.shape,
+                        y_bf16,
+                        pick,
+                        allow_bf16_io,
+                    )
+                {
+                    return Some(hit);
+                }
             }
         }
     }
@@ -404,7 +509,15 @@ pub fn match_cuda_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_epi_with(tree, at, pick, true, true)
+    match_epi_with(tree, at, pick, true, true, false)
+}
+
+pub fn match_cuda_scaled_site<S: MmDims>(
+    tree: &Tree,
+    at: T,
+    pick: fn(&Tree, T) -> Option<S>,
+) -> Option<(S, Epi)> {
+    match_epi_with(tree, at, pick, true, true, true)
 }
 
 pub fn match_epi_site<S: MmDims>(
@@ -412,7 +525,7 @@ pub fn match_epi_site<S: MmDims>(
     at: T,
     pick: fn(&Tree, T) -> Option<S>,
 ) -> Option<(S, Epi)> {
-    match_epi_with(tree, at, pick, false, true)
+    match_epi_with(tree, at, pick, false, true, false)
 }
 
 pub fn gemv_epilogue(tree: &Tree, mut at: T) -> Option<(T, u32, f32, f32)> {

@@ -8,6 +8,7 @@ mod by_sum;
 mod cast;
 mod causal;
 pub mod gate;
+pub mod gate_down;
 pub mod gate_mm;
 mod gather;
 mod hadamard;
@@ -19,7 +20,7 @@ pub mod mean;
 pub mod neighbours;
 mod norm;
 mod radix;
-mod rope;
+pub mod rope;
 pub mod route;
 mod softmax;
 mod softmax_lanes;
@@ -31,7 +32,6 @@ pub use hadamard::{BLOCK, spin, spin_inline};
 pub use norm::rms_norm::RmsNorm;
 
 use tessera_lower::form::{Load as Stored, plain, writable};
-pub(crate) use tessera_lower::knob as __knob;
 use tessera_work::{Load, Ops};
 
 /// Coerces input and output forms to supported plain/writable float forms.

@@ -54,12 +54,12 @@ fn pipeline_script(entry: &str) -> String {
     )
 }
 
-/// One tile multiply, for a bare amdgcn compile.
-fn hip_probe() -> String {
+/// One tile multiply at `lanes`, for a bare amdgcn compile.
+fn hip_probe(lanes: usize) -> String {
     format!(
         "typedef unsigned u32;\n#define __device__\n#define __forceinline__ inline\n{}\n\
          void probe(tile_acc *c, tile_a a, tile_b b) {{ TILE_MMA(*c, a, b); }}\n",
-        tessera_lower::hip_tiles()
+        tessera_lower::hip_tiles(lanes)
     )
 }
 
@@ -75,7 +75,8 @@ fn toolkits_agree() {
     std::fs::write(dir.join("tiled.cu"), cuda).unwrap();
     std::fs::write(dir.join("parts.cu"), parts).unwrap();
     std::fs::write(dir.join("bf16.cu"), bf16).unwrap();
-    std::fs::write(dir.join("probe.cpp"), hip_probe()).unwrap();
+    std::fs::write(dir.join("probe.cpp"), hip_probe(32)).unwrap();
+    std::fs::write(dir.join("probe64.cpp"), hip_probe(64)).unwrap();
     std::fs::write(dir.join("tiled.metal"), metal).unwrap();
     std::fs::write(dir.join("tiled.mtlp-json"), pipeline_script(&entry)).unwrap();
     for row in rows() {
@@ -151,25 +152,31 @@ fn check_parts(listed: bool, target: &str, file: &str, dir: &Path) {
 /// clang's amdgcn backend shows the f16 wmma for the target.
 fn check_rocm(tile: &Option<[usize; 3]>, target: &str, dir: &Path) {
     let cpu = format!("-mcpu={target}");
-    let args = [
-        "-x",
-        "c++",
-        "--target=amdgcn-amd-amdhsa",
-        &cpu,
-        "-nogpulib",
-        "-O2",
-        "-S",
-        "-o",
-        "-",
-        "probe.cpp",
-    ];
-    let (built, asm) = run("clang++", &args, dir);
-    assert_eq!(built, tile.is_some(), "{target}: {asm}");
-    if tile.is_some() {
-        assert!(
-            asm.contains("v_wmma_f32_16x16x16_f16"),
-            "{target}: no wmma in the assembly"
-        );
+    for (probe, wave) in [
+        ("probe.cpp", "-mno-wavefrontsize64"),
+        ("probe64.cpp", "-mwavefrontsize64"),
+    ] {
+        let args = [
+            "-x",
+            "c++",
+            "--target=amdgcn-amd-amdhsa",
+            &cpu,
+            wave,
+            "-nogpulib",
+            "-O2",
+            "-S",
+            "-o",
+            "-",
+            probe,
+        ];
+        let (built, asm) = run("clang++", &args, dir);
+        assert_eq!(built, tile.is_some(), "{target} {wave}: {asm}");
+        if tile.is_some() {
+            assert!(
+                asm.contains("v_wmma_f32_16x16x16_f16"),
+                "{target} {wave}: no wmma in the assembly"
+            );
+        }
     }
 }
 

@@ -59,7 +59,7 @@ pub(crate) fn find(tree: &Tree, at: T, kind: Kind) -> Option<(Site, Reads)> {
         kept,
         sums: reads.sums.iter().map(|t| tree.elements(*t)).collect(),
         scalars,
-        knobs: tree.knobs.entries().to_vec(),
+        knobs: tree.knobs.resolved(),
     };
     Some((site, reads))
 }
@@ -100,7 +100,7 @@ fn matmul(tree: &Tree, at: T) -> Option<(Site, Reads)> {
         n: m.n,
         k: m.k,
         form: m.form.name().into(),
-        knobs: tree.knobs.entries().to_vec(),
+        knobs: tree.knobs.resolved(),
     };
     let reads = Reads {
         nodes: vec![m.x, m.w],

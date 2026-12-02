@@ -5,12 +5,12 @@ use tessera_engine::Settings;
 use tessera_tasks::Worker;
 use tessera_tasks::klein::Klein;
 
-pub static ENTRY: Entry = Entry {
+super::entry!(Entry {
     task: "image",
     pick: Pick::Class("Flux2KleinPipeline"),
     flags: &[Flag::count("--image-size", "<px>")],
     open,
-};
+});
 
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;

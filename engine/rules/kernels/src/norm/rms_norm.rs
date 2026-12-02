@@ -1,8 +1,8 @@
 //! RMS norm over rows, generated, plus fused pair RMS concat.
 
 use super::lane_norm::{
-    block_sum, block_sum_inline, block_threads, cache_trips, exact_trips, norm_knobs, row_needs,
-    row_shape, row_tag,
+    block_sum, block_sum_inline, block_threads, cache_trips, exact_trips, row_needs, row_shape,
+    row_tag,
 };
 use super::{MAX_WARPS, RowCfg, peel_row_slice};
 use crate::{WIDE, per_row};
@@ -90,8 +90,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 tessera_lower::rule!("rms_norm", propose);
-
-norm_knobs!("pair_rms_concat");
 
 /// Loads four values from the chosen branch.
 #[kernel]

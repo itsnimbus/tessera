@@ -146,6 +146,21 @@ pub fn page_keys(seed: [u64; 2], tokens: &[u32], page: usize) -> Vec<PageKey> {
     out
 }
 
+/// Chained content keys for shifted-token pages (`tokens[0..=(p + 1) * page]`).
+pub(crate) fn shifted_page_keys(seed: [u64; 2], tokens: &[u32], page: usize) -> Vec<PageKey> {
+    if page == 0 || tokens.len() <= page {
+        return Vec::new();
+    }
+    let full = (tokens.len() - 1) / page;
+    let mut cur = seed;
+    let mut out = Vec::with_capacity(full);
+    for p in 0..full {
+        cur = siphash_pair(cur, &tokens[p * page..(p + 1) * page]);
+        out.push(PageKey(siphash_pair(cur, &[tokens[(p + 1) * page]])));
+    }
+    out
+}
+
 /// Counters for one on-disk KV page store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreStats {
@@ -536,7 +551,9 @@ pub fn decode_msg(mut bytes: &[u8]) -> Option<DiskMsg> {
 /// Open multi-tier KV page cache bound to one engine layout.
 pub struct DiskKv {
     store: crate::tier::TieredStore,
+    base_seed: [u64; 2],
     pub seed: [u64; 2],
+    enabled: bool,
     pub page: usize,
     page_bytes: usize,
     scratch: Vec<u8>,
@@ -558,12 +575,29 @@ impl DiskKv {
         Some(
             crate::tier::TieredStore::open(cfg, rank, ranks).map(|store| Self {
                 store,
+                base_seed: seed,
                 seed,
+                enabled: true,
                 page,
                 page_bytes,
                 scratch: Vec::new(),
             }),
         )
+    }
+
+    /// Derives seed from layout seed and tag, or disables reuse.
+    pub fn reseed(&mut self, tag: Option<&[u32]>) {
+        match tag {
+            Some(words) => {
+                self.enabled = true;
+                self.seed = if words.is_empty() {
+                    self.base_seed
+                } else {
+                    siphash_pair(self.base_seed, words)
+                };
+            }
+            None => self.enabled = false,
+        }
     }
 
     /// Cache statistics snapshot.
@@ -573,13 +607,43 @@ impl DiskKv {
 
     /// Contiguous leading keys present on disk.
     pub fn prefix(&self, keys: &[PageKey]) -> usize {
+        if !self.enabled {
+            return 0;
+        }
         self.store.prefix(keys)
+    }
+
+    /// Local prefix match past `skip`: `(vram_pages, hit_pages)`.
+    pub fn prefix_local(&self, tokens: &[u32], skip: usize, shifted: bool) -> (usize, usize) {
+        let (vram, keys) = self.missing_keys_with(tokens, skip, shifted);
+        (vram, self.prefix(&keys))
+    }
+
+    fn keys_for(&self, tokens: &[u32], shifted: bool) -> Vec<PageKey> {
+        if shifted {
+            shifted_page_keys(self.seed, tokens, self.page)
+        } else {
+            page_keys(self.seed, tokens, self.page)
+        }
     }
 
     /// Disk keys for full pages past `skip` cached rows.
     pub fn missing_keys(&self, tokens: &[u32], skip: usize) -> (usize, Vec<PageKey>) {
+        self.missing_keys_with(tokens, skip, false)
+    }
+
+    /// Disk keys past `skip` cached rows, optionally shifted.
+    pub fn missing_keys_with(
+        &self,
+        tokens: &[u32],
+        skip: usize,
+        shifted: bool,
+    ) -> (usize, Vec<PageKey>) {
         let vram = skip / self.page;
-        let keys = page_keys(self.seed, tokens, self.page);
+        if !self.enabled {
+            return (vram, Vec::new());
+        }
+        let keys = self.keys_for(tokens, shifted);
         let rest = if keys.len() > vram {
             keys[vram..].to_vec()
         } else {
@@ -590,10 +654,23 @@ impl DiskKv {
 
     /// Physical-page and key pairs to spill for `history`.
     pub fn spill_pairs(&self, pages: &[u32], history: &[u32]) -> Vec<(u32, PageKey)> {
+        self.spill_pairs_with(pages, history, false)
+    }
+
+    /// Physical-page and key pairs to spill for `history`, optionally shifted.
+    pub fn spill_pairs_with(
+        &self,
+        pages: &[u32],
+        history: &[u32],
+        shifted: bool,
+    ) -> Vec<(u32, PageKey)> {
+        if !self.enabled {
+            return Vec::new();
+        }
         pages
             .iter()
             .copied()
-            .zip(page_keys(self.seed, history, self.page))
+            .zip(self.keys_for(history, shifted))
             .collect()
     }
 
@@ -611,6 +688,42 @@ impl DiskKv {
             .collect()
     }
 
+    /// Loads `count` KV pages past `vram` matching `tokens` into `pages`.
+    pub fn load_pages_for<E>(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+        io_err: impl FnMut(io::Error) -> E,
+        write: impl FnMut(&[u32], usize, &mut [u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.load_pages_for_with(pages, tokens, vram, count, false, io_err, write)
+    }
+
+    /// Loads `count` KV pages past `vram` matching `tokens`, optionally shifted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_pages_for_with<E>(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+        shifted: bool,
+        io_err: impl FnMut(io::Error) -> E,
+        write: impl FnMut(&[u32], usize, &mut [u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let (got_vram, keys) = self.missing_keys_with(tokens, vram * self.page, shifted);
+        if got_vram != vram || keys.len() < count {
+            return Ok(0);
+        }
+        let pairs = Self::load_pairs_slice(pages, keys, vram, count);
+        self.load_pairs(&pairs, io_err, write)
+    }
+
     /// Runs `msg` against this local store, returning `(count, sync)`.
     pub fn exec<E>(
         &mut self,
@@ -618,6 +731,10 @@ impl DiskKv {
         io_err: impl FnMut(io::Error) -> E,
         mut io: impl FnMut(bool, &[u32], usize, &mut [u8]) -> Result<(), E>,
     ) -> Result<(u32, bool), E> {
+        if !self.enabled {
+            let sync = !matches!(msg, DiskMsg::Save(_));
+            return Ok((0, sync));
+        }
         match msg {
             DiskMsg::Prefix(k) => Ok((self.prefix(k) as u32, true)),
             DiskMsg::Load(p) => Ok((
@@ -638,7 +755,7 @@ impl DiskKv {
         mut io_err: impl FnMut(io::Error) -> E,
         mut write: impl FnMut(&[u32], usize, &mut [u8]) -> Result<(), E>,
     ) -> Result<usize, E> {
-        if pairs.is_empty() || self.page_bytes == 0 {
+        if !self.enabled || pairs.is_empty() || self.page_bytes == 0 {
             return Ok(0);
         }
         let batch = ((64 << 20) / self.page_bytes).max(1).min(pairs.len());
@@ -677,7 +794,7 @@ impl DiskKv {
         mut io_err: impl FnMut(io::Error) -> E,
         mut read: impl FnMut(&[u32], usize, &mut [u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        if pairs.is_empty() || self.page_bytes == 0 {
+        if !self.enabled || pairs.is_empty() || self.page_bytes == 0 {
             return Ok(());
         }
         let todo: Vec<(u32, PageKey)> = pairs

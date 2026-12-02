@@ -146,6 +146,57 @@ pub struct Product {
     pub near: Option<Near>,
 }
 
+/// How a kernel takes the rows: whole, or in chunks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rows {
+    /// Rows one thread group sums.
+    pub cap: usize,
+    /// Each group sums `cap` rows of `cols` columns.
+    pub split: bool,
+    /// Columns one thread group sums.
+    pub cols: usize,
+}
+
+impl Rows {
+    /// `m` rows whole up to `most`, else chunks of `most`.
+    pub(crate) fn of(m: usize, most: usize, least: usize) -> Self {
+        match m > most {
+            true => Self {
+                cap: most,
+                split: true,
+                cols: 1,
+            },
+            false => Self {
+                cap: m.max(least),
+                split: false,
+                cols: 1,
+            },
+        }
+    }
+
+    /// Chunks of `rows` rows, `cols` columns to a group.
+    pub(crate) fn chunked(self, m: usize, rows: usize, cols: usize) -> Self {
+        match self.split {
+            true => Self {
+                cap: rows.min(m),
+                cols,
+                ..self
+            },
+            false => self,
+        }
+    }
+
+    /// The whole name or the split name of `kinds`.
+    pub(crate) fn kind(&self, kinds: [&'static str; 2]) -> &'static str {
+        kinds[usize::from(self.split)]
+    }
+}
+
+/// Whether the tile layouts do not fit the device's lanes.
+pub(crate) fn untiled(tree: &Tree) -> bool {
+    tree.lanes != tree.tile_lanes
+}
+
 /// The index of the output at `row` and `col`.
 pub fn place(row: Expr, col: Expr) -> Expr {
     let u64 = |e| Expr::cast(Ty::U64, e);
@@ -290,6 +341,91 @@ impl Product {
             unroll: 0,
             body: finish(&self.after, sum, place(Expr::var(row), col)),
         }
+    }
+
+    /// Thread groups per column: one, or one per chunk.
+    pub(crate) fn chunks(&self, rows: Rows) -> usize {
+        match rows.split {
+            true => self.m.div_ceil(rows.cap),
+            false => 1,
+        }
+    }
+
+    /// Rows the text fixes: none when split.
+    pub(crate) fn fixed_rows(&self, rows: Rows) -> usize {
+        match rows.split {
+            true => 0,
+            false => self.m,
+        }
+    }
+
+    /// The load key. Whole rows keep the plain key.
+    pub(crate) fn rows_key(&self, rows: Rows, extra: impl Hash) -> u64 {
+        match rows.split {
+            true => self.key_with((extra, "split")),
+            false => self.key_with(extra),
+        }
+    }
+
+    /// One launch. A split kernel also takes `m`.
+    pub(crate) fn rows_launch(&self, step: &Step, rows: Rows, shape: Shape) -> Vec<Launch> {
+        match rows.split {
+            true => self.launch(step, &[self.m, self.n, self.k], shape),
+            false => self.launch(step, &[self.n, self.k], shape),
+        }
+    }
+
+    /// Column sets: one thread group each, per chunk.
+    pub(crate) fn sets(&self, rows: Rows) -> usize {
+        self.n.div_ceil(rows.cols)
+    }
+
+    /// Whether 32 bits index every thread, `per` to a group.
+    pub(crate) fn indexed(&self, rows: Rows, per: usize) -> bool {
+        let groups = self.sets(rows).checked_mul(self.chunks(rows));
+        let threads = groups.and_then(|g| g.checked_mul(per));
+        threads.is_some_and(|t| u32::try_from(t).is_ok())
+    }
+
+    /// Chunk rows from `start` on, through the stages.
+    pub(crate) fn split_rows(&self, rows: Rows, sums: &str) -> Stmt {
+        let row = Expr::bin(BinOp::Add, Expr::var("base"), Expr::var("r"));
+        let loop_over = |var: &str, to: usize, body: Vec<Stmt>| Stmt::For {
+            var: var.into(),
+            from: Expr::Int(0),
+            to: Expr::Int(to as i64),
+            step: Expr::Int(1),
+            unroll: 0,
+            body,
+        };
+        let when = |cond: Expr, then: Vec<Stmt>| Stmt::If {
+            cond,
+            then,
+            els: Vec::new(),
+        };
+        let own = Expr::bin(BinOp::Ge, row.clone(), Expr::var("start"));
+        if rows.cols == 1 {
+            let sum = Expr::index(Expr::var(sums), Expr::var("r"));
+            let at = place(row, Expr::var("col"));
+            return loop_over("r", rows.cap, vec![when(own, finish(&self.after, sum, at))]);
+        }
+        // Sums lie row by row, `cols` to a row.
+        let cols = Expr::Int(rows.cols as i64);
+        let j = Expr::bin(BinOp::Mul, Expr::var("r"), cols);
+        let sum = Expr::index(Expr::var(sums), Expr::bin(BinOp::Add, j, Expr::var("c")));
+        let col = Expr::bin(BinOp::Add, Expr::var("col"), Expr::var("c"));
+        let inside = Expr::bin(BinOp::Lt, col.clone(), Expr::var("n"));
+        let store = when(inside, finish(&self.after, sum, place(row, col)));
+        let across = loop_over("c", rows.cols, vec![store]);
+        loop_over("r", rows.cap, vec![when(own, vec![across])])
+    }
+
+    /// `read_bytes`, with `w` streamed once per chunk.
+    pub(crate) fn chunk_reads(&self, chunks: usize) -> Vec<f64> {
+        let mut reads = self.read_bytes();
+        let again = (1..chunks).map(|_| self.form.bytes(self.n * self.k) as f64);
+        reads.splice(2..2, again);
+        reads
     }
 
     /// The tree under an entry name that hashes its text.

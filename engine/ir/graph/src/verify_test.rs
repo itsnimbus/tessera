@@ -138,15 +138,15 @@ fn bad_ops_refused() {
     let (mut g, [_, x, ..]) = mlp_with(Replicated, Replicated);
     push(&mut g, Op::Cast(DType::I32), &[x]);
     whole_cases().into_iter().for_each(|c| refused(&g, c));
-    let (g, _) = mlp_with(Split { axis: 0 }, Split { axis: 1 });
+    let (g, _) = mlp_with(Placement::split(0), Placement::split(1));
     split_cases().into_iter().for_each(|c| refused(&g, c));
 }
 
 #[test]
 fn reduce_makes_partials_whole() {
     use Placement::*;
-    let (mut g, [_, x, _, u, d]) = mlp_with(Split { axis: 0 }, Split { axis: 1 });
-    assert_eq!(g.node(u).ty.placement, Split { axis: 1 });
+    let (mut g, [_, x, _, u, d]) = mlp_with(Placement::split(0), Placement::split(1));
+    assert_eq!(g.node(u).ty.placement, Placement::split(1));
     assert_eq!(g.node(d).ty.placement, Partial);
     let whole = push(&mut g, Op::Row(Row(vec![Stage::AllReduce])), &[d]);
     push(&mut g, Op::Row(Row(vec![Stage::Add])), &[x, whole]);

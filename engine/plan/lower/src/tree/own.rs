@@ -5,11 +5,11 @@ use crate::Share;
 use crate::form::{F32_FORM, Load, writable};
 use crate::select::Home;
 use crate::tree::{Node, RING_CHUNK, T, Term, Tree};
-use crate::{Error, Size};
+use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
-    DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Select, Stage, View,
+    DType, DimExpr, DimName, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select, Stage, View,
 };
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
@@ -82,6 +82,84 @@ pub fn sliding_ring_slack(g: &Graph) -> usize {
         }
     }
     slack
+}
+
+/// Restricts split or group axes of `extents` to this rank.
+pub(crate) fn split_extents(
+    n: &tessera_graph::Node,
+    extents: &mut [Extent],
+    parts: &Parts,
+    rank: u32,
+) -> Result<Option<Share>, Error> {
+    if parts.ranks() <= 1 {
+        return Ok(None);
+    }
+    let bad = |ax| {
+        Error::from(Size::Split {
+            axis: ax,
+            shape: n.ty.shape.clone(),
+            parts: parts.clone(),
+        })
+    };
+    match n.ty.placement {
+        Placement::Split { axis, groups } => {
+            let a = axis as usize;
+            let whole = extents[a].most();
+            let fixed = extents[a] == Extent::Fixed(whole);
+            let (first, count) = parts
+                .split_part(whole, groups, rank as usize)
+                .filter(|_| fixed)
+                .ok_or_else(|| bad(a))?;
+            extents[a] = Extent::Fixed(count);
+            let inner = extents[a + 1..].iter().map(Extent::most).product();
+            Ok(Some(Share {
+                axis,
+                first,
+                count,
+                whole,
+                inner,
+                outer_axis: None,
+            }))
+        }
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => {
+            let a = axis as usize;
+            let (ep, tp_rank, ep_rank) = parts.group(tp, rank as usize).ok_or_else(|| bad(a))?;
+            let whole = extents[a].most();
+            let fixed = extents[a] == Extent::Fixed(whole);
+            let (first, count) = Parts::even(tp as usize)
+                .split_part(whole, groups, tp_rank)
+                .filter(|_| fixed)
+                .ok_or_else(|| bad(a))?;
+            extents[a] = Extent::Fixed(count);
+            let outer_axis = if outer == Outer::Split {
+                let whole0 = extents[0].most();
+                let fixed0 = extents[0] == Extent::Fixed(whole0);
+                let (first0, count0) = Parts::even(ep)
+                    .part(whole0, ep_rank)
+                    .filter(|_| fixed0)
+                    .ok_or_else(|| bad(0))?;
+                extents[0] = Extent::Fixed(count0);
+                Some([first0, count0, whole0])
+            } else {
+                None
+            };
+            let inner = extents[a + 1..].iter().map(Extent::most).product();
+            Ok(Some(Share {
+                axis,
+                first,
+                count,
+                whole,
+                inner,
+                outer_axis,
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Restricts the owned axis of `extents` to this rank's share.
@@ -307,22 +385,26 @@ impl<'a> Tree<'a> {
         self.kept_rings = kept_rings;
     }
 
-    /// A rotated weight's leaves: codes, `suh` and `svh`.
+    /// A rotated 2-D weight's leaves: codes, `suh` and `svh`.
     pub(super) fn turned(
         &mut self,
         weight: u32,
         (shape, extents): (&[usize], &[Extent]),
         share: Option<Share>,
+        form: &'static dyn Load,
         codes: &'static dyn Load,
         from: NodeId,
-    ) -> [T; 3] {
-        let leaf = |part: u8, axis: usize, form: &'static dyn Load| {
+    ) -> Result<[T; 3], Unsupported> {
+        let (&[rows, cols], &[e_rows, e_cols]) = (shape, extents) else {
+            return Err(Unsupported::TurnedRank {
+                node: from.0 as usize,
+                form: form.name(),
+                rank: shape.len(),
+            });
+        };
+        let leaf = |part: u8, dims, f: &'static dyn Load| {
             let term = Term::Leaf(Home::Part(weight, part));
-            let dims = match part {
-                0 => (shape.to_vec(), extents.to_vec()),
-                _ => (vec![shape[axis]], vec![extents[axis]]),
-            };
-            Node::new(term, Vec::new(), dims, form, from)
+            Node::new(term, Vec::new(), dims, f, from)
         };
         let along = |axis: u32| {
             let cut = |s: Share| Share {
@@ -332,12 +414,14 @@ impl<'a> Tree<'a> {
             };
             share.filter(|s| s.axis == axis).map(cut)
         };
-        let f32 = crate::form::F32_FORM;
-        [
-            self.add(leaf(0, 0, codes), share),
-            self.add(leaf(1, 1, f32), along(1)),
-            self.add(leaf(2, 0, f32), along(0)),
-        ]
+        Ok([
+            self.add(
+                leaf(0, (vec![rows, cols], vec![e_rows, e_cols]), codes),
+                share,
+            ),
+            self.add(leaf(1, (vec![cols], vec![e_cols]), F32_FORM), along(1)),
+            self.add(leaf(2, (vec![rows], vec![e_rows]), F32_FORM), along(0)),
+        ])
     }
 
     /// `x` through a rotated matmul: scale, turn, codes, turn, scale.
@@ -436,11 +520,11 @@ impl<'a> Tree<'a> {
             .iter()
             .map(|e| e.value(&self.g.dims, &size).map(|n| n as usize))
             .collect::<Option<_>>()?;
-        if let Placement::Split { axis } = k.placement
+        if let Placement::Split { axis, groups } = k.placement
             && self.parts.ranks() > 1
         {
             let a = axis as usize;
-            shape[a] = self.part(shape[a])?.1;
+            shape[a] = self.split_part(shape[a], groups)?.1;
         }
         Some(shape)
     }
@@ -680,4 +764,67 @@ pub(crate) fn mla_int4_plan(
         rot_out,
         rot_prefix_out,
     }
+}
+
+/// Whether `op` carries float elements unchanged without arithmetic.
+fn exact_carry(op: &Op) -> bool {
+    match op {
+        Op::View(_) | Op::Select(Select::Take | Select::Gather) => true,
+        Op::Row(r) => {
+            !r.0.is_empty()
+                && r.0
+                    .iter()
+                    .all(|s| matches!(s, Stage::AllGather | Stage::GatherRows | Stage::OwnRows))
+        }
+        _ => false,
+    }
+}
+
+/// Float nodes carrying integer round-trips that must stay f32.
+pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
+    let len = g.nodes.len();
+    let mut fwd = vec![false; len];
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.op == Op::Cast(DType::F32)
+            && n.args
+                .first()
+                .is_some_and(|a| !g.nodes[a.0 as usize].ty.dtype.is_float())
+        {
+            fwd[i] = true;
+            continue;
+        }
+        if !n.ty.dtype.is_float() || !exact_carry(&n.op) {
+            continue;
+        }
+        fwd[i] = match &n.op {
+            Op::View(_) => n.args.iter().any(|a| fwd[a.0 as usize]),
+            _ => n.args.first().is_some_and(|a| fwd[a.0 as usize]),
+        };
+    }
+    let mut bwd = vec![false; len];
+    for (i, n) in g.nodes.iter().enumerate().rev() {
+        if let Op::Cast(to) = n.op
+            && !to.is_float()
+            && let Some(a) = n.args.first()
+        {
+            bwd[a.0 as usize] = true;
+            continue;
+        }
+        if !bwd[i] || !n.ty.dtype.is_float() || !exact_carry(&n.op) {
+            continue;
+        }
+        match &n.op {
+            Op::View(_) => {
+                for a in &n.args {
+                    bwd[a.0 as usize] = true;
+                }
+            }
+            _ => {
+                if let Some(a) = n.args.first() {
+                    bwd[a.0 as usize] = true;
+                }
+            }
+        }
+    }
+    (0..len).map(|i| fwd[i] && bwd[i]).collect()
 }

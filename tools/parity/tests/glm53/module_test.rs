@@ -9,7 +9,7 @@ use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Composite, F16, MoeShard, Parts};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
-use tessera_lower::{Cluster, Device, Limits, Pins, Platform, Rule, Weight, lower};
+use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Rule, Weight, lower};
 use tessera_models::mla::{Config, RotatedMoe, Routed, stepper};
 use tessera_recipe::Recipe;
 use tessera_run::Loopback;
@@ -151,7 +151,7 @@ fn takes_routed(book: &str, id: u32) {
         .adding(rule())
         .pinned(pins(book))
         .favoring(NAME);
-    device.platform = Platform::assumed(Limits::assumed());
+    device.platform = Platform::assumed(Limits::assumed()).into();
     let sizes = [(Seqs, 2), (Rows, ROWS as u64), (Context, 16)];
     let plan = lower(&step, 0, &sizes, &device).unwrap();
     let taken: Vec<_> = plan.steps.iter().filter(|s| s.rule == NAME).collect();
@@ -196,7 +196,7 @@ fn module_takes_shards() {
             .favoring(NAME)
             .zoned(Cluster::mesh(ranks, tessera_lower::ZoneKind::Gpu))
             .ranked((0..ranks as u32).collect());
-        device.platform = Platform::assumed(Limits::assumed());
+        device.platform = Platform::assumed(Limits::assumed()).into();
         let routed = (c.stack.layers - c.dense_layers) as usize;
         let sizes = [(Seqs, 2), (Rows, ROWS as u64), (Context, 16)];
         for rank in 0..ranks as u32 {
@@ -255,12 +255,8 @@ fn module_reaches_engine() {
     for settings in runs() {
         let engine = Engine::open(step.clone(), 16, &choices, &settings).unwrap();
         let wanted = (settings.gpu() == Some(Backend::Cuda)).then_some(&routed);
-        assert_eq!(
-            engine.kernels().get(KERNELS[0]),
-            wanted,
-            "{}",
-            engine.device()
-        );
+        let device = engine.device();
+        assert_eq!(engine.kernels().get(KERNELS[0]), wanted, "{device}");
     }
 }
 
@@ -359,19 +355,132 @@ fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
                 );
                 plans.push(p);
             }
-            let mut r = Loopback::open(&plans, settings).unwrap();
-            for (i, (f, p)) in stored.iter().enumerate() {
-                match p {
-                    Some(p) => r.load_weight(i as u32, p).unwrap(),
-                    None => r.load(i as u32, f.view()).unwrap(),
-                }
+            let tag = format!("{book} moe={moe:?} rows={rows}");
+            check_parity(&plans, settings, &stored, &x, want, &tag);
+        }
+    }
+}
+
+/// Run `plans` on `settings` and compare with interpreter `want`.
+fn check_parity(
+    plans: &[Plan],
+    settings: &Settings,
+    stored: &[(Tensor, Option<Weight>)],
+    x: &Tensor,
+    want: &[f32],
+    tag: &str,
+) {
+    let mut r = Loopback::open(plans, settings).unwrap();
+    for (i, (f, p)) in stored.iter().enumerate() {
+        match p {
+            Some(p) => r.load_weight(i as u32, p).unwrap(),
+            None => r.load(i as u32, f.view()).unwrap(),
+        }
+    }
+    let got = r.run(&[x.view()]).unwrap().remove(0);
+    let got = got.floats().unwrap();
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let (off, cos) = (max_abs_diff(got, want) / scale, cosine_f32(got, want));
+    eprintln!("{tag}: off {off:e} cos {cos}");
+    assert!(off < 1e-3 && cos > 0.9999, "{tag}: off {off:e} cos {cos}");
+}
+
+/// Router cutoffs and 288-thread finish bounds match interpreter.
+#[test]
+fn route_cutoff_matches_interp() {
+    check_route_cutoffs();
+}
+
+/// Exercise 256-expert bf16 router cutoffs and finish bounds.
+fn check_route_cutoffs() {
+    let mut c = small();
+    c.stack.hidden = 512;
+    c.stack.ffn = 256;
+    c.experts = 256;
+    c.top_k = 8;
+    let g = block_of(&c);
+    let mut draws = Noise(19);
+    let mut stored = stored(&g, &mut draws, "_mul1");
+    let pins = pins("_mul1").pin("*moe*.router", named("bf16").unwrap());
+    let router_at = g
+        .weights
+        .iter()
+        .position(|w| pins.form(&w.path).name() == "bf16")
+        .unwrap();
+    let rvals: Vec<f32> = stored[router_at]
+        .0
+        .floats()
+        .unwrap()
+        .iter()
+        .map(|v| bf16(*v))
+        .collect();
+    stored[router_at].0 = Tensor::f32(stored[router_at].0.shape.clone(), rvals);
+    let bias_at = g
+        .weights
+        .iter()
+        .position(|w| matches!(w.path.last(), Some(tessera_graph::PathSeg::Field(f)) if f == "router_bias"))
+        .unwrap();
+    let bvals: Vec<f32> = (0..256)
+        .map(|e| {
+            if e < 64 {
+                -8.0
+            } else if e >= 248 {
+                4.0 + (e - 248) as f32 * 0.25
+            } else {
+                0.0
             }
-            let got = r.run(&[x.view()]).unwrap().remove(0);
-            let got = got.floats().unwrap();
-            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let (off, cos) = (max_abs_diff(got, want) / scale, cosine_f32(got, want));
-            eprintln!("{book} moe={moe:?} rows={rows}: off {off:e} cos {cos}");
-            assert!(off < 1e-3 && cos > 0.9999, "off {off:e} cos {cos}");
+        })
+        .collect();
+    stored[bias_at].0 = Tensor::f32(stored[bias_at].0.shape.clone(), bvals);
+    let floats: Vec<Tensor> = stored.iter().map(|(t, _)| t.clone()).collect();
+    let hidden = c.stack.hidden as usize;
+
+    let cases: &[(usize, &[&str], &str)] = &[
+        (7, &["glm53_moe:use_mx8=0"], "glm53_route_tc_bf16"),
+        (
+            7,
+            &["glm53_moe:use_mx8=0", "glm53_moe:route_tc_max_rows=0"],
+            "glm53_route",
+        ),
+        (
+            4,
+            &[
+                "glm53_moe:use_mx8=0",
+                "glm53_moe:route_gemv_rows=2",
+                "glm53_moe:route_tc_max_rows=0",
+            ],
+            "glm53_route",
+        ),
+        (
+            4,
+            &[
+                "glm53_moe:use_mx8=0",
+                "glm53_moe:use_fc2_pf=0",
+                "glm53_moe:finish_min_blocks=4",
+            ],
+            "glm53_route_gemv",
+        ),
+    ];
+
+    for &(rows, knob_specs, want_route) in cases {
+        let x = Tensor::f32(
+            vec![rows, hidden],
+            (0..rows * hidden).map(|_| draws.draw() * 0.25).collect(),
+        );
+        let want = run(&g, &floats, 0, std::slice::from_ref(&x)).unwrap();
+        let want = want[0].floats().unwrap();
+        for settings in runs().iter().filter(|s| s.gpu() == Some(Backend::Cuda)) {
+            let mut dev = Device::guess(settings)
+                .adding(rule())
+                .favoring(NAME)
+                .pinned(pins.clone());
+            for spec in knob_specs {
+                dev.knobs.parse(spec).unwrap();
+            }
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+            assert_eq!(plan.steps[0].kernel.name(), want_route);
+            let tag = format!("cutoff rows={rows} knobs={knob_specs:?}");
+            check_parity(&[plan], settings, &stored, &x, want, &tag);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! A Hugging Face model directory: graph, weights, tokenizer, chat config.
 
 mod arch;
+mod df2p;
 pub mod dflash;
 #[cfg(test)]
 mod dflash_test;
@@ -27,7 +28,7 @@ pub mod sprite;
 pub mod taps;
 
 pub use arch::architectures;
-pub use repack::{repack_bundle, repack_head};
+pub use repack::{repack_head, repack_weights};
 
 use names::Rule;
 use serde::Deserialize;
@@ -140,18 +141,10 @@ impl Weights {
     }
 }
 
-/// Supported multimodal vision tower architectures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VisionKind {
-    Hy4,
-    Glm53,
-    Qwen35,
-}
-
 /// Vision tower descriptor paired with a multimodal decoder bundle.
 #[derive(Clone, Debug)]
 pub struct DecoderVision {
-    pub kind: VisionKind,
+    pub kind: &'static str,
     pub dir: std::path::PathBuf,
     pub vision_path: Option<std::path::PathBuf>,
     pub manifest: Option<String>,
@@ -171,13 +164,41 @@ pub struct LoadedVision {
     pub newline: Option<Vec<f32>>,
 }
 
+/// One registered multimodal vision tower weight loader.
+pub(crate) struct VisionLoader {
+    pub kind: &'static str,
+    pub load: fn(&DecoderVision) -> Result<LoadedVision, Failure>,
+}
+
+arch::gather! {
+    /// Every vision tower loader registered in this crate.
+    #[gather]
+    pub(crate) static VISION_LOADERS: scattered_collect::ScatteredSlice<VisionLoader>;
+}
+
+/// Registers a vision tower weight loader by kind name.
+macro_rules! vision {
+    ($kind:literal, $load:expr $(,)?) => {
+        const _: () = {
+            $crate::arch::scatter! {
+                #[scatter($crate::VISION_LOADERS)]
+                static LOADER: $crate::VisionLoader = $crate::VisionLoader {
+                    kind: $kind,
+                    load: $load,
+                };
+            }
+        };
+    };
+}
+pub(crate) use vision;
+
 /// Loads vision tower weights from a `DecoderVision` descriptor.
-pub fn load_vision(vis: &DecoderVision) -> Result<LoadedVision, Box<dyn Error + Send + Sync>> {
-    match vis.kind {
-        VisionKind::Hy4 => family::hy4::load_vision(vis),
-        VisionKind::Glm53 => family::mla::load_vision(vis),
-        VisionKind::Qwen35 => family::qwen35::load_vision(vis),
-    }
+pub fn load_vision(vis: &DecoderVision) -> Result<LoadedVision, Failure> {
+    let loader = VISION_LOADERS
+        .iter()
+        .find(|l| l.kind == vis.kind)
+        .ok_or_else(|| format!("unknown vision kind `{}`", vis.kind))?;
+    (loader.load)(vis)
 }
 
 pub struct Bundle {
@@ -456,7 +477,10 @@ pub(crate) fn pull_raw(
             forms.push(item.form);
             loaded.push(item);
         }
-        return Ok((loaded, gguf::pins(graph, &forms, layers)));
+        return Ok((
+            loaded,
+            attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims),
+        ));
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<Slot> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
@@ -482,7 +506,10 @@ pub(crate) fn pull_raw(
         forms.push(item.form);
         loaded.push(item);
     }
-    Ok((loaded, gguf::pins(graph, &forms, layers)))
+    Ok((
+        loaded,
+        attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims),
+    ))
 }
 
 /// As `pull`, reading only each rank's slice when `shares` says.
@@ -514,7 +541,24 @@ pub fn pins(
         let slice = by_name[c.name.as_str()];
         forms.push(form(slice.stored, !c.parts.is_empty())?);
     }
-    Ok(gguf::pins(graph, &forms, layers))
+    Ok(attach_mixed(
+        gguf::pins(graph, &forms, layers),
+        graph,
+        offer,
+        &claims,
+    ))
+}
+
+fn attach_mixed(mut pins: Pins, graph: &Graph, offer: &dyn Offer, claims: &[names::Claim]) -> Pins {
+    for (at, c) in claims.iter().enumerate() {
+        if let Some(widths) = offer.mixed_widths(&c.name) {
+            pins.mixed.insert(
+                tessera_engine::PathSeg::dotted(&graph.weights[at].path),
+                widths,
+            );
+        }
+    }
+    pins
 }
 
 /// A slice's form. A `set` joins many slices.

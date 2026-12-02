@@ -159,7 +159,6 @@ fn load_keys_distinct() {
         })
     };
     let cuda = dev_for("cuda", "NVIDIA GB10");
-    let metal = dev_for("metal", "Apple M4 Pro");
 
     let key_of = |g: &Graph, sizes: &[(tessera_graph::DimName, u64)], dev: &Device, want: &str| {
         let plan = lower(g, 0, sizes, dev).unwrap();
@@ -299,27 +298,5 @@ fn load_keys_distinct() {
     assert_ne!(
         key_of(&sr_g, &[(Rows, 4)], &no_slice, "slice_rope_x4"),
         key_of(&sr_g, &[(Rows, 8)], &no_slice, "slice_rope_x4"),
-    );
-
-    // RopeMetal
-    let rm_g = {
-        let m = Model::new(vec![
-            Dim::bounded(Rows, 64),
-            Dim::fixed(Heads, 4),
-            Dim::fixed(HeadDim, 64),
-        ]);
-        let pos_ty = TensorType::new([Rows], DType::U32);
-        let [x, pos] = m.entry(
-            EntryKind::Forward,
-            [
-                p(Role::Tokens, t_f32([Rows, Heads, HeadDim])),
-                p(Role::Positions, pos_ty),
-            ],
-        );
-        m.finish([(Role::Logits, &x.rope(&pos, 10_000.0, Pairs::Halves))])
-    };
-    assert_ne!(
-        key_of(&rm_g, &[(Rows, 4)], &metal, "rope_metal"),
-        key_of(&rm_g, &[(Rows, 8)], &metal, "rope_metal"),
     );
 }

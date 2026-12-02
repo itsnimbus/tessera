@@ -16,6 +16,7 @@ guided = ["dep:tessera-grammar", "tessera-grammar/llguidance"]
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+scattered-collect = "0.22"
 tessera-bundle = { workspace = true }
 tessera-tokenize = { workspace = true }
 tessera-chat = { workspace = true }

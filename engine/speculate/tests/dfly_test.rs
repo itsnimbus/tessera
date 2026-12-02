@@ -31,10 +31,9 @@ fn synth_weights(g: &Graph, mut s: u64) -> Vec<Weight> {
         .collect()
 }
 
-fn small_dfly_pair() -> (Graph, Graph, Graph, dfly::DflyConfig) {
-    let mut cfg = hy4::Config::hy4_small();
+fn dfly_pair(mut cfg: hy4::Config, max_context: u64) -> (Graph, Graph, Graph, dfly::DflyConfig) {
     cfg.stack.max_seqs = 1;
-    cfg.stack.max_context = 32;
+    cfg.stack.max_context = max_context;
     let dcfg = dfly::DflyConfig {
         layers: 1,
         vocab: cfg.stack.vocab,
@@ -53,7 +52,7 @@ fn small_dfly_pair() -> (Graph, Graph, Graph, dfly::DflyConfig) {
         target_kv_layers: vec![1],
         draft_k: 3,
         slots: 1,
-        max_context: 32,
+        max_context,
     };
     let mut plain_cfg = cfg.clone();
     plain_cfg.stack.taps.clear();
@@ -62,6 +61,10 @@ fn small_dfly_pair() -> (Graph, Graph, Graph, dfly::DflyConfig) {
     let tapped_g = hy4::stepper::<PlainLatent>(&cfg);
     let dfly_g = dfly::stepper(&dcfg);
     (plain_g, tapped_g, dfly_g, dcfg)
+}
+
+fn small_dfly_pair() -> (Graph, Graph, Graph, dfly::DflyConfig) {
+    dfly_pair(hy4::Config::hy4_small(), 32)
 }
 
 fn load_drafter(drafter: &mut DflyDrafter, weights: &[Weight]) {
@@ -193,4 +196,44 @@ fn dfly_tp_matches_target() {
     target.dismiss().unwrap();
     follower.join().unwrap();
     assert_eq!(spec_toks, ref_toks);
+}
+
+fn check_dfly_ring_parity(cfg: hy4::Config, steps: usize) {
+    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair(cfg, 4096);
+    let target_w = synth_weights(&plain_g, 11);
+    let dfly_w = synth_weights(&dfly_g, 29);
+    let (settings, recipe) = (Settings::default(), Recipe::default());
+    let mut base = Engine::open(plain_g, 4096, &recipe, &settings).unwrap();
+    base.load(&target_w).unwrap();
+    assert!(
+        base.stateful(),
+        "hy4_small at ctx=4096 must use a sliding ring"
+    );
+    let mut ref_toks = Vec::new();
+    base.generate(sample_req(steps), &mut |ev| {
+        if let Event::Token(t) = ev {
+            ref_toks.push(t);
+        }
+    })
+    .unwrap();
+    let mut target = Engine::open(tapped_g, 4096, &recipe, &settings).unwrap();
+    target.load(&target_w).unwrap();
+    assert!(target.stateful());
+    let mut drafter = DflyDrafter::open(dfly_g, 4096, dcfg.mask_token, &recipe, &settings).unwrap();
+    load_drafter(&mut drafter, &dfly_w);
+    let mut spec = DflySpeculate::new(&mut target, &mut drafter)
+        .unwrap()
+        .with_spec_len(SpecLen::fixed(dcfg.draft_k as usize))
+        .with_prefill_chunk(4);
+    assert_eq!(collect_spec(&mut spec, steps), ref_toks);
+}
+
+#[test]
+fn dfly_sliding_ring_parity() {
+    check_dfly_ring_parity(hy4::Config::hy4_small(), 12);
+}
+
+#[test]
+fn dfly_sparse_ring_parity() {
+    check_dfly_ring_parity(hy4::Config::hy4_small_sparse(), 20);
 }

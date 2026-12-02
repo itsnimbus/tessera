@@ -21,7 +21,13 @@ fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
 fn mean_mix_wide_match() {
     let mut noise = Noise(113);
     let forms: [&'static dyn Stored; 2] = [F32_FORM, BF16_FORM];
-    for &(rows, count, inner) in &[(7usize, 8usize, 64usize), (5, 4, 7)] {
+    for &(rows, count, inner) in &[
+        (7usize, 8usize, 64usize),
+        (5, 4, 7),
+        (1, 3072, 1),
+        (8, 3072, 1),
+        (4, 127, 1),
+    ] {
         for &weighted in &[false, true] {
             for &form in &forms {
                 let model = Model::new(vec![
@@ -210,6 +216,26 @@ fn mix_join_expand() {
         let got = runner.run(&views).unwrap().remove(0);
         let diff = max_abs_diff(got.floats().unwrap(), want2[0].floats().unwrap());
         assert!(diff < 1e-4, "mix_expand + strided norm diff={diff:e}");
+    }
+}
+
+#[test]
+fn clip_lane_threshold() {
+    let settings = tessera_run_device::testing::host();
+    let mut dev = Device::guess(&settings).favoring("lane_l2_clip");
+    dev.knobs.parse("l2_clip:lane_min=8,rows=3..4").unwrap();
+    for (rows, width, lane) in [(3, 8, true), (2, 8, false), (3, 10, false), (3, 4, false)] {
+        let m = Model::new(vec![Dim::bounded(Rows, 4), Dim::fixed(Hidden, width)]);
+        let [x] = m.entry(
+            EntryKind::Forward,
+            [Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, Hidden], DType::F32),
+            }],
+        );
+        let g = m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))]);
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        assert_eq!(plan.steps[0].rule == "lane_l2_clip", lane);
     }
 }
 

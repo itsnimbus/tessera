@@ -1,12 +1,15 @@
 //! Tensor parallel splits matmuls. Expert parallel splits sets.
 
-use crate::infer::{infer, poly};
+mod ragged;
+
+use crate::infer::{infer, keeps_zero, poly};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
 use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
 use crate::types::{Outer, Placement};
 use crate::verify::{VerifyError, verify};
+use ragged::{claimed_weights, meets_min, try_ragged};
 
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
@@ -76,7 +79,7 @@ pub fn shard_mode(
         };
         let tried = settle(tried, &out);
         // The sum is the new node behind this one.
-        if adopt(&mut out, tried, fit, Some(&mut whole)) {
+        if adopt(&mut out, tried, fit, 0, Some(&mut whole)) {
             at += 1;
         }
     }
@@ -96,15 +99,14 @@ pub fn shard_mode(
                 continue;
             };
             let tried = settle(tried, &out);
-            if adopt(&mut out, tried, fit, None) {
+            if adopt(&mut out, tried, fit, 256, None) {
                 at += 1;
             }
         }
     }
     let routed = route(&out);
-    adopt(&mut out, routed, fit, Some(&mut whole));
-    let gathered = gather(&out);
-    adopt(&mut out, gathered, fit, Some(&mut whole));
+    adopt(&mut out, routed, fit, 0, Some(&mut whole));
+    gather(&mut out, fit, &mut whole);
     if let Ok(merged) = retype(&merge(&out)) {
         out = merged;
     }
@@ -150,46 +152,68 @@ fn feeders(g: &Graph, at: usize) -> Vec<u32> {
     found
 }
 
+/// Adopts `tried` into `out` when it types, with ragged fallback.
+pub fn adopt_split(out: &mut Graph, tried: Graph, parts: &Parts, shares: &Shares) -> bool {
+    let fit = Fit { parts, shares };
+    adopt(out, tried, &fit, 0, None)
+}
+
 /// Takes `tried` if it types and fits `fit`.
-fn adopt(out: &mut Graph, tried: Graph, fit: &Fit, whole: Option<&mut Vec<Whole>>) -> bool {
+fn adopt(
+    out: &mut Graph,
+    tried: Graph,
+    fit: &Fit,
+    min_part: usize,
+    whole: Option<&mut Vec<Whole>>,
+) -> bool {
+    let claimed = claimed_weights(out, &tried);
     let why = match retype(&tried) {
         Ok(typed) => match misfit(&typed, fit) {
-            None => {
+            None if meets_min(&typed, &claimed, fit.parts, min_part) => {
                 *out = typed;
                 return true;
             }
-            Some(why) => why,
+            err => {
+                if let Some(ragged) = try_ragged(&typed, &tried, &claimed, fit, min_part) {
+                    *out = ragged;
+                    return true;
+                }
+                err.unwrap_or_else(|| format!("split below minimum width {min_part}"))
+            }
         },
         Err(e) => e.to_string(),
     };
     let Some(whole) = whole else {
         return false;
     };
-    let claimed = (out.weights.iter().zip(&tried.weights))
-        .enumerate()
-        .filter(|(_, (was, now))| was.ty.placement != now.ty.placement);
-    for (w, _) in claimed {
-        let why = why.clone();
+    for w in claimed {
         whole.push(Whole {
             weight: w as u32,
-            why,
+            why: why.clone(),
         });
     }
     false
 }
 
 /// The ranks' parts, and whether a weight's form shares them.
-struct Fit<'a> {
-    parts: &'a Parts,
-    shares: &'a Shares<'a>,
+pub(crate) struct Fit<'a> {
+    pub(crate) parts: &'a Parts,
+    pub(crate) shares: &'a Shares<'a>,
 }
 
 /// Checks one split `axis` of node `n` against `parts`.
-fn axis_misfit(g: &Graph, n: &Node, axis: u32, parts: &Parts, shares: &Shares) -> Option<String> {
+fn axis_misfit(
+    g: &Graph,
+    n: &Node,
+    axis: u32,
+    groups: u32,
+    parts: &Parts,
+    shares: &Shares,
+) -> Option<String> {
     let shape = &n.ty.shape;
     let at = axis as usize;
     let whole = poly(&g.dims, &shape.0[at]).ok()?.as_const();
-    let Some(counts) = whole.and_then(|s| parts.counts(s as usize)) else {
+    let Some(counts) = whole.and_then(|s| parts.split_counts(s as usize, groups)) else {
         return Some(format!(
             "axis {axis} of {shape} does not divide by {:?}",
             parts.0
@@ -221,25 +245,30 @@ fn axis_misfit(g: &Graph, n: &Node, axis: u32, parts: &Parts, shares: &Shares) -
 }
 
 /// The first split `fit` cannot divide or share.
-fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
+pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
     for n in &g.nodes {
         match n.ty.placement {
-            Placement::Split { axis } => {
-                if let Some(why) = axis_misfit(g, n, axis, fit.parts, fit.shares) {
+            Placement::Split { axis, groups } => {
+                if let Some(why) = axis_misfit(g, n, axis, groups, fit.parts, fit.shares) {
                     return Some(why);
                 }
             }
-            Placement::Group { axis, tp, outer } => {
+            Placement::Group {
+                axis,
+                tp,
+                outer,
+                groups,
+            } => {
                 let Some((ep, _, _)) = fit.parts.group(tp, 0) else {
                     return Some(format!("group tp {tp} does not fit {:?}", fit.parts.0));
                 };
                 let tp_parts = Parts::even(tp as usize);
-                if let Some(why) = axis_misfit(g, n, axis, &tp_parts, fit.shares) {
+                if let Some(why) = axis_misfit(g, n, axis, groups, &tp_parts, fit.shares) {
                     return Some(why);
                 }
                 if outer == Outer::Split {
                     let ep_parts = Parts::even(ep);
-                    if let Some(why) = axis_misfit(g, n, 0, &ep_parts, fit.shares) {
+                    if let Some(why) = axis_misfit(g, n, 0, 0, &ep_parts, fit.shares) {
                         return Some(why);
                     }
                 }
@@ -256,30 +285,79 @@ fn returns(g: &Graph, id: NodeId) -> bool {
     node.op == Op::Matmul && whole_weight(g, node.args[1], 2) && summed(g, id)
 }
 
-/// Whether a non-bias add reads `id` through linear ops.
+/// Whether `id` is an RMS-normalized activation (optionally reshaped).
+fn is_rms(g: &Graph, mut id: NodeId) -> bool {
+    if let Op::View(View::Reshape(_)) = &g.node(id).op {
+        id = g.node(id).args[0];
+    }
+    matches!(
+        &g.node(id).op,
+        Op::Row(r) if r.0.last().is_some_and(|s| matches!(s, Stage::Rms { .. }))
+    )
+}
+
+/// Whether `args` form `r + r * weight` for an RMS-normalized `r`.
+fn gain_add(g: &Graph, args: &[NodeId]) -> bool {
+    let [a, b] = args else {
+        return false;
+    };
+    let scales = |base: NodeId, prod: NodeId| {
+        let p = g.node(prod);
+        is_rms(g, base)
+            && matches!(&p.op, Op::Row(r) if r.0 == [Stage::Mul])
+            && matches!(
+                p.args.as_slice(),
+                [x, w] if (*x == base && matches!(g.node(*w).op, Op::Weight(_)))
+                    || (*w == base && matches!(g.node(*x).op, Op::Weight(_)))
+            )
+    };
+    scales(*a, *b) || scales(*b, *a)
+}
+
+/// Whether a non-bias add reads `id` through post-ops.
 fn summed(g: &Graph, id: NodeId) -> bool {
+    let mut seen = vec![false; g.nodes.len()];
+    summed_walk(g, id, &mut seen)
+}
+
+fn summed_walk(g: &Graph, id: NodeId, seen: &mut [bool]) -> bool {
+    if std::mem::replace(&mut seen[id.0 as usize], true) {
+        return false;
+    }
     let readers = (0..g.nodes.len())
         .map(|i| NodeId(i as u32))
         .filter(|n| g.node(*n).args.contains(&id));
     for reader in readers {
         let node = g.node(reader);
         match &node.op {
-            Op::Select(Select::Gather) if node.args[0] == id && summed(g, reader) => return true,
-            Op::View(View::Reshape(_) | View::Expand { .. }) if summed(g, reader) => return true,
+            Op::Select(Select::Gather) if node.args[0] == id && summed_walk(g, reader, seen) => {
+                return true;
+            }
+            Op::View(View::Reshape(_) | View::Expand { .. }) if summed_walk(g, reader, seen) => {
+                return true;
+            }
             Op::Row(r) if r.0.contains(&Stage::Add) => {
-                let bias = node
-                    .args
-                    .iter()
-                    .any(|&a| matches!(g.node(a).op, Op::Weight(_)));
-                if !bias || summed(g, reader) {
+                let non_res = gain_add(g, &node.args)
+                    || node
+                        .args
+                        .iter()
+                        .any(|&a| matches!(g.node(a).op, Op::Weight(_)));
+                if !non_res || summed_walk(g, reader, seen) {
                     return true;
                 }
             }
             Op::Row(r)
-                if r.0
-                    .iter()
-                    .all(|s| matches!(s, Stage::Scale(_) | Stage::Mul))
-                    && summed(g, reader) =>
+                if r.0.iter().all(|s| {
+                    matches!(
+                        s,
+                        Stage::Scale(_)
+                            | Stage::Mul
+                            | Stage::Hadamard { .. }
+                            | Stage::Rms { .. }
+                            | Stage::RmsNorm { .. }
+                            | Stage::L2Clip { .. }
+                    )
+                }) && summed_walk(g, reader, seen) =>
             {
                 return true;
             }
@@ -301,8 +379,8 @@ fn gathered(g: &Graph, id: NodeId, rank: usize) -> Option<u32> {
     (ty.rank() == rank && ty.placement == Placement::Replicated).then_some(w)
 }
 
-/// The routed down matmul feeding `id`, through linear stages.
-fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32)> {
+/// The routed down matmul feeding `id`.
+fn down_matmul(g: &Graph, mut id: NodeId, routed_norm: bool) -> Option<(NodeId, u32)> {
     loop {
         let node = g.node(id);
         match &node.op {
@@ -310,6 +388,7 @@ fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32)> {
             Op::Row(r)
                 if r.0.iter().all(|s| {
                     matches!(s, Stage::Hadamard { .. } | Stage::Mul | Stage::Scale(_))
+                        || (routed_norm && keeps_zero(s))
                 }) =>
             {
                 id = node.args[0];
@@ -324,21 +403,21 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<
     if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement != Placement::Replicated {
         return None;
     }
-    let (down, down_w) = down_matmul(g, g.node(id).args[0])?;
+    let (down, down_w) = down_matmul(g, g.node(id).args[0], false)?;
     let whole = poly(&g.dims, &g.weights[down_w as usize].ty.shape.0[2])
         .ok()?
         .as_const()? as usize;
-    let counts = match grid {
+    let split_ranks = match grid {
         Some(tp) => {
             let (ep, _, _) = parts.group(tp, 0)?;
             if ep <= 1 {
                 return None;
             }
-            Parts::even(tp as usize).counts(whole)?
+            tp as usize
         }
-        None => parts.counts(whole)?,
+        None => parts.ranks(),
     };
-    if counts.iter().any(|&c| c < 256) {
+    if split_ranks == 0 || whole / split_ranks < 256 {
         return None;
     }
     let place_3d = |axis: u32| match grid {
@@ -346,16 +425,18 @@ fn split_moe(g: &Graph, id: NodeId, parts: &Parts, grid: Option<u32>) -> Option<
             axis,
             tp,
             outer: Outer::Split,
+            groups: 0,
         },
-        None => Placement::Split { axis },
+        None => Placement::split(axis),
     };
     let place_2d = |axis: u32| match grid {
         Some(tp) => Placement::Group {
             axis,
             tp,
             outer: Outer::Replicated,
+            groups: 0,
         },
-        None => Placement::Split { axis },
+        None => Placement::split(axis),
     };
     let mut out = g.clone();
     let mut pending = vec![g.node(down).args[0]];
@@ -401,7 +482,7 @@ fn route(g: &Graph) -> Graph {
         };
         let ty = &g.weights[w as usize].ty;
         if ty.rank() == 3 && ty.placement == Placement::Replicated {
-            out.weights[w as usize].ty.placement = Placement::Split { axis: 0 };
+            out.weights[w as usize].ty.placement = Placement::split(0);
             changed = true;
         }
     }
@@ -413,7 +494,7 @@ fn route(g: &Graph) -> Graph {
         .filter(|&id| {
             matches!(g.node(id).op, Op::Mix(_))
                 && g.node(id).ty.placement != Placement::Partial
-                && down_matmul(g, g.node(id).args[0]).is_some()
+                && down_matmul(g, g.node(id).args[0], true).is_some()
         })
         .collect();
     for id in mixes.into_iter().rev() {
@@ -429,8 +510,7 @@ fn route(g: &Graph) -> Graph {
 }
 
 /// Returned matmuls of shared or lone weights split, then gather.
-fn gather(g: &Graph) -> Graph {
-    let mut out = g.clone();
+fn gather(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
     let mut at = 0;
     while at < out.nodes.len() {
         let id = NodeId(at as u32);
@@ -441,26 +521,28 @@ fn gather(g: &Graph) -> Graph {
         let Some(weight) = weight.filter(|_| returned && node.op == Op::Matmul) else {
             continue;
         };
-        if !whole_weight(&out, weight, 2) {
+        if !whole_weight(out, weight, 2) {
             continue;
         }
-        let Some(readers) = gather_readers(&out, weight) else {
+        let Some(readers) = gather_readers(out, weight) else {
             continue;
         };
-        place(&mut out, weight, 0);
+        let mut tried = out.clone();
+        place(&mut tried, weight, 0);
         for &reader in readers.iter().rev() {
             let joined = Node {
                 op: Op::Row(Row(vec![Stage::AllGather])),
                 args: vec![reader],
-                ty: out.node(reader).ty.clone(),
+                ty: tried.node(reader).ty.clone(),
                 numerics: Some(Numerics::default()),
             };
-            insert(&mut out, reader, joined);
-            leave_region(&mut out, reader);
+            insert(&mut tried, reader, joined);
+            leave_region(&mut tried, reader);
         }
-        at += 1;
+        if adopt(out, tried, fit, 0, Some(whole)) {
+            at += 1;
+        }
     }
-    out
 }
 
 /// Returned matmul readers if every reader of `weight` matches.
@@ -498,25 +580,48 @@ fn lone_sum(g: &Graph, id: NodeId, reader: NodeId) -> bool {
     g.node(id).op == Op::Row(Row(vec![Stage::AllReduce])) && lone_use(g, id, reader)
 }
 
-/// Partial operand inside `id`, or inside a replicated mul.
+/// Partial operand inside `id`, walking linear replicated `Mul`/`Matmul` ops.
 fn sum_branch(g: &Graph, id: NodeId, reader: NodeId) -> Option<(NodeId, Option<(NodeId, usize)>)> {
     if lone_sum(g, id, reader) {
         return Some((g.node(id).args[0], None));
     }
-    let node = g.node(id);
-    if node.op != Op::Row(Row(vec![Stage::Mul])) || !lone_use(g, id, reader) {
-        return None;
+    let mut cur = id;
+    let mut parent = reader;
+    loop {
+        if !lone_use(g, cur, parent) {
+            return None;
+        }
+        let node = g.node(cur);
+        let (next, slot) = match &node.op {
+            Op::Row(r) if r.0 == [Stage::Mul] => {
+                let [x, y] = node.args[..] else {
+                    return None;
+                };
+                if g.node(y).ty.placement == Placement::Replicated {
+                    (x, 0)
+                } else if g.node(x).ty.placement == Placement::Replicated {
+                    (y, 1)
+                } else {
+                    return None;
+                }
+            }
+            Op::Matmul => {
+                let [x, w] = node.args[..] else {
+                    return None;
+                };
+                if g.node(w).ty.placement != Placement::Replicated {
+                    return None;
+                }
+                (x, 0)
+            }
+            _ => return None,
+        };
+        if lone_sum(g, next, cur) {
+            return Some((g.node(next).args[0], Some((cur, slot))));
+        }
+        parent = cur;
+        cur = next;
     }
-    let [x, y] = node.args[..] else {
-        return None;
-    };
-    if lone_sum(g, x, id) && g.node(y).ty.placement == Placement::Replicated {
-        return Some((g.node(x).args[0], Some((id, 0))));
-    }
-    if lone_sum(g, y, id) && g.node(x).ty.placement == Placement::Replicated {
-        return Some((g.node(y).args[0], Some((id, 1))));
-    }
-    None
 }
 
 /// Two sums an add reads become one, after any region.
@@ -539,16 +644,16 @@ fn merge(g: &Graph) -> Graph {
             continue;
         };
         let arg_a = match ma {
-            Some((mul, slot)) => {
-                g.nodes[mul.0 as usize].args[slot] = pa;
-                mul
+            Some((op, slot)) => {
+                g.nodes[op.0 as usize].args[slot] = pa;
+                a
             }
             None => pa,
         };
         let arg_b = match mb {
-            Some((mul, slot)) => {
-                g.nodes[mul.0 as usize].args[slot] = pb;
-                mul
+            Some((op, slot)) => {
+                g.nodes[op.0 as usize].args[slot] = pb;
+                b
             }
             None => pb,
         };
@@ -602,12 +707,31 @@ fn matmul_tail(g: &Graph, mut id: NodeId) -> bool {
     g.node(id).op == Op::Matmul
 }
 
+/// Whether `target` sits on row ops directly feeding `from`.
+fn row_chain(g: &Graph, mut from: NodeId, target: NodeId) -> bool {
+    loop {
+        if from == target {
+            return true;
+        }
+        let node = g.node(from);
+        let Op::Row(_) = &node.op else {
+            return false;
+        };
+        let Some(&prev) = node.args.first() else {
+            return false;
+        };
+        from = prev;
+    }
+}
+
 /// `g` with `id` split over rows, its feeders over columns.
 fn split(g: &Graph, id: NodeId) -> Option<Graph> {
     let mut out = g.clone();
-    let mut pending = vec![g.node(id).args[0]];
+    let head_in = g.node(id).args[0];
+    let mut pending = vec![head_in];
     let mut seen = vec![false; g.nodes.len()];
     let mut feeders = 0usize;
+    let mut head_scales = Vec::new();
     while let Some(n) = pending.pop() {
         if std::mem::replace(&mut seen[n.0 as usize], true) {
             continue;
@@ -640,9 +764,12 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
                 if operand != crate::stages::Takes::Nothing {
                     if operand != crate::stages::Takes::RowWeight
                         && let Some(&arg) = node.args.get(arg_at)
-                        && (g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]))
                     {
-                        pending.push(arg);
+                        if g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]) {
+                            pending.push(arg);
+                        } else if whole_weight(g, arg, 1) && row_chain(g, head_in, n) {
+                            head_scales.push(arg);
+                        }
                     }
                     arg_at += 1;
                 }
@@ -653,6 +780,9 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
     }
     if feeders == 0 {
         return None;
+    }
+    for arg in head_scales {
+        place(&mut out, arg, 0);
     }
     place(&mut out, g.node(id).args[1], 1);
     let sum = Node {
@@ -669,7 +799,7 @@ fn place(g: &mut Graph, weight: NodeId, axis: u32) {
     let Op::Weight(w) = g.node(weight).op else {
         unreachable!("checked by whole_weight")
     };
-    g.weights[w as usize].ty.placement = Placement::Split { axis };
+    g.weights[w as usize].ty.placement = Placement::split(axis);
 }
 
 /// Puts `node` at `new`. Later nodes move up by one.
@@ -720,7 +850,7 @@ fn retype_at(g: &Graph) -> Result<(), usize> {
 }
 
 /// Retypes every op in order. Kept rows follow their appends.
-fn retype(g: &Graph) -> Result<Graph, crate::infer::TypeError> {
+pub(crate) fn retype(g: &Graph) -> Result<Graph, crate::infer::TypeError> {
     typed(g).map_err(|(_, e)| e)
 }
 
@@ -738,7 +868,10 @@ pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), crate::infer:
     if let Op::Append(k) = out.nodes[i].op {
         let rows = out.node(out.nodes[i].args[0]).ty.placement;
         out.kept[k as usize].placement = match rows {
-            Placement::Split { axis } => Placement::Split { axis: axis + 1 },
+            Placement::Split { axis, groups } => Placement::Split {
+                axis: axis + 1,
+                groups,
+            },
             // Kept rows never follow a share of the rows.
             Placement::Owned { .. } => out.kept[k as usize].placement,
             p => p,
@@ -747,7 +880,7 @@ pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), crate::infer:
         && let Some(k) = c.state
     {
         out.kept[k as usize].placement = match out.node(out.nodes[i].args[0]).ty.placement {
-            Placement::Split { axis: 1 } => Placement::Split { axis: 2 },
+            Placement::Split { axis: 1, groups } => Placement::Split { axis: 2, groups },
             Placement::Owned { .. } => out.kept[k as usize].placement,
             other => other,
         };

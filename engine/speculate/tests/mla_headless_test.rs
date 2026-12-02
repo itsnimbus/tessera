@@ -112,6 +112,7 @@ fn headless_ple_tp_matches() {
     let bw = as_weights(&body_t);
     let mut target = open_ranked_target(host_g, 24, &settings, two_place(true), (ts, c0), &bw);
     target.set_ple(PleStore::open(ple).unwrap());
+    assert!(!target.stateful(), "direct host embed must stay stateless");
     let mut drafter = ranked_mtp(&mtp_g, 101, 24, &settings, ms);
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
         .unwrap()
@@ -158,6 +159,7 @@ fn solo_headless_ple() {
     let mut baseline = open_target(&base_g, &base_t, 24, &settings);
     let mut target = open_target(&host_g, &base_t[1..], 24, &settings);
     target.set_ple(PleStore::open(ple).unwrap());
+    assert!(!target.stateful(), "direct host embed must stay stateless");
     let mut drafter = open_mtp(&mtp_g, &mtp_t, 24, &settings);
     let prompt = [3u32, 9, 4, 11];
     let mut sp = MtpSpeculate::new(&mut target, &mut drafter, 2)

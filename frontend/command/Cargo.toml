@@ -16,6 +16,8 @@ rocm = ["tessera-serve/rocm"]
 intel = ["tessera-serve/intel"]
 
 [dependencies]
+include_dir = "0.7"
+scattered-collect = "0.22"
 tessera-bundle = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }

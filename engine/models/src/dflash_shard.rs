@@ -2,8 +2,8 @@
 
 use tessera_graph::{
     DType, DimExpr, Graph, Node, NodeId, Numerics, Op, Parts, PathSeg, Placement, Row as GraphRow,
-    Select, Shape, Sharded, Shares, Stage, TensorType, VerifyError, View, infer, shard_mode,
-    verify,
+    Select, Shape, Sharded, Shares, Stage, TensorType, VerifyError, View, adopt_split as fit_split,
+    shard_mode, verify,
 };
 
 pub(crate) fn insert_stage(g: &mut Graph, at: NodeId, stage: Stage) {
@@ -45,7 +45,7 @@ pub(crate) fn split_weight(g: &mut Graph, node: NodeId, axis: u32) -> bool {
     if ty.rank() != 2 || ty.placement != Placement::Replicated {
         return false;
     }
-    ty.placement = Placement::Split { axis };
+    ty.placement = Placement::split(axis);
     true
 }
 
@@ -64,7 +64,7 @@ fn split_vector(g: &mut Graph, node: NodeId) -> bool {
     if !scale {
         return false;
     }
-    wt.ty.placement = Placement::Split { axis: 0 };
+    wt.ty.placement = Placement::split(0);
     true
 }
 
@@ -111,52 +111,12 @@ fn linear_role(path: &[PathSeg]) -> Option<(&str, bool)> {
     }
 }
 
-pub(crate) fn adopt_split(out: &mut Graph, mut g: Graph, parts: &Parts, shares: &Shares) -> bool {
-    for i in 0..g.nodes.len() {
-        if let Op::Append(k) = g.nodes[i].op {
-            let p = g.node(g.nodes[i].args[0]).ty.placement;
-            g.kept[k as usize].placement = match p {
-                Placement::Split { axis } => Placement::Split { axis: axis + 1 },
-                other => other,
-            };
-        }
-        let args: Vec<_> = g.nodes[i].args.iter().map(|a| &g.node(*a).ty).collect();
-        let Ok(ty) = infer(&g, &g.nodes[i].op, &args) else {
-            return false;
-        };
-        g.nodes[i].ty = ty;
-    }
-    let val = |d: &DimExpr| d.value(&g.dims, &|_| None).map(|v| v as usize);
-    for n in &g.nodes {
-        let Placement::Split { axis } = n.ty.placement else {
-            continue;
-        };
-        let a = axis as usize;
-        let Some(counts) = val(&n.ty.shape.0[a]).and_then(|v| parts.counts(v)) else {
-            return false;
-        };
-        if a + 1 == n.ty.shape.0.len()
-            && let Op::Row(r) = &n.op
-        {
-            for s in &r.0 {
-                if let Stage::Hadamard { block } = *s
-                    && counts.iter().any(|&c| !c.is_multiple_of(block as usize))
-                {
-                    return false;
-                }
-            }
-        }
-        if let Op::Weight(w) = n.op {
-            let sizes: Option<Vec<_>> = n.ty.shape.0.iter().map(val).collect();
-            if sizes.is_none_or(|s| counts.iter().any(|&c| !shares(w, &s, a, c))) {
-                return false;
-            }
-        }
-    }
-    if verify(&g).is_err() {
+pub(crate) fn adopt_split(out: &mut Graph, g: Graph, parts: &Parts, shares: &Shares) -> bool {
+    let mut next = out.clone();
+    if !fit_split(&mut next, g, parts, shares) || verify(&next).is_err() {
         return false;
     }
-    *out = g;
+    *out = next;
     true
 }
 
@@ -188,7 +148,10 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
         }
         let local_id = gnode.args[0];
         let lnode = out.node(local_id);
-        if lnode.ty.rank() != 2 || lnode.ty.placement != (Placement::Split { axis: 1 }) {
+        let Placement::Split { axis: 1, groups } = lnode.ty.placement else {
+            continue;
+        };
+        if lnode.ty.rank() != 2 {
             continue;
         }
         let cands_id = NodeId(i as u32);
@@ -204,11 +167,11 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
             continue;
         };
         let even = parts.counts((nr * k_val) as usize) == Some(vec![k_val as usize; nr as usize]);
+        let counts = parts.split_counts(vocab as usize, groups);
         if !even
             || vocab > (1u64 << 24)
             || k_val == 0
-            || !vocab.is_multiple_of(nr)
-            || vocab / nr < k_val
+            || counts.is_none_or(|c| c.iter().any(|&v| v < k_val as usize))
         {
             continue;
         }
@@ -330,6 +293,43 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
     Some(next)
 }
 
+/// Splits vocab-sharded `head` + `markov_head.markov_w2` together for DSpark.
+fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
+    let Some(w2_idx) = tried.weights.iter().position(|wt| {
+        matches!(
+            wt.path.as_slice(),
+            [PathSeg::Field(a), PathSeg::Field(b)] if a == "markov_head" && b == "markov_w2"
+        )
+    }) else {
+        return false;
+    };
+    if !split_weight(tried, head_w, 0) {
+        return false;
+    }
+    let w2_ty = &mut tried.weights[w2_idx].ty;
+    if w2_ty.rank() != 2 || w2_ty.placement != Placement::Replicated {
+        return false;
+    }
+    w2_ty.placement = Placement::split(0);
+    let mut ats: Vec<NodeId> = tried
+        .nodes
+        .iter()
+        .filter_map(|n| match &n.op {
+            Op::Select(Select::TopK { .. }) => n.args.first().copied(),
+            _ => None,
+        })
+        .collect();
+    if ats.is_empty() {
+        return false;
+    }
+    ats.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    ats.dedup();
+    for at in ats {
+        insert_stage(tried, at, Stage::AllGather);
+    }
+    true
+}
+
 /// Shards a DFlash/DFlash2/DSpine graph across ranks in `parts`.
 pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, VerifyError> {
     let mut sharded = shard_mode(g, parts, shares, false)?;
@@ -364,15 +364,22 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                             .iter()
                             .any(|a| out.node(*a).op == Op::Weight(w))
                 });
-                if !lone || !split_weight(&mut tried, w_node, 0) {
+                if !lone {
                     continue;
                 }
-                let at = if rotated {
-                    rotated_out(&mut tried, id)
+                if role == "head" && !rotated && split_markov_head(&mut tried, w_node) {
+                    // Markov steps gather vocab logits before each top-k.
                 } else {
-                    id
-                };
-                insert_stage(&mut tried, at, Stage::AllGather);
+                    if !split_weight(&mut tried, w_node, 0) {
+                        continue;
+                    }
+                    let at = if rotated {
+                        rotated_out(&mut tried, id)
+                    } else {
+                        id
+                    };
+                    insert_stage(&mut tried, at, Stage::AllGather);
+                }
             }
             "o" | "down" => {
                 let (mut stack, mut seen) = (vec![node.args[0]], vec![false; out.nodes.len()]);

@@ -1,6 +1,6 @@
 //! A prompt or chat turn: a reply or a task.
 
-use super::{ENTRIES, Entry, Print, describe, load, model};
+use super::{ENTRIES, Entry, Print, describe, entries, load, model};
 use crate::source::{self, Source, Stop, kind};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal};
@@ -52,7 +52,7 @@ fn names(catalog: &[Recipe], of: Option<&str>) -> Vec<String> {
 /// Entries with an example and a catalog model to run.
 pub fn tools(catalog: &[Recipe]) -> Vec<&'static Entry> {
     let mut out = Vec::new();
-    for e in &ENTRIES {
+    for e in entries() {
         if e.example.is_some() && (!e.source || !names(catalog, e.kind).is_empty()) {
             out.push(e);
         }

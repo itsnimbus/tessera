@@ -1,6 +1,10 @@
-use crate::dflash::{Overlay, draft_pins, extra_rules, has_norms};
+use crate::dflash::{
+    MeldedOffer, Overlay, draft_pins, extra_rules, has_norms, melded_config_json, open_melded,
+    shared_rules,
+};
 use crate::names;
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
+use tessera_engine::F16;
 use tessera_engine::block::{INT2_G32, INT4_G32};
 use tessera_engine::dflash::{
     Config, DraftQuant, TargetSpec, default_layers, stepper, stepper_rotated,
@@ -151,6 +155,59 @@ fn config_and_names() {
         overlay3.packed_axis("lm_head.weight", 0, (64, 64)).unwrap(),
         b"lm_head.weight:0:64:64"
     );
+
+    let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
+    let cfg4 = read_cfg(json4, &target);
+    assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8);
+    assert_eq!(cfg4.tap_layers(), vec![2, 6]);
+    assert_eq!(cfg4.sliding_window, Some(32768));
+    let mut d4 = draft_slices(2);
+    d4.push(sl("markov_head.markov_w1.weight", &[256, 32]));
+    d4.push(sl("markov_head.markov_w2.weight", &[256, 32]));
+    d4.push(sl("confidence_head.proj.weight", &[1, 96]));
+    d4.push(sl("confidence_head.proj.bias", &[1]));
+    let ergo_tgt = vec![
+        Slice {
+            name: "tok_embeddings.weight".into(),
+            shape: vec![256, 64],
+            stored: Stored::F32,
+        },
+        Slice {
+            name: "output.weight".into(),
+            shape: vec![256, 64],
+            stored: Stored::F32,
+        },
+    ];
+    let g4 = stepper::<Norm>(&cfg4);
+    let (a4, b4) = (Mock(d4.clone()), Mock(ergo_tgt));
+    let ov4 = Overlay::new(&a4, &b4);
+    let mut rules4 = extra_rules(&cfg4, &d4);
+    rules4.extend(shared_rules(&ov4.slices()));
+    let claims4 = names::resolve(&g4, &ov4.slices(), &[&rules4]).unwrap();
+    assert_eq!(claims4.len(), g4.weights.len());
+    assert_eq!(claims4[0].name, "tok_embeddings.weight");
+    let pins4 = draft_pins(&g4, &ov4, cfg4.stack.layers, &[&rules4], DraftQuant::MxFp8).unwrap();
+    for dot in [
+        "markov_head.markov_w1",
+        "markov_head.markov_w2",
+        "confidence_head.proj",
+        "confidence_head.bias",
+    ] {
+        let w = g4
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == dot)
+            .unwrap();
+        assert_eq!(pins4.form(&w.path).name(), "bf16", "{dot}");
+    }
+    let bad = Offered::parse(
+        "bad.json",
+        r#"{"block_size":8,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"markov_head_type":"rnn","markov_rank":16,"mask_token_id":4,"target_layer_ids":[1]}}"#,
+    )
+    .unwrap();
+    let mut keys = Keys::new(std::slice::from_ref(&bad));
+    let _ = Config::read(&mut keys, &target, 1, 64);
+    assert!(keys.finish().is_err());
 }
 
 fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {
@@ -204,7 +261,6 @@ fn mxfp8_quant() {
     let ov = Overlay::new(&a, &b);
     let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8).unwrap();
     let layer_mx = [
-        "head",
         "layers.0.q",
         "layers.0.k",
         "layers.0.v",
@@ -217,7 +273,9 @@ fn mxfp8_quant() {
     ];
     for w in &g.weights {
         let dot = PathSeg::dotted(&w.path);
-        let want = if layer_mx.contains(&dot.as_str()) {
+        let want = if dot == "head" {
+            "int4_g32"
+        } else if layer_mx.contains(&dot.as_str()) {
             "mxfp8"
         } else {
             "bf16"
@@ -354,4 +412,134 @@ fn sliding_context_cap() {
     assert_eq!(crate::dflash::draft_context(1_048_576, Some(2048)), 65_536);
     assert_eq!(crate::dflash::draft_context(4096, Some(2048)), 4096);
     assert_eq!(crate::dflash::draft_context(1_048_576, None), 1_048_576);
+}
+
+#[test]
+fn melded_offer_and_rules() {
+    let dir = tessera_testkit::scratch(&format!("melded-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dflash2-melded.safetensors");
+    let mut ts: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, r, c) in [
+        ("fc.weight", 64, 192),
+        ("candidate_selector.hidden_projection.weight", 32, 64),
+        ("candidate_selector.predecessor_codebook", 200, 32),
+        ("candidate_selector.successor_codebook", 200, 32),
+        ("layers.0.self_attn.q_proj.weight", 64, 64),
+        ("layers.0.self_attn.k_proj.weight", 32, 64),
+        ("layers.0.self_attn.v_proj.weight", 32, 64),
+        ("layers.0.self_attn.o_proj.weight", 64, 64),
+        ("layers.0.mlp.gate_proj.weight", 128, 64),
+        ("layers.0.mlp.up_proj.weight", 128, 64),
+        ("layers.0.mlp.down_proj.weight", 64, 128),
+        ("layers.0.attention_conv.kernel_projection.weight", 16, 64),
+        ("layers.0.mlp_conv.kernel_projection.weight", 16, 64),
+    ] {
+        let qs = (0..r * (c / 2))
+            .map(|i| ((i & 0x0F) | (((i * 3) & 0x0F) << 4)) as u8)
+            .collect();
+        let sc = (0..r * (c / 32))
+            .flat_map(|i| F16::from(0.125f32 * ((i % 4) + 1) as f32).0.to_le_bytes())
+            .collect();
+        ts.push((format!("{name}.qs"), "U8", vec![r, c / 2], qs));
+        ts.push((format!("{name}.sc"), "F16", vec![r, c / 32], sc));
+    }
+    for (name, shape) in [
+        ("hidden_norm.weight", &[64usize][..]),
+        ("norm.weight", &[64]),
+        ("layers.0.input_layernorm.weight", &[64]),
+        ("layers.0.post_attention_layernorm.weight", &[64]),
+        ("layers.0.self_attn.q_norm.weight", &[16]),
+        ("layers.0.self_attn.k_norm.weight", &[16]),
+        ("layers.0.attention_conv.base_kernel", &[2, 2, 64]),
+        ("layers.0.mlp_conv.base_kernel", &[2, 2, 64]),
+    ] {
+        let n: usize = shape.iter().product();
+        let raw = (0..n)
+            .flat_map(|i| (0.5f32 + i as f32 * 0.01).to_le_bytes())
+            .collect();
+        ts.push((name.into(), "F32", shape.to_vec(), raw));
+    }
+    let meta = serde_json::json!({
+        "format": "gr8-ink2-dflash2-melded-v1",
+        "target_layer_ids": "[1,5,8]",
+        "valid_vocab": "200"
+    });
+    let mut hdr = serde_json::Map::from_iter([("__metadata__".into(), meta)]);
+    let mut body = Vec::new();
+    for (name, dtype, shape, raw) in &ts {
+        let s = body.len();
+        body.extend_from_slice(raw);
+        let entry =
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [s, body.len()]});
+        hdr.insert(name.clone(), entry);
+    }
+    let hb = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
+    raw.extend_from_slice(&hb);
+    raw.extend_from_slice(&body);
+    std::fs::write(&path, raw).unwrap();
+
+    let f_direct = open_melded(&path).unwrap().expect("direct");
+    let f_dir = open_melded(&dir).unwrap().expect("dir");
+    let target = TargetSpec {
+        vocab: 256,
+        hidden: 64,
+        layers: 8,
+        tied: false,
+    };
+    let json = melded_config_json(&f_direct, &target, true).unwrap();
+    let melded = MeldedOffer::new(f_dir).unwrap();
+    let ms = melded.slices();
+    let fc_full = melded.packed("fc.weight").unwrap();
+    assert_eq!(
+        melded.packed_axis("fc.weight", 0, (4, 8)).unwrap(),
+        fc_full[4 * 108..12 * 108]
+    );
+    assert_eq!(
+        &melded.packed_axis("fc.weight", 1, (32, 64)).unwrap()[0..36],
+        &fc_full[18..54]
+    );
+
+    let tgt = Mock(vec![
+        sl("model.llm.embed.weight", &[256, 64]),
+        sl("model.llm.embed_norm.weight", &[64]),
+        sl("model.llm.norm.weight", &[64]),
+        sl("model.llm.unembed.weight", &[256, 64]),
+        sl("model.visual.backbone.embeddings.class_embedding", &[64]),
+    ]);
+    let ov = Overlay::new(&melded, &tgt);
+    let ovs = ov.slices();
+    assert!(
+        !ovs.iter()
+            .any(|s| s.name == "model.llm.norm.weight" || s.name.contains("visual"))
+    );
+
+    let offered = Offered::value("melded", json);
+    let mut keys = Keys::new(std::slice::from_ref(&offered));
+    let cfg = Config::read(&mut keys, &target, 1, 64);
+    keys.finish().unwrap();
+    assert!(cfg.embed_norm && cfg.softcap_after_correction && cfg.valid_vocab == Some(200));
+    assert_eq!(cfg.tap_layers(), vec![2, 6, 9]);
+    let g = stepper::<Norm>(&cfg);
+    let mut rules = extra_rules(&cfg, &ms);
+    rules.extend(shared_rules(&ovs));
+    let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&rules], cfg.quant).unwrap();
+    let form = |dot: &str| {
+        g.weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == dot)
+            .map(|w| pins.form(&w.path).name())
+    };
+    for (dot, want) in [
+        ("embed", "bf16"),
+        ("embed_norm", "bf16"),
+        ("head", "q4_0"),
+        ("fc", "int4_g32"),
+        ("layers.0.q", "int4_g32"),
+        ("candidate_selector.predecessor_codebook", "bf16"),
+    ] {
+        assert_eq!(form(dot), Some(want), "{dot}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

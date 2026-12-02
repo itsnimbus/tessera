@@ -428,7 +428,7 @@ impl Layout {
                 continue;
             }
             let experts = l.slot.shape[0] as usize;
-            let total = l.slot.bytes();
+            let total = l.bytes();
             if total <= HEAD || !(total - HEAD).is_multiple_of(experts) {
                 continue;
             }
@@ -480,7 +480,7 @@ impl Layout {
         buffers.push(self.desc_total);
         zones.push(0);
         // Pack non-paged weights into each zone's existing weight buffer.
-        let mut non_paged: Vec<(u32, u32, Option<u8>, Slot)> = Vec::new();
+        let mut non_paged: Vec<(u32, u32, Option<u8>, Slot, usize)> = Vec::new();
         let mut remap: HashMap<(u32, usize), (u32, usize)> = HashMap::new();
         for l in &plan.weights {
             if let Some(&idx) = self.by_weight.get(&l.weight) {
@@ -488,19 +488,19 @@ impl Layout {
                 remap.insert((l.slot.buffer, l.slot.offset), (desc_buf, s.desc_offset));
             } else {
                 let zone = plan.zone(l.slot.buffer);
-                non_paged.push((zone, l.weight, l.part, l.slot));
+                non_paged.push((zone, l.weight, l.part, l.slot, l.bytes()));
             }
         }
-        non_paged.sort_unstable_by_key(|&(z, w, p, s)| (z, w, p, s.buffer, s.offset));
+        non_paged.sort_unstable_by_key(|&(z, w, p, s, _)| (z, w, p, s.buffer, s.offset));
         let mut cursors: BTreeMap<u32, usize> = BTreeMap::new();
-        for (zone, _, _, slot) in non_paged {
+        for (zone, _, _, slot, nbytes) in non_paged {
             if remap.contains_key(&(slot.buffer, slot.offset)) {
                 continue;
             }
             let buf = zone_buf[&zone];
             let cur = cursors.entry(zone).or_insert(0);
             let off = *cur;
-            *cur += aligned(slot.bytes());
+            *cur += aligned(nbytes);
             remap.insert((slot.buffer, slot.offset), (buf, off));
         }
         for (zone, size) in cursors {

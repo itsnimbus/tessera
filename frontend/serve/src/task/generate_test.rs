@@ -1,11 +1,16 @@
-use super::generate::{check_lowering, lowering};
+use super::generate::{Opened, check_lowering, kv_ready, lowering};
+use super::tune::reopen;
 use super::{Pick, pick};
+use crate::ranks::Ranks;
+use crate::ranks_test::{host, pair};
 use crate::start::{Options, flags};
 use std::sync::{Arc, Mutex};
 use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, Report, State};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
-use tessera_engine::{Settings, Site, mla};
+use tessera_engine::{Norm, Settings, Site, Weight, mla};
+use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_testkit::{Noise, weights};
 
 /// Owned flags parse, and the most given flags pick.
 #[test]
@@ -69,6 +74,17 @@ fn flags_pick_entries() {
     assert!(matches!(both, Ok(Pick::Given(flags)) if flags.len() == 2));
     o.flag("--task", "image".into()).unwrap();
     assert!(pick(&o).is_err());
+    assert!(!super::draft::auto_batch_adaptive(1, false, Some((128, 8))));
+    assert!(!super::draft::auto_batch_adaptive(4, false, None));
+    assert!(!super::draft::auto_batch_adaptive(4, false, Some((8, 8))));
+    assert!(!super::draft::auto_batch_adaptive(4, true, Some((128, 8))));
+    assert!(super::draft::auto_batch_adaptive(4, false, Some((128, 8))));
+    let model = std::path::Path::new("/models/qwen");
+    assert_eq!(super::draft::draft_path(Some("auto"), model), model);
+    assert_eq!(
+        super::draft::draft_path(Some("/d/pack"), model),
+        std::path::Path::new("/d/pack")
+    );
 }
 
 #[test]
@@ -251,4 +267,83 @@ fn host_tier_ratio() {
     super::generate::apply_host_tier(&small, &cuda, &g, &mut r_small, false);
     let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
     assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
+}
+
+/// Reopens as `Source::reload` does, over a faux model.
+fn reloaded(o: &Options, now: &Recipe) -> (Opened, Recipe, Option<String>) {
+    reopen(now, Recipe::default(), |r: &Recipe| opened(o, r)).unwrap()
+}
+
+/// Opens a faux model under `r`, as `Source::engine_as` does.
+fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
+    let settings = host();
+    let g = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
+    let stored: Vec<Weight> = weights(&g, &mut Noise(3))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let links = o.ranks.rejoin(&settings, r)?;
+    let mut engine = o.ranks.open(links, g, 128, (r, &settings))?;
+    engine.load(&stored).map_err(|e| e.to_string())?;
+    let kv_on = kv_ready(o, &settings, &mut engine, &Progress::default())?;
+    Ok((engine, kv_on))
+}
+
+#[test]
+fn kv_rolls_back() {
+    let [lead, other] = pair();
+    let paged = Recipe {
+        kept: Engine::paged_layout(),
+        ..Recipe::default()
+    };
+    let current = paged.clone();
+    let ssd = |rank: u32| {
+        let dir = format!("{}-kvrb{rank}", std::process::id());
+        vec![format!(
+            "ssd:{},size=1M",
+            tessera_testkit::scratch(&dir).display()
+        )]
+    };
+    let (mine, theirs) = (ranked(lead, ssd(0)), ranked(other, ssd(1)));
+    let follower = std::thread::spawn(move || {
+        let ((mut eng, kv_on), now, failed) = reloaded(&theirs, &current);
+        eng.follow().unwrap();
+        (kv_on, now.kept.page().is_some(), failed.unwrap_or_default())
+    });
+    // KV stores need paged rows, so every rank rolls back.
+    let ((mut eng, kv_on), now, failed) = reloaded(&mine, &paged);
+    let failed = failed.unwrap_or_default();
+    assert!(kv_on && now.kept.page().is_some() && failed.contains("kv store"));
+    eng.dismiss().unwrap();
+    let (kv_on, paged, failed) = follower.join().unwrap();
+    assert!(kv_on && paged && failed.contains("kv store"), "{failed}");
+}
+
+#[test]
+fn kv_kinds_differ() {
+    let [lead, other] = pair();
+    let paged = Recipe {
+        kept: Engine::paged_layout(),
+        kept_rows: Some(32),
+        ..Recipe::default()
+    };
+    let current = paged.clone();
+    // Rank 1 alone would join a host pool round.
+    let theirs = ranked(other, vec!["ram:,size=1M".into()]);
+    let follower = std::thread::spawn(move || opened(&theirs, &current).map(drop));
+    let mine = opened(&ranked(lead, Vec::new()), &paged).map(drop);
+    let theirs = follower.join().unwrap();
+    for failed in [mine, theirs] {
+        let failed = failed.unwrap_err();
+        assert!(failed.contains("ranks differ, kinds [0, 2]"), "{failed}");
+    }
+}
+
+/// Options for `ranks`, with `kv_stores`.
+fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {
+    Options {
+        ranks,
+        kv_stores,
+        ..Options::default()
+    }
 }

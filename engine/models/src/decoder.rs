@@ -3,7 +3,7 @@
 use crate::keys::{At, Keys};
 pub use crate::shared::Swiglu;
 use crate::shared::{
-    Attend, Dense, ExpertSet, PlainExperts, Side, Stack, Steps, TapSink, with_head,
+    Attend, Dense, ExpertSet, PlainExperts, Side, Stack, Steps, TapSink, sparse_pick, with_head,
 };
 use serde_json::json;
 use tessera_trace::DimName::*;
@@ -646,12 +646,6 @@ pub fn stepper_with<N: HeadNorm, M: Mlp, B: QkvBias>(c: &Config) -> Graph {
         keys: None,
         ..pass
     };
-    let one = DimExpr::Const(1);
     let h = pass.hidden(&w, &tokens, Some(&kept));
-    let h = h.reshape(vec![Rows.into(), one, Hidden.into()]);
-    let rows = m.embed(&ids, pass.head);
-    let logits = h.matmul_rows(&rows).reshape([Rows, Candidates]);
-    let logits = scaled(logits, c.scales.logits);
-    let at = logits.top_k(1u64).reshape([Rows]);
-    m.finish([(Role::Tokens, &at), (Role::Logits, &logits)])
+    sparse_pick(&m, &h, &ids, pass.head, c.scales.logits)
 }

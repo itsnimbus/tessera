@@ -1,10 +1,21 @@
 //! Native packed varlen FlashAttention-2 rules for CUDA and ROCm.
 
-use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
-use tessera_graph::Order;
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, needs, rocm_rule};
+use tessera_graph::{DimName, Order};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::sites;
 use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
+
+tessera_lower::knob_table! {
+    kernel "flash_packed_cuda" as CudaTune;
+    min_blocks, knob 1..=5, unset;
+}
+
+tessera_lower::knob_table! {
+    kernel "flash_packed_rocm" as RocmTune;
+    waves_per_eu, knob 1..=16, unset;
+}
 
 const PACKED_KERNEL: &str = include_str!("packed_gpu.cu");
 const FA2_BQ: usize = 64;
@@ -33,14 +44,32 @@ fn packed_entry(width: usize) -> &'static str {
     }
 }
 
-tessera_device::device_module!(pub packed_cuda_source = Cuda("packed.kernel", PACKED_KERNEL, crate::LOCAL));
+tessera_device::device_module!(
+    pub packed_cuda_source,
+    packed_cuda_source_with = Cuda("packed.kernel", PACKED_KERNEL, crate::LOCAL)
+);
 tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL, crate::LOCAL));
 
-fn packed_source(rocm: bool, entry: &'static str) -> Source {
+fn packed_source(rocm: bool, entry: &'static str, bound: Option<usize>) -> Source {
     if rocm {
-        Source::rocm(packed_rocm_source(), entry)
+        let defs = bound.map(|v| ("FA2_PACKED_WAVES", v));
+        Source::rocm(cuda_prefixed(packed_rocm_source(), defs), entry)
     } else {
-        Source::cuda(packed_cuda_source(), entry)
+        let defs = bound.map(|v| ("FA2_PACKED_MIN_BLOCKS", v));
+        packed_cuda_source_with(entry, defs)
+    }
+}
+
+fn packed_cuda_cap(width: usize, arch: &str) -> usize {
+    if width <= 16 {
+        let max_threads = if matches!(arch, "sm_80" | "sm_90" | "sm_100") {
+            2048
+        } else {
+            1536
+        };
+        5.min(max_threads / FA2_THREADS)
+    } else {
+        1
     }
 }
 
@@ -99,7 +128,7 @@ fn packed_smem(rocm: bool, width: usize) -> usize {
     emits = f32_only,
     needs = packed_needs(self),
     order = Order::PerConfig,
-    source = packed_source(self.rocm, packed_entry(self.attn.width)),
+    source = packed_source(self.rocm, packed_entry(self.attn.width), self.min_blocks),
     launches = packed_launches,
     load = packed_load,
     unproven,
@@ -108,6 +137,7 @@ struct PackedAttend {
     attn: Attn,
     scale: f32,
     rocm: bool,
+    min_blocks: Option<usize>,
 }
 
 fn packed_accepts(_: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
@@ -121,7 +151,7 @@ fn packed_accepts(_: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
 fn packed_needs(k: &PackedAttend) -> Needs {
     Needs {
         tile: k.rocm,
-        bf16_tile: !k.rocm,
+        fp16_tile: !k.rocm,
         ..needs(
             if k.rocm { Backend::Rocm } else { Backend::Cuda },
             packed_smem(k.rocm, k.attn.width),
@@ -196,10 +226,23 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
     if a.queries == 0 || a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
         return Some(Err("packed fa2 requires positive rows and valid gqa".into()));
     }
+    let target = Target {
+        rows: tree.size(DimName::Rows).unwrap_or(a.queries as u64),
+        chip: &tree.chip,
+    };
+    let min_blocks = if rocm {
+        RocmTune::at(&tree.knobs, target).waves_per_eu()
+    } else {
+        let cap = packed_cuda_cap(a.width, &tree.chip);
+        CudaTune::at(&tree.knobs, target)
+            .min_blocks()
+            .map(|v| v.min(cap))
+    };
     let kernel = PackedAttend {
         attn: a,
         scale: site.scale,
         rocm,
+        min_blocks,
     };
     Some(Ok(vec![Draft::new(
         kernel,

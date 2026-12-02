@@ -1,5 +1,6 @@
 //! Where the model comes from, and the options it gives.
 
+use include_dir::{Dir, include_dir};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_engine::progress::Progress;
@@ -47,26 +48,37 @@ pub enum Origin {
     Paired(Box<Origin>, Box<Origin>),
 }
 
-macro_rules! catalog {
-    ($($name:literal),* $(,)?) => {
-        [$(($name, include_str!(concat!("../recipe/", $name, ".toml")))),*]
-    };
-}
+/// One TOML file per built-in recipe, keyed by stem.
+static RECIPES: Dir = include_dir!("$CARGO_MANIFEST_DIR/recipe");
 
-/// Built-in recipes by name. The first is the default.
-pub(crate) const CATALOG: [(&str, &str); 4] = catalog![
-    "gemma-4-e4b",
-    "qwen3-0.6b",
-    "flux2-klein",
-    "embeddinggemma-2",
-];
+/// Default built-in recipe name.
+const DEFAULT: &str = "gemma-4-e4b";
+
+/// Built-in recipes by name, default first, then sorted.
+pub(crate) fn builtins() -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    for file in RECIPES.files() {
+        let Some(name) = file.path().file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file.path().extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(text) = file.contents_utf8() else {
+            continue;
+        };
+        out.push((name, text));
+    }
+    out.sort_by_key(|(name, _)| (*name != DEFAULT, *name));
+    out
+}
 
 /// The `--recipe` prefix that names a model catalog family.
 pub(crate) const CATALOG_PREFIX: &str = "catalog:";
 
 /// Catalog recipe `name`.
 pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
-    let (_, text) = CATALOG.iter().find(|(n, _)| *n == name)?;
+    let (_, text) = builtins().into_iter().find(|(n, _)| *n == name)?;
     let path = PathBuf::from(format!("builtin/{name}.toml"));
     Some(Recipe::parse(text, &path).map_err(Stop::from))
 }
@@ -122,14 +134,14 @@ pub fn kind(r: &Recipe) -> &str {
 
 /// Every catalog recipe that reads.
 pub fn catalog() -> Vec<Recipe> {
-    let read = |(name, _): &(&str, &str)| builtin(name)?.ok();
-    CATALOG.iter().filter_map(read).collect()
+    let read = |(name, _): (&str, &str)| builtin(name)?.ok();
+    builtins().into_iter().filter_map(read).collect()
 }
 
 /// The default recipe's name and Hugging Face repository.
 pub(crate) fn default_model() -> String {
-    let Some(Ok(recipe)) = builtin(CATALOG[0].0) else {
-        return CATALOG[0].0.into();
+    let Some(Ok(recipe)) = builtin(DEFAULT) else {
+        return DEFAULT.into();
     };
     let hf = recipe.weights.hf.unwrap_or_default();
     let repo = hf.split('@').next().unwrap_or_default();
@@ -170,7 +182,7 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
         match arg.as_str() {
             // A directory or source wins over a catalog name.
             "--recipe" => {
-                let found = match CATALOG.iter().find(|(n, _)| *n == value) {
+                let found = match builtins().into_iter().find(|(n, _)| *n == value) {
                     Some((name, _)) if !Path::new(&value).exists() => Origin::Builtin(name),
                     _ => match value.strip_prefix(CATALOG_PREFIX) {
                         Some(family) => Origin::Catalog(family.into()),
@@ -282,7 +294,7 @@ impl Source {
         if origin.is_some() {
             return Self::open(origin, progress);
         }
-        for (name, _) in CATALOG {
+        for (name, _) in builtins() {
             let Some(Ok(recipe)) = builtin(name) else {
                 continue;
             };

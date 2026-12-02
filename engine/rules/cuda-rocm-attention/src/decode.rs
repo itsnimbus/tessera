@@ -6,7 +6,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
     Arg, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, knob, load_key, sites,
+    Term, Tree, load_key, sites,
 };
 
 const KERNEL: &str = include_str!("decode.cu");
@@ -61,8 +61,15 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     }
 }
 
-knob!("cuda_decode_sunk", "splits", 1, 32);
-knob!("rocm_decode_sunk", "splits", 1, 32);
+tessera_lower::knob_table! {
+    kernel "cuda_decode_sunk" as CudaTune;
+    splits, knob 1..=32, dynamic;
+}
+
+tessera_lower::knob_table! {
+    kernel "rocm_decode_sunk" as RocmTune;
+    splits, knob 1..=32, dynamic;
+}
 
 tessera_device::device_module!(pub cuda_decode_source = Cuda("decode.kernel", KERNEL, crate::LOCAL));
 tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL));
@@ -144,6 +151,8 @@ pub(crate) struct RaggedMeta {
     pub rel_mode: u32,
     pub kept: &'static dyn Layout,
     pub kv_form: &'static dyn Stored,
+    pub x_bf16: bool,
+    pub y_bf16: bool,
 }
 
 impl RaggedMeta {
@@ -158,7 +167,14 @@ impl RaggedMeta {
 
     pub(crate) fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match input {
-            0 => form.name() == F32_FORM.name(),
+            0 => {
+                form.name()
+                    == if self.x_bf16 {
+                        BF16_FORM.name()
+                    } else {
+                        F32_FORM.name()
+                    }
+            }
             1 | 2 => form.name() == self.kv_form.name(),
             3 | 4 => form.name() == "u32",
             5 => self.sink_mode == 0 || form.name() == F32_FORM.name(),
@@ -216,8 +232,17 @@ fn peel_rel(tree: &Tree, lists: usize, rel_win: usize, rel: T) -> Option<(T, T, 
     Some((m.x, m.w, mode))
 }
 
-/// Parses a ragged unpicked `Op::Attend` node for ROCm rules.
+/// Parses a ragged unpicked `Op::Attend` node (f32 I/O).
 pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
+    parse_ragged_io(tree, at, false)
+}
+
+/// Parses a ragged `Op::Attend` node with optional BF16 I/O.
+pub(crate) fn parse_ragged_io(
+    tree: &Tree,
+    at: T,
+    allow_bf16: bool,
+) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
     let node = tree.node(at);
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
@@ -240,9 +265,14 @@ pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T;
     if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
         return Some(Err("invalid gqa head counts".into()));
     }
-    if tree.node(q).form.name() != "f32" || node.form.name() != "f32" {
+    let qf = tree.node(q).form.name();
+    let yf = node.form.name();
+    let io_ok = |f: &str| f == "f32" || (allow_bf16 && f == "bf16");
+    if !io_ok(qf) || !io_ok(yf) {
         return Some(Err("rocm attention requires f32 q and output".into()));
     }
+    let x_bf16 = qf == "bf16";
+    let y_bf16 = yf == "bf16";
     let k_form = plain(tree.node(k).form);
     let v_form = plain(tree.node(v).form);
     if k_form.name() != v_form.name() {
@@ -298,6 +328,8 @@ pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T;
         rel_mode,
         kept,
         kv_form: k_form,
+        x_bf16,
+        y_bf16,
     };
     Some(Ok((meta, [q, k, v, slots, positions, sinks, rel_a, rel_b])))
 }
@@ -571,7 +603,6 @@ fn merge_launches(k: &DecodeMerge, step: &Step) -> Vec<Launch> {
 
 fn build_decode_drafts(
     tree: &Tree,
-    rule: &str,
     m: RaggedMeta,
     reads: [T; 8],
     entry: &'static str,
@@ -587,10 +618,12 @@ fn build_decode_drafts(
         path,
     };
     let rblocks = spec.row_groups(rows_n);
-    spec.splits = tree
-        .knobs
-        .get(rule, "splits")
-        .unwrap_or_else(|| pick_splits(rblocks, m.kv_heads, m.seen(), cuda));
+    let fallback = || pick_splits(rblocks, m.kv_heads, m.seen(), cuda);
+    spec.splits = if cuda {
+        CudaTune::of(&tree.knobs).splits(fallback)
+    } else {
+        RocmTune::of(&tree.knobs).splits(fallback)
+    };
     let splits = spec.splits;
     let lists = rows_n * m.heads;
     let out_len = lists * m.width;
@@ -606,7 +639,7 @@ fn build_decode_drafts(
     }
 }
 
-fn handled_by_fast_gqa(m: &RaggedMeta) -> bool {
+fn uses_fast_gqa(m: &RaggedMeta) -> bool {
     let gqa = m.heads / m.kv_heads;
     m.rel_win == 0
         && m.sink_mode <= 1
@@ -625,7 +658,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     if rows_n == 0 || rows_n >= max_rows {
         return Some(Err(format!("rows {rows_n} outside 1..{max_rows}")));
     }
-    if cuda && handled_by_fast_gqa(&m) {
+    if cuda && uses_fast_gqa(&m) {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
     let grp = grp_entry(&m).filter(|_| !cuda && rows_n > WARPS);
@@ -642,14 +675,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
             m.kv_form.name()
         )));
     };
-    let rule = if cuda {
-        "cuda_decode_sunk"
-    } else {
-        "rocm_decode_sunk"
-    };
-    Some(Ok(build_decode_drafts(
-        tree, rule, m, reads, entry, cuda, path,
-    )))
+    Some(Ok(build_decode_drafts(tree, m, reads, entry, cuda, path)))
 }
 
 fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -668,12 +694,11 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
     if !tc_verify_ok(&m) {
         return Some(Err("requires D=128 fp8 with gqa <= 32".into()));
     }
-    if handled_by_fast_gqa(&m) {
+    if uses_fast_gqa(&m) {
         return Some(Err("handled by fast_gqa_attend".into()));
     }
     Some(Ok(build_decode_drafts(
         tree,
-        "cuda_decode_sunk",
         m,
         reads,
         "cuda_dec_verify_tc_128_fp8",

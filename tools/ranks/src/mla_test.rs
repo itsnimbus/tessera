@@ -118,6 +118,38 @@ fn mla_run() {
     assert!(off < 1e-3 && cos > 0.9999, "off {off:e} cos {cos}");
 }
 
+#[test]
+fn mla_run_tp3() {
+    let cfg = CONFIG.replace(r#""num_attention_heads": 2"#, r#""num_attention_heads": 4"#);
+    let c = tessera_bundle::family::mla::config(&cfg, 1, ROWS as u64).unwrap();
+    let g = tessera_models::mla::program::<tessera_models::mla::Moe>(&c);
+    let half = |t: Tensor| Tensor::f32(t.shape.clone(), BF16_FORM.roundtrip(t.floats().unwrap()));
+    let floats: Vec<Tensor> = weights(&g, &mut Noise(11)).into_iter().map(half).collect();
+    let ids = (0..ROWS as u32).map(|t| t * 7 % 64).collect();
+    let tokens = Tensor::u32(vec![1, ROWS], ids);
+    let positions = Tensor::u32(vec![1, ROWS], (0..ROWS as u32).collect());
+    let want = run(&g, &floats, 0, &[tokens.clone(), positions.clone()]).unwrap();
+    let want = want[0].floats().unwrap();
+    let sharded = shard(&g, &tessera_graph::Parts::even(3))
+        .unwrap()
+        .graph
+        .wired(tessera_graph::DType::F32);
+    let settings = runs().pop().unwrap();
+    let pins = tessera_lower::Pins::all(BF16_FORM);
+    let dev = device(&settings, pins, 3, settings.gpu().is_none());
+    let sizes = [(Seqs, 1), (Context, ROWS as u64)];
+    let plans = [0, 1, 2].map(|r| lower(&sharded, 0, &sizes, &dev.clone().as_rank(r)).unwrap());
+    let mut ranks = Loopback::open(&plans, &settings).unwrap();
+    for (at, w) in floats.iter().enumerate() {
+        ranks.load(at as u32, w.view()).unwrap();
+    }
+    let got = ranks.run(&[tokens.view(), positions.view()]).unwrap();
+    let got = got[0].floats().unwrap();
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let (off, cos) = (max_abs_diff(got, want) / scale, cosine_f32(got, want));
+    assert!(off < 1e-3 && cos > 0.9999, "tp3 off {off:e} cos {cos}");
+}
+
 /// The bundle reads the release as a step graph.
 #[test]
 fn mla_bundle() {

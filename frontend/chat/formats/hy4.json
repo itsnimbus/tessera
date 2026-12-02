@@ -1,0 +1,36 @@
+{
+  "requires": [
+    "<arg_key:opensource>"
+  ],
+  "fields": {
+    "content": {
+      "close": "<｜hy_end:opensource｜>",
+      "content": "text"
+    },
+    "thinking": {
+      "open": "<think:opensource>",
+      "close": "</think:opensource>",
+      "content": "text"
+    },
+    "tool_calls": {
+      "outer": [
+        "<tool_calls:opensource>",
+        "</tool_calls:opensource>"
+      ],
+      "open_pattern": "<tool_call:opensource>\\s*(?P<name>[^<\\s]+)",
+      "call_prefix": "<tool_call:opensource>{name}",
+      "close": "</tool_call:opensource>",
+      "content": "tags",
+      "content_args": {
+        "pattern": "(?s)<arg_key:opensource>(?P<key>.*?)</arg_key:opensource>\\s*<arg_value:opensource>(?P<value>.*?)</arg_value:opensource>"
+      },
+      "transform": {
+        "type": "function",
+        "function": {
+          "name": "{name}",
+          "arguments": "{content}"
+        }
+      }
+    }
+  }
+}

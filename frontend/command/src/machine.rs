@@ -37,3 +37,5 @@ impl Run<()> for Machine {
         Ok(())
     }
 }
+
+crate::task::register!(Machine, crate::task::OnMachine, "", false);

@@ -67,7 +67,7 @@ pub fn step_attrs<D: Device>(
                 (threads, shared)
             }
         };
-        let attr = match ids.filter(|_| files.is_none()) {
+        let attr = match ids {
             Some(ids) => *seen
                 .entry((ids[i], threads, shared))
                 .or_insert_with(|| ctx.attrs(&kernels[i], threads, shared)),
@@ -154,21 +154,26 @@ impl Pending {
     }
 }
 
-/// Folds generated kernels with equal text into the first.
-fn merge_equal(jobs: &mut Vec<Pending>) {
-    let mut first: HashMap<String, usize> = HashMap::new();
+/// Folds equal jobs. Generated ones join the first one's keys.
+pub fn merge(jobs: &mut Vec<Pending>) {
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    let mut fixed = HashSet::new();
     let mut folded = Vec::new();
     for (i, job) in jobs.iter().enumerate() {
-        let Pending::Made { text, .. } = job else {
-            continue;
-        };
-        match first.get(text) {
-            Some(&j) => folded.push((i, j)),
-            None => drop(first.insert(text.clone(), i)),
+        match job {
+            Pending::Fixed { text, entry } => {
+                if !fixed.insert((text.as_ptr() as usize, *entry)) {
+                    folded.push((i, None));
+                }
+            }
+            Pending::Made { text, .. } => match first.get(text.as_str()) {
+                Some(&j) => folded.push((i, Some(j))),
+                None => drop(first.insert(text, i)),
+            },
         }
     }
-    for (i, j) in folded.into_iter().rev() {
-        let Pending::Made { at, .. } = jobs.remove(i) else {
+    for (i, into) in folded.into_iter().rev() {
+        let (Pending::Made { at, .. }, Some(j)) = (jobs.remove(i), into) else {
             continue;
         };
         if let Pending::Made { at: keys, .. } = &mut jobs[j] {
@@ -256,7 +261,7 @@ impl<T> Kernels<T> {
                 }
             }
         }
-        merge_equal(&mut out);
+        merge(&mut out);
         out
     }
 

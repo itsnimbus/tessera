@@ -8,12 +8,17 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_gpukit::device::{Device, KernelAttrs};
 use tessera_gpukit::launch::{KernelArgs, Launch};
-use tessera_graph::DimName::Context;
+use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
+use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
 use tessera_lower::kernels::{AllGather, AllReduce, Map};
-use tessera_lower::{KernelRef, Plan, Slot, Step};
+use tessera_lower::{
+    Cache, Device as LowerDevice, Draft, KernelRef, Knobs, Plan, Slot, Step, T, Tree, Wants,
+};
 use tessera_mem::{DType, Tensor};
+use tessera_run::testing::host;
 use tessera_run::{Error as RunError, Rank, Run, Sum};
 use tessera_run_device::testing::device;
+use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn counts(ctx: &TinyDevice) -> (usize, usize, usize, usize, usize) {
     ctx.stats_snapshot()
@@ -586,4 +591,144 @@ fn d2d_copy_keeps_graphs() {
         (&floats[0..5], &floats[8..16]),
         (&[1.0, 1.0, 2.0, 3.0, 4.0][..], &vals[8..16])
     );
+}
+
+fn nothing(_: &Tree, _: T) -> Option<Vec<Draft>> {
+    None
+}
+
+tessera_lower::rule!("nothing", nothing);
+
+#[test]
+fn replay_chunks_live_runners() {
+    let m = Model::new(vec![Dim::bounded(Rows, 8192), Dim::fixed(Hidden, 16)]);
+    let port = Port {
+        role: Role::Logits,
+        ty: TensorType::new([Rows, Hidden], GraphDType::F32),
+    };
+    let [x] = m.entry(EntryKind::Forward, [port]);
+    let out = x.act(Act::Silu);
+    let g = m.finish([(Role::Logits, &out)]);
+
+    let lower_dev = LowerDevice::guess(&host());
+    let mut cache = Cache::default();
+    let upto = [Context, Segments];
+    let (p1, b1) = cache
+        .wanting(&g, 0, Wants::ALL, &[(Rows, 1)], &upto, &lower_dev)
+        .unwrap();
+    let (plan_1, bound_1) = (p1.clone(), b1);
+    let (p4k, b4k) = cache
+        .wanting(&g, 0, Wants::ALL, &[(Rows, 4096)], &upto, &lower_dev)
+        .unwrap();
+    let (plan_4k, bound_4k) = (p4k.clone(), b4k);
+    // Cached plan lookup preserves fixed plan row count.
+    let (p1_hit, _) = cache
+        .wanting(&g, 0, Wants::ALL, &[(Rows, 1)], &upto, &lower_dev)
+        .unwrap();
+    let plan_1_cached = p1_hit.clone();
+    assert_eq!(
+        (cache.hits, plan_1.batch_rows, plan_4k.batch_rows),
+        (1, Some(1), Some(4096))
+    );
+    assert_eq!(plan_1_cached.batch_rows, Some(1));
+
+    let (_guard, mut runner_a, ctx) = open_mock(plan_1.clone());
+    let mut ka = Knobs::default();
+    ka.parse("metal_replay:first_chunk=8,rows=1..2048").unwrap();
+    ka.parse("metal_replay:first_chunk=128,rows=2049..8192")
+        .unwrap();
+    ka.parse("metal_replay:next_chunk=1024,chip=apple9")
+        .unwrap();
+    runner_a.knobs(&ka, "apple9");
+
+    let mut runner_b = device::<TinyDevice>(plan_1.clone(), &settings(None)).unwrap();
+    runner_b.launching(graphed(true));
+    let mut kb = Knobs::default();
+    kb.parse("metal_replay:first_chunk=16").unwrap();
+    kb.parse("metal_replay:next_chunk=64").unwrap();
+    runner_b.knobs(&kb, "apple9");
+
+    let mut runner_c = device::<TinyDevice>(plan_1.clone(), &settings(None)).unwrap();
+    runner_c.launching(graphed(true));
+    runner_c.knobs(&Knobs::default(), "cpu");
+
+    // Engine::launch binds upto dims while Rows stays in Plan.
+    runner_a.bind_all(&bound_1);
+    runner_a.submit(0..plan_1.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
+
+    runner_a.replan(&plan_4k).unwrap();
+    runner_a.bind_all(&bound_4k);
+    runner_a.submit(0..plan_4k.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
+
+    // Second tuned runner and untuned runner stay isolated.
+    runner_b.bind_all(&bound_1);
+    runner_b.submit(0..plan_1.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((16, 64)));
+
+    runner_c.bind_all(&bound_1);
+    runner_c.submit(0..plan_1.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((64, 512)));
+
+    // Cached plan switch restores batch_rows and keeps runner_a knobs.
+    runner_a.replan(&plan_1_cached).unwrap();
+    runner_a.bind_all(&bound_1);
+    runner_a.submit(0..plan_1_cached.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
+
+    // Runtime-to-fixed plan switch ignores stale bound Rows.
+    let (p_dyn, b_dyn) = cache
+        .wanting(&g, 0, Wants::ALL, &[(Rows, 16)], &[Rows], &lower_dev)
+        .unwrap();
+    let (plan_dyn, bound_dyn) = (p_dyn.clone(), b_dyn);
+    assert_eq!(plan_dyn.batch_rows, None);
+    runner_a.replan(&plan_dyn).unwrap();
+    runner_a.bind_all(&bound_dyn);
+    runner_a.submit(0..plan_dyn.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
+
+    runner_a.replan(&plan_4k).unwrap();
+    runner_a.bind_all(&bound_4k);
+    runner_a.submit(0..plan_4k.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
+
+    // Graph-declared Dim::fixed(Rows, 4096) works with empty sizes.
+    let mf = Model::new(vec![Dim::fixed(Rows, 4096), Dim::fixed(Hidden, 16)]);
+    let pf = Port {
+        role: Role::Logits,
+        ty: TensorType::new([Rows, Hidden], GraphDType::F32),
+    };
+    let [xf] = mf.entry(EntryKind::Forward, [pf]);
+    let gf = mf.finish([(Role::Logits, &xf.act(Act::Silu))]);
+    let (p_fixed, b_fixed) = cache
+        .wanting(&gf, 0, Wants::ALL, &[], &[], &lower_dev)
+        .unwrap();
+    let (plan_fixed, bound_fixed) = (p_fixed.clone(), b_fixed);
+    assert_eq!(plan_fixed.batch_rows, Some(4096));
+    runner_a.replan(&plan_dyn).unwrap();
+    runner_a.bind_all(&bound_dyn);
+    runner_a.submit(0..plan_dyn.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
+
+    runner_a.replan(&plan_fixed).unwrap();
+    runner_a.bind_all(&bound_fixed);
+    runner_a.submit(0..plan_fixed.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
+
+    // Graph-declared Dim::fixed(Rows, 4096) also wins with upto=[Rows].
+    let (p_fixed_u, b_fixed_u) = cache
+        .wanting(&gf, 0, Wants::ALL, &[], &[Rows], &lower_dev)
+        .unwrap();
+    let (plan_fixed_u, bound_fixed_u) = (p_fixed_u.clone(), b_fixed_u);
+    assert_eq!(plan_fixed_u.batch_rows, Some(4096));
+    runner_a.replan(&plan_dyn).unwrap();
+    runner_a.bind_all(&bound_dyn);
+    runner_a.submit(0..plan_dyn.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((8, 1024)));
+
+    runner_a.replan(&plan_fixed_u).unwrap();
+    runner_a.bind_all(&bound_fixed_u);
+    runner_a.submit(0..plan_fixed_u.steps.len()).unwrap();
+    assert_eq!(ctx.state().last_chunks, Some((128, 1024)));
 }

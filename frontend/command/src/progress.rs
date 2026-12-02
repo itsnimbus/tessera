@@ -41,7 +41,7 @@ impl Report for Bar {
             (State::Stopped, None) => drop(started.remove(&event.id)),
             _ => {}
         }
-        let _ = write!(out, "{}", line(&self.open.steps()).0);
+        draw(&mut out, &self.open.steps());
         let _ = out.flush();
     }
 
@@ -49,9 +49,14 @@ impl Report for Bar {
         let _guard = self.started.lock();
         let mut out = std::io::stderr().lock();
         let _ = writeln!(out, "\r\x1b[2K{text}");
-        let _ = write!(out, "{}", line(&self.open.steps()).0);
+        draw(&mut out, &self.open.steps());
         let _ = out.flush();
     }
+}
+
+/// Writes the live line with auto-wrap off.
+fn draw(out: &mut impl Write, steps: &[Event]) {
+    let _ = write!(out, "\x1b[?7l{}\x1b[?7h", line(steps).0);
 }
 
 /// A step that counted nothing shows only its time.

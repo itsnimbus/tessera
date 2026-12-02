@@ -4,9 +4,18 @@ use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
+
+tessera_lower::knob_table! {
+    kernel "attn_metal";
+    splits, knob 1..=64, unset;
+    split_goal, knob 1..=256, dynamic;
+    split_min_keys = 512, knob 64..=4096;
+    prefill_min_rows = 17, knob 1..=64;
+}
 
 const THREADS: usize = 256;
 const BQ: usize = 16;
@@ -99,16 +108,19 @@ fn find_entry(
     Some(names[fi])
 }
 
-fn split_kv(rows: usize, kv_heads: usize, max_keys: usize) -> usize {
-    if max_keys < 512 {
+fn split_kv(tune: Tune<'_>, rows: usize, kv_heads: usize, max_keys: usize) -> usize {
+    let max_splits = (max_keys / 256).clamp(1, 64);
+    if let Some(s) = tune.splits() {
+        return s.clamp(1, max_splits);
+    }
+    if max_keys < tune.split_min_keys() {
         return 1;
     }
-    let goal = if max_keys >= 8192 { 128usize } else { 64usize };
-    let max_splits = (max_keys / 256).max(1);
+    let goal = tune.split_goal(|| if max_keys >= 8192 { 128 } else { 64 });
     goal.div_ceil((rows * kv_heads).max(1)).clamp(1, max_splits)
 }
 
-fn kept_params(
+pub(crate) fn kept_params(
     layout: &'static dyn Layout,
     context: usize,
 ) -> Option<(usize, usize, usize, usize)> {
@@ -411,7 +423,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
     kept_params(kept, context)?;
 
-    let prefill = rows > 16;
+    let target = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = Tune::at(&tree.knobs, target);
+    let prefill = rows >= tune.prefill_min_rows();
     // Dense width-128 f32/bf16 prefill defers to flash_sunk_metal.
     if prefill && kept.name() == "dense" && width == 128 && matches!(kv_form.name(), "f32" | "bf16")
     {
@@ -432,9 +449,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         1
     } else if multi_g6 {
         let q_blocks = (rows * 6).div_ceil(BQ);
-        split_kv(q_blocks, kv_heads, keys.most())
+        split_kv(tune, q_blocks, kv_heads, keys.most())
     } else {
-        split_kv(rows, kv_heads, keys.most())
+        split_kv(tune, rows, kv_heads, keys.most())
     };
     let spec = Spec {
         seqs,

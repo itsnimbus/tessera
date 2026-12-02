@@ -324,28 +324,47 @@ impl Api for Runtime {
         self.check(code, "hipMemcpyAsync")
     }
 
-    fn compile(ctx: &Context, name: &str, source: &str) -> Result<Vec<u8>, Error> {
-        Self::compile_with(ctx, name, source, &[])
-    }
-
-    fn compile_with(
+    fn compile_image(
         ctx: &Context,
         name: &str,
         source: &str,
         flags: &[&str],
-    ) -> Result<Vec<u8>, Error> {
+        allow_pack: bool,
+    ) -> Result<(Vec<u8>, bool), Error> {
+        let local = with_key(ctx, name, source, flags, |key, _| {
+            cache::current().load_local(key, "hsaco")
+        });
+        if let Some(bytes) = local {
+            return Ok((bytes, false));
+        }
+        let arch = ctx.arch();
+        if allow_pack
+            && flags.is_empty()
+            && let Some(bytes) =
+                cache::current().load_pack("rocm", &arch, &ROCM_FLAGS, source, "hsaco")
+        {
+            return Ok((bytes, true));
+        }
         ctx.set_current()?;
-        with_key(ctx, name, source, flags, |key, unit| {
+        let image = with_key(ctx, name, source, flags, |key, unit| {
             cache::current().load_or(key, "hsaco", |opts| hip::HIPRTC.compile(unit, source, opts))
-        })
+        })?;
+        Ok((image, false))
     }
 
     fn cached(ctx: &Context, name: &str, source: &str) -> bool {
-        with_key(ctx, name, source, &[], |key, _| {
+        let local = with_key(ctx, name, source, &[], |key, _| {
             cache::current().has(key, "hsaco")
-        })
+        });
+        if local {
+            return true;
+        }
+        let arch = ctx.arch();
+        cache::current().has_pack("rocm", &arch, &ROCM_FLAGS, source, "hsaco")
     }
 }
+
+const ROCM_FLAGS: [&str; 1] = ["-std=c++17"];
 
 fn with_key<T>(
     ctx: &Context,
@@ -361,7 +380,8 @@ fn with_key<T>(
         false if name.contains('.') => name.to_string(),
         false => format!("{name}.hip"),
     };
-    let mut opts = vec!["-std=c++17"];
+    let mut opts = Vec::with_capacity(ROCM_FLAGS.len() + flags.len());
+    opts.extend_from_slice(&ROCM_FLAGS);
     opts.extend_from_slice(flags);
     // Without --offload-arch, hiprtc targets the current device.
     let key = cache::CacheKey {

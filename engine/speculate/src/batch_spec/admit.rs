@@ -17,7 +17,7 @@ impl Ask {
     pub(crate) fn of(pool: Stats, busy: bool, prompt: usize) -> Self {
         Self {
             busy,
-            free: pool.size.saturating_sub(pool.active),
+            free: pool.size.saturating_sub(pool.worst.max(pool.active)),
             prompt,
         }
     }
@@ -33,9 +33,15 @@ pub(crate) struct Headroom {
     pub rows: usize,
 }
 
+impl Headroom {
+    pub(crate) const DEFAULT_ROWS: usize = 2048;
+}
+
 impl Default for Headroom {
     fn default() -> Self {
-        Self { rows: 2048 }
+        Self {
+            rows: Self::DEFAULT_ROWS,
+        }
     }
 }
 

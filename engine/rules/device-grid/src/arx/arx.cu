@@ -238,11 +238,12 @@ TESSERA_FN void one_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,
     constexpr u32 STEP = 256u * 16u;
     __shared__ float sm_red[8];
     for (u32 row = blockIdx.x; row < rows; row += gridDim.x) {
-        const float* resid = reinterpret_cast<const float*>(resid_p) + u64(row) * width;
+        const float* resid =
+            resid_p != 0ull ? reinterpret_cast<const float*>(resid_p) + u64(row) * width : nullptr;
         float* out = reinterpret_cast<float*>(out_p) + u64(row) * width;
         float* save =
             save_p != 0ull ? reinterpret_cast<float*>(save_p) + u64(row) * width : nullptr;
-        bool r_al = (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
+        bool r_al = resid != nullptr && (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
         bool o_al = (reinterpret_cast<u64>(out) & 15ull) == 0ull;
         bool s_al = save != nullptr && (reinterpret_cast<u64>(save) & 15ull) == 0ull;
         float sq = 0.0f;

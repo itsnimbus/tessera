@@ -7,7 +7,7 @@ use tessera_graph::Order;
 use tessera_kernels::{BLOCK, spin, spin_inline};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Rotated;
-use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Shape, Source, T, Tree, knob};
+use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Shape, Source, T, Tree};
 
 thread_local! {
     /// Cached loop-trip ops per turned kernel variant.
@@ -18,7 +18,10 @@ thread_local! {
 /// Its row limit: each thread keeps one sum per row.
 const ROWS: usize = 8;
 
-knob!("turned", "max_rows", 1, 16);
+tessera_lower::knob_table! {
+    kernel "turned";
+    max_rows = ROWS, knob 1..=16;
+}
 
 /// `spin` holds four of a block's 128 values a lane.
 const LANES: usize = tessera_lower::module::LANES;
@@ -184,7 +187,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let m = tree.elements(x) / k;
-    let max_rows = tree.knobs.get("turned", "max_rows").unwrap_or(ROWS);
+    let max_rows = Tune::of(&tree.knobs).max_rows();
     let block = BLOCK as usize;
     let fits = n % block == 0 && k % SPAN as usize == 0 && m <= max_rows;
     if !fits || tree.elements(suh) != k || tree.elements(svh) != n {

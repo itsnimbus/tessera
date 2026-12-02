@@ -33,6 +33,7 @@ impl Engine {
         let old_device = self.device.clone();
         self.device = self.device.clone().with_kept_alloc(Some(new_rows));
         self.plans.clear();
+        self.kept_plan = None;
         let first = [Row {
             slot: 0,
             token: 0,
@@ -58,6 +59,7 @@ impl Engine {
         if let Err(e) = res {
             self.device = old_device;
             self.plans.clear();
+            self.kept_plan = None;
             return Err(e);
         }
         if let Some(lanes) = &mut self.lanes {

@@ -1,9 +1,10 @@
 //! Metal bf16 matrix-unit tiles for wide ragged prefill.
 
 use tessera_attention::flash::sunk::{
-    FlashSunk, GUESS, LACKS, check_sunk, sited, sunk_accepts, sunk_emits, sunk_launches,
+    FlashSunk, GUESS, LACKS, check_sunk, sited, sunk_accepts, sunk_emits,
 };
 use tessera_attention::listed::Sizes;
+use tessera_codegen::kept::Layout;
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::LANES;
@@ -23,7 +24,7 @@ const WIDE: usize = 128;
 const SMEM: usize = BLOCK * (2 * 2 * WIDE + 2 * REL_DIM + 5 * 4) + 1280 * 4 + 1024 * 2 + 8 * 4;
 /// bf16 tiles run four times the f32 rate.
 const SPEEDUP: f64 = 4.0;
-const SOURCE: &str = include_str!("sunk_metal.metal");
+const SOURCE: &str = concat!(include_str!("kv.metal"), include_str!("sunk_metal.metal"));
 
 /// `FlashSunk` at width 128, optionally fusing `rel_proj`.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -43,8 +44,8 @@ struct SunkMetal {
     sunk: FlashSunk,
     /// Zero for precomputed bias, one bf16, two f32.
     rel_mode: u32,
-    /// Zero for f32 KV cache, one for bf16 KV cache.
-    kv_bf16: u32,
+    /// KV storage format: 0 f32, 1 bf16, 2 fp8.
+    kv_fmt: u32,
 }
 
 fn source() -> Source {
@@ -75,14 +76,70 @@ fn accepts(k: &SunkMetal, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn launches(k: &SunkMetal, step: &Step) -> Vec<Launch> {
-    let mut out = sunk_launches(&k.sunk, step);
-    out[0].args.push(Arg::count(k.rel_mode as usize));
-    out[0].args.push(Arg::count(k.kv_bf16 as usize));
-    if let Shape::Grid { threads, .. } = &mut out[0].shape {
-        *threads = METAL_THREADS;
+pub(crate) fn sunk_kept_params(
+    layout: &'static dyn Layout,
+    context: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if context == 0 {
+        return None;
     }
-    out
+    if layout.name() == "ring" {
+        return Some((2, context, 0, 0));
+    }
+    crate::attn_metal::kept_params(layout, context)
+}
+
+pub(crate) fn sunk_kv_fmt(form: &dyn Stored) -> Option<u32> {
+    match form.name() {
+        "f32" => Some(0),
+        "bf16" => Some(1),
+        "fp8" => Some(2),
+        _ => None,
+    }
+}
+
+fn launches(k: &SunkMetal, step: &Step) -> Vec<Launch> {
+    let s = &k.sunk.0;
+    let rows = (s.len / s.width) / s.heads;
+    let (back, ahead) = s.window;
+    let (kept_mode, kept_param, page_shift, page_mask) =
+        sunk_kept_params(s.kept, s.context).expect("checked kept layout");
+    let page_table = step
+        .kept(s.kept)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| step.read(3));
+    let mut args: Vec<Arg> = (0..8).map(|i| step.read(i)).collect();
+    args.push(step.out());
+    args.push(Arg::value(&s.scale));
+    args.push(Arg::count(rows));
+    args.push(Arg::size(s.keys));
+    let counts = [
+        s.heads,
+        s.kv_heads,
+        back,
+        ahead,
+        s.sink_mode,
+        s.rel_win,
+        s.context,
+        k.rel_mode as usize,
+        k.kv_fmt as usize,
+    ];
+    args.extend(counts.into_iter().map(Arg::count));
+    args.push(page_table);
+    args.extend(
+        [kept_mode, kept_param, page_shift, page_mask]
+            .into_iter()
+            .map(Arg::count),
+    );
+    vec![Launch {
+        args,
+        shape: Shape::Grid {
+            across: s.heads * rows.div_ceil(BLOCK),
+            down: 1,
+            threads: METAL_THREADS,
+        },
+    }]
 }
 
 /// Peels unshared `rel = q_rel @ k_rel^T` into attention.
@@ -109,29 +166,25 @@ pub(crate) fn peel_rel(tree: &Tree, sizes: &Sizes, rel: T) -> Option<(T, T, u32)
     Some((m.x, m.w, mode))
 }
 
-/// Checks a Metal prefill site and returns `kv_bf16`.
+/// Checks a Metal prefill site and returns `kv_fmt`.
 fn check_metal(s: &Sizes) -> Result<u32, String> {
     if s.width != WIDTH {
         return Err(format!("head width {} is not {WIDTH}", s.width));
     }
-    if !["dense", "ring"].contains(&s.kept.name()) || s.context == 0 {
-        return Err("needs dense or ring kept layout".into());
+    if sunk_kept_params(s.kept, s.context).is_none() {
+        return Err("needs dense, ring, or power-of-two paged kept layout".into());
     }
     if s.k_form.name() != s.v_form.name() {
         return Err("needs matching key and value forms".into());
     }
-    let kv_bf16 = if s.k_form.name() == F32_FORM.name() {
-        0
-    } else if s.k_form.name() == BF16_FORM.name() {
-        1
-    } else {
-        return Err("needs f32 or bf16 keys and values".into());
+    let Some(kv_fmt) = sunk_kv_fmt(s.k_form) else {
+        return Err("needs f32, bf16, or fp8 keys and values".into());
     };
     let mut plain = *s;
     plain.k_form = F32_FORM;
     plain.v_form = F32_FORM;
     check_sunk(&plain, BLOCK as u32)?;
-    Ok(kv_bf16)
+    Ok(kv_fmt)
 }
 
 fn why_not(tree: &Tree, at: T) -> Option<String> {
@@ -146,7 +199,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(drafts);
     }
     let (sunk, reads) = sited(tree, at, |s| check_metal(s).is_ok())?;
-    let kv_bf16 = check_metal(&sunk.0).ok()?;
+    let kv_fmt = check_metal(&sunk.0).ok()?;
     let len = sunk.0.len;
     let [q, k, v, slots, pos, sinks, rel] = reads;
     let (rel_a, rel_b, rel_mode) = match rel {
@@ -160,7 +213,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         SunkMetal {
             sunk,
             rel_mode,
-            kv_bf16,
+            kv_fmt,
         },
         [q, k, v, slots, pos, sinks, rel_a, rel_b],
         len,

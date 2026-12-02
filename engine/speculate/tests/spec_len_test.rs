@@ -340,3 +340,56 @@ fn batch_dual_streams_prefill() {
     assert_eq!(collect_ids(&evs), want);
     assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
 }
+
+#[test]
+fn batch_dual_headless() {
+    let (mut t_cfg, d_cfg) = toy_dual_cfgs_slots(2, 2, 32);
+    t_cfg.stack.taps = d_cfg
+        .tap_layers()
+        .into_iter()
+        .chain([mtp::tap_layer(&t_cfg)])
+        .collect();
+    let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
+    let d_graph = dflash::stepper::<()>(&d_cfg);
+    let m_graph = mtp::headless_stepper::<mla::Moe>(&mtp::config(&t_cfg, false));
+    let mut t_w = weights(&t_graph, &mut Noise(79));
+    let d_w = weights(&d_graph, &mut Noise(83));
+    let mut m_w = weights(&m_graph, &mut Noise(89));
+    zero_last(&mut t_w);
+    zero_last(&mut m_w);
+    let reqs: [(&[u32], usize); 2] = [(&[2, 6, 1, 4], 12), (&[7, 3, 5], 10)];
+    let sel = dual_sel().with_dwell(1);
+    for settings in tessera_run_device::testing::runs() {
+        let mut base = open_target(&t_graph, &t_w, 32, &settings);
+        let wants: Vec<Vec<u32>> = reqs
+            .iter()
+            .map(|&(p, max)| gen_ids(&mut base, req(p, max)))
+            .collect();
+        let mut target = open_target(&t_graph, &t_w, 32, &settings);
+        let mut dr = open_drafter(&d_graph, &d_w, 32, 4, 0, &settings);
+        let mut mtp_dr = open_mtp(&m_graph, &m_w, 32, &settings);
+        let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, sel.clone())
+            .unwrap()
+            .with_prefill_chunk(4);
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        batch.submit(
+            req(reqs[0].0, reqs[0].1),
+            Box::new(move |e| tx0.send(e).is_ok()),
+        );
+        // Advance slot 0 before slot 1 joins on DFlash.
+        for _ in 0..3 {
+            assert!(batch.step().unwrap());
+        }
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        batch.submit(
+            req(reqs[1].0, reqs[1].1),
+            Box::new(move |e| tx1.send(e).is_ok()),
+        );
+        while batch.step().unwrap() {}
+        for (rx, want) in [rx0, rx1].into_iter().zip(&wants) {
+            let evs: Vec<_> = rx.try_iter().collect();
+            assert_eq!(&collect_ids(&evs), want);
+            assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
+        }
+    }
+}

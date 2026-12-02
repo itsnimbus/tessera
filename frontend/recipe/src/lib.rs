@@ -12,6 +12,7 @@ mod hub;
 mod hub_test;
 #[cfg(test)]
 mod lib_test;
+mod manifest;
 mod source;
 #[cfg(test)]
 mod source_test;

@@ -1,10 +1,14 @@
 //! Generation through the engine thread's queue.
 
-use crate::api::{Chat, Finish, Generator, Params, Refused, Score, Sink, Step, Tokens, ToolChoice};
+use crate::api::{
+    Chat, Finish, Generator, Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice,
+    TopLogprob,
+};
 use crate::guided::Guides;
 use crate::scopes;
 use crate::vision::tower::VisionTower;
 use crate::{Error, Spool, Stops};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{Message, MessagePart, RenderOptions, ResponseParser, Template};
 use tessera_engine::{Event, Read, Reason, Request, Stacked, VisualPrompt};
@@ -235,6 +239,7 @@ impl Generator for Queued {
             stop: self.generate.stop.clone(),
             guide: Stacked::of(guides),
             sampling: params.sampling,
+            logprobs: params.logprobs,
             visual,
             ..Request::default()
         };
@@ -242,26 +247,62 @@ impl Generator for Queued {
         let raw = params.raw;
         let (mut spool, mut stops) = (Spool::default(), Stops::new(params.stop));
         let (mut tokens, mut cached, mut ended) = (0, 0, false);
+        let mut pending_lp: Option<StepLogprob> = None;
+        let mut buffered_lps: VecDeque<(usize, StepLogprob)> = VecDeque::new();
         // The engine sends `Done` after a sink refuses a token.
         let each = move |event: Event| {
             if ended {
                 return false;
             }
+            let entry_for = |id: u32, logprob: f32| {
+                let token = generate.tokenizer.decode_raw(&[id]);
+                TopLogprob {
+                    bytes: token.as_bytes().to_vec(),
+                    token,
+                    logprob,
+                }
+            };
             match event {
                 Event::Kept(rows) => {
                     cached = rows;
                     true
                 }
                 Event::Scores(_) => true,
+                Event::Logprob(lp) => {
+                    let chosen = entry_for(lp.token, lp.logprob);
+                    let top_logprobs = lp
+                        .top
+                        .into_iter()
+                        .map(|(tid, score)| entry_for(tid, score))
+                        .collect();
+                    pending_lp = Some(StepLogprob {
+                        token: chosen.token,
+                        bytes: chosen.bytes,
+                        logprob: chosen.logprob,
+                        top_logprobs,
+                    });
+                    true
+                }
                 Event::Token(id) => {
                     tokens += 1;
+                    let lp = pending_lp.take();
                     let piece = spool.push(id, |ids| match raw {
                         true => generate.tokenizer.decode_raw(ids),
                         false => generate.tokenizer.decode(ids),
                     });
                     if stops.is_buffering() {
+                        if let Some(entry) = lp {
+                            buffered_lps.push_back((tokens, entry));
+                        }
                         let (parts, cut) = stops.push_tagged(tokens, &piece);
                         for (token, text) in parts {
+                            if buffered_lps.front().is_some_and(|(t, _)| *t == token)
+                                && let Some((_, entry)) = buffered_lps.pop_front()
+                                && !sink(Step::Logprob(entry))
+                            {
+                                ended = true;
+                                return false;
+                            }
                             if !sink(Step::Text { token, text }) {
                                 ended = true;
                                 return false;
@@ -280,6 +321,13 @@ impl Generator for Queued {
                         true
                     } else {
                         let (text, cut) = stops.push(&piece);
+                        if !cut
+                            && let Some(entry) = lp
+                            && !sink(Step::Logprob(entry))
+                        {
+                            ended = true;
+                            return false;
+                        }
                         let step = match cut {
                             false => Step::Token { id, text },
                             true => Step::Done {
@@ -301,6 +349,12 @@ impl Generator for Queued {
                     };
                     if stops.is_buffering() {
                         for (token, text) in stops.rest_tagged() {
+                            if buffered_lps.front().is_some_and(|(t, _)| *t == token)
+                                && let Some((_, entry)) = buffered_lps.pop_front()
+                                && !sink(Step::Logprob(entry))
+                            {
+                                return false;
+                            }
                             if !sink(Step::Text { token, text }) {
                                 return false;
                             }

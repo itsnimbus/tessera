@@ -108,7 +108,8 @@ TESSERA_FN void cuda_gate_mm_norm_body(
     u32 l = lane & 3u;
 
     u32 b_frag[KS][2];
-    const float* gp = (row0 + grp < rows) ? (g + u64(row0 + grp) * RANK) : nullptr;
+    const float* gp =
+        (grp < GATE_MM_WARPS && row0 + grp < rows) ? (g + u64(row0 + grp) * RANK) : nullptr;
 #pragma unroll
     for (u32 ks = 0u; ks < KS; ks++) {
         u32 k0 = (ks << 4u) + (l << 1u);
@@ -138,8 +139,8 @@ TESSERA_FN void cuda_gate_mm_norm_body(
     for (u32 c_base = 0u; c_base < width; c_base += GATE_MM_COLS) {
         u32 st = stage & 1u;
 #pragma unroll
-        for (u32 sub = 0u; sub < 2u; sub++) {
-            u32 c_local = sub * (GATE_MM_COLS / 2u) + (warp << 3u);
+        for (u32 sub = 0u; sub < GATE_MM_COLS / (GATE_MM_WARPS * 8u); sub++) {
+            u32 c_local = sub * (GATE_MM_WARPS * 8u) + (warp << 3u);
             u32 wn = c_base + c_local + grp;
             float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             if (wn < width) {
@@ -158,6 +159,7 @@ TESSERA_FN void cuda_gate_mm_norm_body(
                 }
             }
             u32 rl = l << 1u;
+            if (rl >= GATE_MM_WARPS) continue;
             sm_fg[st][rl][c_local + grp] = d[0];
             sm_fg[st][rl + 1u][c_local + grp] = d[1];
             sm_mg[st][rl][c_local + grp] = d[2];
@@ -165,7 +167,7 @@ TESSERA_FN void cuda_gate_mm_norm_body(
         }
         prim::block_sync();
         u32 col = c_base + my_c4;
-        if (row_ok && col < width) {
+        if (row_ok && my_c4 < GATE_MM_COLS && col < width) {
             float4 hv = gate_load_f4_cs(h, h_base + col, h_aligned4);
             float4 mv = gate_load_f4_cs(m, m_base + col, m_aligned4);
             float4 fgv = *reinterpret_cast<const float4*>(&sm_fg[st][my_r][my_c4]);
@@ -186,7 +188,7 @@ TESSERA_FN void cuda_gate_mm_norm_body(
         my_sq += __shfl_xor_sync(0xffffffffu, my_sq, off);
     }
     float sc = rsqrtf(my_sq / float(width) + eps);
-    if (row_ok) {
+    if (row_ok && my_c4 < GATE_MM_COLS) {
         for (u32 col = my_c4; col < width; col += GATE_MM_COLS) {
             float4 wv = cuda_gate_weight4(norm_w, col, w_bf16);
             float* p = out + o_base + col;
@@ -201,7 +203,7 @@ TESSERA_FN void cuda_gate_mm_norm_body(
 }  // namespace
 
 #define CUDA_GATE_MM_NORM_ENTRY(NAME, KS)                                                      \
-    extern "C" __global__ __launch_bounds__(GATE_MM_WARPS * 32u) void NAME(                    \
+    extern "C" __global__ __launch_bounds__(GATE_MM_WARPS * TESSERA_LANES) void NAME(          \
         const float* __restrict__ h, const float* __restrict__ m, const float* __restrict__ g, \
         const u16* __restrict__ w_fg, const u16* __restrict__ w_mg,                            \
         const u8* __restrict__ norm_w, float* __restrict__ out, float scale_a, float eps,      \
@@ -211,6 +213,20 @@ TESSERA_FN void cuda_gate_mm_norm_body(
             stride_h, off_h, stride_m, off_m, w_bf16);                                         \
     }
 
+#if GATE_MM_WARPS == 8
 CUDA_GATE_MM_NORM_ENTRY(cuda_gate_mm_norm_r8_32_k, 2u)
 CUDA_GATE_MM_NORM_ENTRY(cuda_gate_mm_norm_r8_64_k, 4u)
 CUDA_GATE_MM_NORM_ENTRY(cuda_gate_mm_norm_r8_128_k, 8u)
+#else
+#define GATE_MM_RANKS(PREFIX)                         \
+    CUDA_GATE_MM_NORM_ENTRY(PREFIX##32_k, 2u)         \
+    CUDA_GATE_MM_NORM_ENTRY(PREFIX##64_k, 4u)         \
+    CUDA_GATE_MM_NORM_ENTRY(PREFIX##128_k, 8u)
+#if GATE_MM_COLS == 64
+GATE_MM_RANKS(cuda_gate_mm_r4_c64_f32_)
+GATE_MM_RANKS(cuda_gate_mm_r4_c64_bf16_)
+#else
+GATE_MM_RANKS(cuda_gate_mm_r4_c128_f32_)
+GATE_MM_RANKS(cuda_gate_mm_r4_c128_bf16_)
+#endif
+#endif

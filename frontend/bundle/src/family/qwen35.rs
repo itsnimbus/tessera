@@ -5,8 +5,7 @@ use crate::family::qwen3_vl::{image_token_id_from, pixel_bounds};
 use crate::names::{Rule, repo};
 use crate::parts::{Cut, Part, from_offer};
 use crate::{
-    DecoderVision, Loaded, LoadedVision, Overrides, Stream, VisionKind, Weights, numbered, pins,
-    pull_raw,
+    DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
 };
 use std::error::Error;
 use std::path::Path;
@@ -164,7 +163,7 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
     let max_merged = (max_pixels / (factor * factor).max(1)).max(1);
     let image_token = image_token_id_from(ask.json, DEFAULT_IMAGE_TOKEN);
     Ok(Some(DecoderVision {
-        kind: VisionKind::Qwen35,
+        kind: "qwen35",
         dir: ask.dir.to_path_buf(),
         vision_path,
         manifest: ask.manifest.map(str::to_string),
@@ -176,6 +175,8 @@ pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         max_merged,
     }))
 }
+
+crate::vision!("qwen35", load_vision);
 
 /// Loads Qwen3.5 vision weights on the vision worker thread.
 pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {

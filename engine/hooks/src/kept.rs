@@ -28,24 +28,175 @@ pub struct Totals {
 
 type Grown = (Vec<(u32, usize)>, Vec<PageCopy>);
 
-/// Retained exact-tail run with optional prompt-boundary checkpoint.
+/// Near-end split offset for stateful prefix checkpoints.
+pub const EXACT_TAIL_SPLIT: usize = 64;
+/// Minimum prompt length that triggers a near-end split checkpoint.
+pub const EXACT_SPLIT_MIN_PROMPT: usize = 512;
+
+/// Result of adopting an exact-tail or checkpointed slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExactAdopt {
+    pub slot: u32,
+    pub source_slot: u32,
+    pub skip: usize,
+    pub restored: Option<u32>,
+    pub snaps: Vec<(usize, u32)>,
+}
+
+impl ExactAdopt {
+    /// Adopts `slot` at `skip` with no snapshot restore or checkpoints.
+    pub fn plain(slot: u32, skip: usize) -> Self {
+        Self {
+            slot,
+            source_slot: slot,
+            skip,
+            restored: None,
+            snaps: Vec::new(),
+        }
+    }
+}
+
+/// Tracks per-slot recurrent snapshots without clobbering an adopted ID.
+#[derive(Clone, Debug, Default)]
+pub struct SnapTrack {
+    snaps: Vec<(usize, u32)>,
+    pinned: Option<u32>,
+    next_chunk: u32,
+}
+
+impl SnapTrack {
+    /// Seeds tracking with inherited checkpoints and the restored ID.
+    pub fn adopted(snaps: Vec<(usize, u32)>, restored: Option<u32>) -> Self {
+        Self {
+            snaps,
+            pinned: restored,
+            next_chunk: 0,
+        }
+    }
+
+    /// Snapshot ID for a rolling prefill chunk boundary.
+    pub fn chunk_id(&mut self) -> u32 {
+        match self.pinned {
+            Some(0) => 1,
+            Some(1) => 0,
+            _ => {
+                let id = self.next_chunk;
+                self.next_chunk ^= 1;
+                id
+            }
+        }
+    }
+
+    /// Snapshot ID for a near-end split boundary.
+    pub fn tail_id(&mut self) -> u32 {
+        if self.pinned != Some(2) {
+            2
+        } else {
+            self.chunk_id()
+        }
+    }
+
+    /// Snapshot ID for the prompt-end boundary.
+    pub fn prompt_id(&mut self) -> u32 {
+        if self.pinned != Some(3) {
+            3
+        } else {
+            self.chunk_id()
+        }
+    }
+
+    fn landmark_bucket(pos: usize) -> usize {
+        if pos < 4096 {
+            0
+        } else if pos < 16384 {
+            pos / 4096
+        } else if pos < 65536 {
+            2 + pos / 8192
+        } else {
+            6 + pos / 16384
+        }
+    }
+
+    fn next_landmark(&self) -> u32 {
+        let next = self
+            .snaps
+            .iter()
+            .filter_map(|&(_, id)| (id >= 4).then_some(id + 1))
+            .max()
+            .unwrap_or(4);
+        if self.pinned == Some(next) {
+            next + 1
+        } else {
+            next
+        }
+    }
+
+    /// Picks a snapshot ID for `end` within `prompt_len`.
+    pub fn pick_id(&mut self, end: usize, prompt_len: usize) -> u32 {
+        let is_tail = if prompt_len >= EXACT_SPLIT_MIN_PROMPT {
+            prompt_len.saturating_sub(end) == EXACT_TAIL_SPLIT
+        } else {
+            prompt_len.saturating_sub(end) == 1
+        };
+        if end >= prompt_len {
+            if prompt_len >= 4096 {
+                self.next_landmark()
+            } else {
+                self.prompt_id()
+            }
+        } else if is_tail {
+            self.tail_id()
+        } else {
+            let bucket = Self::landmark_bucket(end);
+            if bucket > 0
+                && !self
+                    .snaps
+                    .iter()
+                    .any(|&(p, id)| id >= 4 && Self::landmark_bucket(p) == bucket)
+            {
+                self.next_landmark()
+            } else {
+                self.chunk_id()
+            }
+        }
+    }
+
+    /// Records a saved checkpoint, replacing any prior entry for `id`.
+    pub fn record(&mut self, pos: usize, id: u32) {
+        self.snaps.retain(|&(_, s)| s != id);
+        self.snaps.push((pos, id));
+    }
+
+    /// Consumes all tracked `(position, snap_id)` checkpoints.
+    pub fn into_snaps(self) -> Vec<(usize, u32)> {
+        self.snaps
+    }
+}
+
+/// Retained exact-tail run with optional boundary checkpoints.
 struct ExactSlot {
     run: RunId,
     tail: Vec<u32>,
-    prompt: Option<usize>,
+    snaps: Vec<(usize, u32)>,
 }
 
-/// Best match: exact tail first, else prompt boundary.
-fn match_exact(entry: &ExactSlot, prompt: &[u32], limit: usize) -> Option<(usize, bool)> {
+/// Longest prefix in `limit`. Exact tail beats snapshots.
+fn match_exact(entry: &ExactSlot, prompt: &[u32], limit: usize) -> Option<(usize, Option<u32>)> {
+    let mut best: Option<(usize, Option<u32>)> = None;
     let len = entry.tail.len();
     if len > 0 && len <= limit && prompt.starts_with(&entry.tail) {
-        return Some((len, false));
+        best = Some((len, None));
     }
-    let p = entry.prompt?;
-    if p <= limit && prompt.starts_with(&entry.tail[..p]) {
-        return Some((p, true));
+    for &(p, id) in &entry.snaps {
+        if p <= limit
+            && p <= entry.tail.len()
+            && prompt.starts_with(&entry.tail[..p])
+            && best.is_none_or(|(b, bs)| (p, false) > (b, bs.is_none()))
+        {
+            best = Some((p, Some(id)));
+        }
     }
-    None
+    best
 }
 
 /// Dense: each slot is one page of `context` rows.
@@ -136,6 +287,20 @@ impl Kept {
         true
     }
 
+    /// Current and grown pool sizes that fit `need`.
+    pub fn grow_target(&self, need: usize, max: usize, percent: usize) -> Option<(usize, usize)> {
+        let cur = self.pool_pages();
+        if cur >= max || need <= cur {
+            return None;
+        }
+        Some((cur, (cur * percent / 100).max(need).min(max)))
+    }
+
+    /// Whether an idle pool exceeds `percent` of `min`.
+    pub fn oversized(&self, min: usize, percent: usize) -> bool {
+        min != 0 && self.pool_pages() * 100 > min * percent && self.is_idle()
+    }
+
     /// Pages needed to admit `prompt_len` when pool is short.
     pub fn grow_needed_for_admit(&self, prompt_len: usize) -> Option<usize> {
         if self.laned.is_none() || self.free.is_empty() {
@@ -151,6 +316,22 @@ impl Kept {
         (shortfall > 0).then(|| self.pool.pages_total() + shortfall)
     }
 
+    /// New pool rows `prompt` adds beyond any live shared prefix.
+    pub fn admit_need(&mut self, prompt: &[u32], limit: usize, drop: usize) -> usize {
+        if self.laned.is_none() {
+            return 0;
+        }
+        let shared = if limit > 0
+            && let Some((run, found)) = self.index.find(&self.pool, TAG, prompt, limit)
+            && !self.pool.is_retained(run)
+        {
+            found.saturating_sub(drop)
+        } else {
+            0
+        };
+        prompt.len().saturating_sub(shared)
+    }
+
     /// A slot for `prompt`, and at most `limit` kept rows.
     pub fn admit(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
         self.admit_drop(prompt, limit, 0)
@@ -161,13 +342,14 @@ impl Kept {
         self.admit_drop(prompt, limit, 1)
     }
 
-    /// Adopts a free slot on exact-tail or prompt-boundary match.
+    /// Adopts a free slot on exact-tail or boundary match.
     pub fn admit_exact(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
-        self.admit_exact_snap(prompt, limit).map(|(s, k, _)| (s, k))
+        self.admit_exact_snap(prompt, limit)
+            .map(|a| (a.slot, a.skip))
     }
 
-    /// Like `admit_exact`, reporting whether a prompt snapshot needs restore.
-    pub fn admit_exact_snap(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize, bool)> {
+    /// Like `admit_exact`, reporting snapshot ID and inherited checkpoints.
+    pub fn admit_exact_snap(&mut self, prompt: &[u32], limit: usize) -> Option<ExactAdopt> {
         let worst = self.context;
         if self.laned.is_none() {
             while let Some((s, skip, restored)) = self.best_exact_dense(prompt, limit) {
@@ -176,7 +358,18 @@ impl Kept {
                     let slot = self.pool.pages(adopted).ok()?[0];
                     self.runs[slot as usize] = Some(adopted);
                     self.count(skip);
-                    return Some((slot, skip, restored));
+                    let snaps = entry
+                        .snaps
+                        .into_iter()
+                        .filter(|&(p, _)| p <= skip)
+                        .collect();
+                    return Some(ExactAdopt {
+                        slot,
+                        source_slot: slot,
+                        skip,
+                        restored,
+                        snaps,
+                    });
                 }
             }
             let run = self.pool.reserve(TAG, 1, worst).ok()?;
@@ -186,7 +379,13 @@ impl Kept {
             }
             self.runs[slot as usize] = Some(run);
             self.count(0);
-            return Some((slot, 0, false));
+            return Some(ExactAdopt {
+                slot,
+                source_slot: slot,
+                skip: 0,
+                restored: None,
+                snaps: Vec::new(),
+            });
         }
         if self.free.is_empty() {
             return None;
@@ -196,18 +395,58 @@ impl Kept {
             false => worst,
         };
         while let Some((idx, skip, restored)) = self.best_exact_paged(prompt, limit) {
-            let slot = self.free[idx];
-            let entry = self.exact[slot as usize]
-                .take()
-                .expect("matched exact slot");
+            let src = self.free[idx];
+            let (src_run, src_len) = {
+                let e = self.exact[src as usize]
+                    .as_ref()
+                    .expect("matched exact slot");
+                (e.run, e.tail.len())
+            };
+            if skip > 0
+                && skip < src_len
+                && restored.is_some_and(|id| id >= 4)
+                && let Some(dst_idx) = self.pick_fork_slot(idx, src_len)
+            {
+                let dst = self.free[dst_idx];
+                if let Ok(forked) = self.pool.fork(src_run, skip, need) {
+                    if let Some(old) = self.exact[dst as usize].take() {
+                        let _ = self.pool.release(old.run);
+                    }
+                    self.free.remove(dst_idx);
+                    self.runs[dst as usize] = Some(forked);
+                    if let Some(laned) = &mut self.laned {
+                        laned[dst as usize] = 0;
+                    }
+                    self.count(skip);
+                    return Some(ExactAdopt {
+                        slot: dst,
+                        source_slot: src,
+                        skip,
+                        restored,
+                        snaps: Vec::new(),
+                    });
+                }
+            }
+            let entry = self.exact[src as usize].take().expect("matched exact slot");
             if let Ok(adopted) = self.pool.adopt(entry.run, skip, need) {
                 self.free.remove(idx);
-                self.runs[slot as usize] = Some(adopted);
+                self.runs[src as usize] = Some(adopted);
                 if let Some(laned) = &mut self.laned {
-                    laned[slot as usize] = 0;
+                    laned[src as usize] = 0;
                 }
                 self.count(skip);
-                return Some((slot, skip, restored));
+                let snaps = entry
+                    .snaps
+                    .into_iter()
+                    .filter(|&(p, _)| p <= skip)
+                    .collect();
+                return Some(ExactAdopt {
+                    slot: src,
+                    source_slot: src,
+                    skip,
+                    restored,
+                    snaps,
+                });
             }
         }
         let idx = self.pick_miss_slot();
@@ -222,25 +461,39 @@ impl Kept {
             laned[slot as usize] = 0;
         }
         self.count(0);
-        Some((slot, 0, false))
+        Some(ExactAdopt {
+            slot,
+            source_slot: slot,
+            skip: 0,
+            restored: None,
+            snaps: Vec::new(),
+        })
     }
 
-    fn best_exact_dense(&self, prompt: &[u32], limit: usize) -> Option<(usize, usize, bool)> {
-        let mut best: Option<(usize, usize, bool)> = None;
+    fn best_exact_dense(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Option<(usize, usize, Option<u32>)> {
+        let mut best: Option<(usize, usize, Option<u32>)> = None;
         for (s, entry) in self.exact.iter().enumerate() {
             let Some((len, restored)) = entry.as_ref().and_then(|e| match_exact(e, prompt, limit))
             else {
                 continue;
             };
-            if best.is_none_or(|(_, b, br)| (len, !restored) > (b, !br)) {
+            if best.is_none_or(|(_, b, br)| (len, restored.is_none()) > (b, br.is_none())) {
                 best = Some((s, len, restored));
             }
         }
         best
     }
 
-    fn best_exact_paged(&self, prompt: &[u32], limit: usize) -> Option<(usize, usize, bool)> {
-        let mut best: Option<(usize, usize, bool)> = None;
+    fn best_exact_paged(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Option<(usize, usize, Option<u32>)> {
+        let mut best: Option<(usize, usize, Option<u32>)> = None;
         for (idx, &slot) in self.free.iter().enumerate() {
             let Some((len, restored)) = self.exact[slot as usize]
                 .as_ref()
@@ -248,11 +501,29 @@ impl Kept {
             else {
                 continue;
             };
-            if best.is_none_or(|(_, b, br)| (len, !restored) >= (b, !br)) {
+            if best.is_none_or(|(_, b, br)| (len, restored.is_none()) >= (b, br.is_none())) {
                 best = Some((idx, len, restored));
             }
         }
         best
+    }
+
+    /// Picks a spare free slot for non-destructive prefix forking.
+    fn pick_fork_slot(&self, exclude_idx: usize, src_len: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, &s) in self.free.iter().enumerate() {
+            if i == exclude_idx {
+                continue;
+            }
+            let len = self.exact[s as usize].as_ref().map_or(0, |e| e.tail.len());
+            if len == 0 {
+                return Some(i);
+            }
+            if len < src_len && best.is_none_or(|(_, bl)| len < bl) {
+                best = Some((i, len));
+            }
+        }
+        best.map(|(i, _)| i)
     }
 
     /// Prefers an unused slot over a warm exact tail.
@@ -372,6 +643,9 @@ impl Kept {
 
     /// Grows each slot once, returning old lengths and copies.
     fn grow_peaks(&mut self, rows: &[crate::Row]) -> Result<Grown, Error> {
+        if self.laned.is_none() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let mut peaks: Vec<(u32, usize)> = Vec::new();
         for r in rows {
             let need = r.position as usize + 1;
@@ -383,6 +657,16 @@ impl Kept {
                 peaks.push((r.slot, need));
             }
         }
+        let mut asks = Vec::with_capacity(peaks.len());
+        for &(slot, need) in &peaks {
+            let run = self
+                .runs
+                .get(slot as usize)
+                .and_then(|r| *r)
+                .ok_or(Error::RowPlace)?;
+            asks.push((run, need));
+        }
+        self.pool.widen_all(&asks)?;
         let mut grown_slots = Vec::new();
         let mut copies = Vec::new();
         for (slot, need) in peaks {
@@ -507,6 +791,17 @@ impl Kept {
         priority
     }
 
+    /// Whether `slot` can grow to `rows` without exceeding pool room.
+    pub fn can_grow(&self, slot: u32, rows: usize) -> bool {
+        if self.laned.is_none() {
+            return true;
+        }
+        let Some(run) = self.runs.get(slot as usize).and_then(|r| *r) else {
+            return false;
+        };
+        self.pool.can_widen(run, rows)
+    }
+
     /// Paged: the slot's pages if changed, and COW copies.
     pub fn grow(
         &mut self,
@@ -568,15 +863,29 @@ impl Kept {
         prompt_len: Option<usize>,
         written: usize,
     ) {
+        let snaps = prompt_len.into_iter().map(|p| (p, 0)).collect();
+        self.finish_exact_snaps(slot, history, snaps, written);
+    }
+
+    /// Keeps a slot's exact tail and boundary state checkpoints.
+    pub fn finish_exact_snaps(
+        &mut self,
+        slot: u32,
+        history: Vec<u32>,
+        snaps: Vec<(usize, u32)>,
+        written: usize,
+    ) {
         let rows = history.len();
         let peak = written.max(rows);
-        let prompt =
-            prompt_len.filter(|&p| p > 0 && p < rows && peak.saturating_sub(p) <= self.ring_slack);
+        let snaps = snaps
+            .into_iter()
+            .filter(|&(p, _)| p > 0 && p < rows && peak.saturating_sub(p) <= self.ring_slack)
+            .collect();
         if let Some(run) = self.retain_slot(slot, rows) {
             self.exact[slot as usize] = Some(ExactSlot {
                 run,
                 tail: history,
-                prompt,
+                snaps,
             });
         }
     }

@@ -10,8 +10,7 @@ head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .head.sha 2>/dev/null) |
 reuse=false
 if [ -n "$pr" ] && [ -n "$head" ] && git fetch -q origin "$head" 2>/dev/null &&
     [ "$(git rev-parse "HEAD^{tree}")" = "$(git rev-parse "$head^{tree}")" ]; then
-    # pr-checks.yml reruns only the success job, so the latest attempt
-    # may still run.
+    # ci-gate.yml posts the latest success check run atomically.
     reuse=$(tools/scripts/check-passed.sh "$head" success)
 fi
 echo "pull request: ${pr:-none}, head: ${head:-none}, reuse: $reuse" >&2

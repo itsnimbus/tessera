@@ -27,12 +27,53 @@ const DIRECT: Option<i32> = Some(0o40000);
 )))]
 const DIRECT: Option<i32> = None;
 
-/// The file opened past the cache, where the system can.
-fn uncached(path: &Path) -> Option<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// Opens `path` past cache if it matches `cached`.
+fn uncached(path: &Path, cached: &fs::File) -> Option<fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut open = fs::OpenOptions::new();
-    open.read(true).custom_flags(DIRECT?).open(path).ok()
+    let file = open.read(true).custom_flags(DIRECT?).open(path).ok()?;
+    let (a, b) = (cached.metadata().ok()?, file.metadata().ok()?);
+    ((a.dev(), a.ino()) == (b.dev(), b.ino())).then_some(file)
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+const POSIX_FADV_DONTNEED: std::ffi::c_int = 4;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+unsafe extern "C" {
+    fn posix_fadvise(
+        fd: std::ffi::c_int,
+        offset: i64,
+        len: i64,
+        advice: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+/// Drops Linux page cache for `file` after buffered reads.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) fn evict_cache(file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` owns the descriptor during this call.
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
+    }
+}
+
+/// Non-Linux targets leave the OS file cache alone.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+pub(crate) fn evict_cache(_file: &fs::File) {}
 
 /// True when `file` resides on a local macOS mount.
 #[cfg(target_os = "macos")]
@@ -90,6 +131,7 @@ pub(crate) struct Disk {
 impl Disk {
     pub(crate) fn new(path: &Path, cached: fs::File) -> Self {
         let local = is_local(&cached);
+        evict_cache(&cached);
         Self {
             path: path.to_path_buf(),
             cached,
@@ -107,35 +149,49 @@ impl Disk {
     pub(crate) fn read(&self, at: u64, into: &mut [u8], reads: Reads) -> io::Result<()> {
         let direct = match reads {
             Reads::Cached => None,
-            Reads::Direct => self.direct.get_or_init(|| uncached(&self.path)).as_ref(),
+            Reads::Direct => self
+                .direct
+                .get_or_init(|| uncached(&self.path, &self.cached))
+                .as_ref(),
         };
         let threads = if self.local {
             (into.len() / SHARE).clamp(1, READERS)
         } else {
             1
         };
-        if threads == 1 {
-            return self.fill(at, into, direct);
+        let buffered = if threads == 1 {
+            self.fill(at, into, direct)?
+        } else {
+            let per = into.len().div_ceil(threads);
+            std::thread::scope(|s| {
+                let mut readers = Vec::with_capacity(threads);
+                for (i, part) in into.chunks_mut(per).enumerate() {
+                    let from = at + (i * per) as u64;
+                    readers.push(s.spawn(move || self.fill(from, part, direct)));
+                }
+                let mut buffered = false;
+                let mut done = Ok(());
+                for r in readers {
+                    match r.join().expect("a reader thread") {
+                        Ok(used_cache) => buffered |= used_cache,
+                        Err(e) if done.is_ok() => done = Err(e),
+                        Err(_) => {}
+                    }
+                }
+                done.map(|()| buffered)
+            })?
+        };
+        if buffered {
+            evict_cache(&self.cached);
         }
-        let per = into.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            let mut readers = Vec::with_capacity(threads);
-            for (i, part) in into.chunks_mut(per).enumerate() {
-                let from = at + (i * per) as u64;
-                readers.push(s.spawn(move || self.fill(from, part, direct)));
-            }
-            let mut done = Ok(());
-            for r in readers {
-                done = done.and(r.join().expect("a reader thread"));
-            }
-            done
-        })
+        Ok(())
     }
 
-    /// One thread's bytes, past the cache when `direct` is given.
-    fn fill(&self, at: u64, into: &mut [u8], direct: Option<&fs::File>) -> io::Result<()> {
+    /// One thread's bytes, returning true if read through cache.
+    fn fill(&self, at: u64, into: &mut [u8], direct: Option<&fs::File>) -> io::Result<bool> {
         let Some(file) = direct else {
-            return self.cached.read_exact_at(into, at);
+            self.cached.read_exact_at(into, at)?;
+            return Ok(true);
         };
         let spare = self.stages.lock().unwrap().pop();
         let mut stage = spare.unwrap_or_else(|| vec![0u8; STAGE + BLOCK as usize]);
@@ -144,9 +200,11 @@ impl Disk {
         match done {
             // Some file systems refuse direct reads.
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                self.cached.read_exact_at(into, at)
+                self.cached.read_exact_at(into, at)?;
+                Ok(true)
             }
-            done => done,
+            Ok(()) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 }

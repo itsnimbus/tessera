@@ -176,7 +176,10 @@ fn picks_builtin_format() {
 fn parses_arg_key_calls() {
     let raw = "<think>plan</think>Checking.<tool_call>f<arg_key>city</arg_key>\
 <arg_value>Paris, FR</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>";
-    let cfg = format!(r#"{{"response_template": {}}}"#, include_str!("glm53.json"));
+    let cfg = format!(
+        r#"{{"response_template": {}}}"#,
+        include_str!("../../formats/glm53.json")
+    );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let parsed = parser.parse(raw, true, false);
     assert_eq!(
@@ -194,7 +197,7 @@ fn parses_arg_key_calls() {
 fn parses_tagged_parameter_calls() {
     let cfg = format!(
         r#"{{"response_template": {}}}"#,
-        include_str!("qwen35.json")
+        include_str!("../../formats/qwen35.json")
     );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let raw = "Let me check.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nNew York\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=note>\nline one\nline two\n</parameter>\n</function>\n</tool_call><|im_end|>";
@@ -212,7 +215,7 @@ fn parses_tagged_parameter_calls() {
 fn parses_open_blocks() {
     let cfg = format!(
         r#"{{"response_template": {}}}"#,
-        include_str!("granite.json")
+        include_str!("../../formats/granite.json")
     );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let calls = r#"[{"name": "weather", "arguments": {"city": "Paris"}}, {"name": "ping", "arguments": {}}]"#;
@@ -270,6 +273,11 @@ fn call_prefix_round_trips() {
         ),
         ("granite", "<|tool_call|>", "{\"x\": 1}}"),
         ("smollm2", "<tool_call>[", "{\"x\": 1}}</tool_call>"),
+        (
+            "hy4",
+            "<tool_call:opensource><arg_key:opensource>",
+            "<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+        ),
     ];
     for (name, hint, suffix) in cases {
         let tmpl = crate::Template::new(hint.into()).unwrap();
@@ -286,7 +294,10 @@ fn call_prefix_round_trips() {
 
 #[test]
 fn recovers_unclosed_initial_thinking() {
-    let cfg = format!(r#"{{"response_template": {}}}"#, include_str!("glm53.json"));
+    let cfg = format!(
+        r#"{{"response_template": {}}}"#,
+        include_str!("../../formats/glm53.json")
+    );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
 
     // Clean stop with no </think> promotes prompt-opened thinking into content.

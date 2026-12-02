@@ -1,72 +1,70 @@
 //! Shared vision tower worker thread for multimodal chat models.
 
 use crate::Error;
-use crate::vision::{
-    EncodedImage, MERGE, PATCH, decode_image, encode_image, glm53, pack_vision, resize_lanczos,
-    smart_resize,
-};
+use crate::vision::{MERGE, PATCH, decode_image, resize_lanczos, smart_resize};
+pub(crate) use scattered_collect::declarative::{gather, scatter};
 use std::sync::{Mutex, mpsc};
-use tessera_bundle::{DecoderVision, VisionKind};
+use tessera_bundle::DecoderVision;
 use tessera_engine::progress::Progress;
 use tessera_engine::{Model, Recipe, Settings, Tensor, VisualPrompt, VisualSpan};
 
 const HY4_PATCH_DIM: usize = 3 * PATCH * PATCH;
 
-struct Hy4Packed {
-    total_m: usize,
-    patches: Vec<f32>,
-    pos_ids: Vec<u32>,
-    pos_w: Vec<f32>,
-    bounds: Vec<u32>,
+/// Encoded batch embeddings, hidden width, and placeholder spans.
+pub(crate) type EncodedBatch = (Vec<f32>, usize, Vec<RawSpan>);
+
+/// One multimodal vision tower's encoding and prompt markers.
+pub(crate) struct VisionCodec {
+    pub kind: &'static str,
+    pub model_name: &'static str,
+    pub image_marks: Option<(&'static str, &'static str)>,
+    pub encode: fn(&VisionTower, &[Vec<u8>]) -> Result<EncodedBatch, Error>,
 }
 
-enum PackedInputs {
-    Hy4(Hy4Packed),
-    Glm53(glm53::PackedBatch),
-    Qwen35(Vec<EncodedImage>),
+gather! {
+    /// Every vision tower codec registered in this crate.
+    #[gather]
+    pub(crate) static CODECS: scattered_collect::ScatteredSlice<VisionCodec>;
 }
 
-impl PackedInputs {
-    fn into_tensors(self) -> Vec<Tensor> {
-        match self {
-            Self::Hy4(b) => vec![
-                Tensor::f32(vec![b.total_m, 4, HY4_PATCH_DIM], b.patches),
-                Tensor::u32(vec![b.total_m, 4, 4], b.pos_ids),
-                Tensor::f32(vec![b.total_m, 4, 4], b.pos_w),
-                Tensor::u32(vec![b.total_m, 4, 2], b.bounds),
-            ],
-            Self::Glm53(b) => vec![
-                Tensor::f32(vec![b.total_m, 4, glm53::PATCH_DIM], b.patches),
-                Tensor::u32(vec![b.total_m, 4, 3], b.rot_coords),
-                Tensor::u32(vec![b.total_m, 4, 2], b.bounds),
-            ],
-            Self::Qwen35(images) => {
-                let refs: Vec<&EncodedImage> = images.iter().collect();
-                pack_vision(&refs)
+/// Registers a vision tower codec.
+macro_rules! codec {
+    ($codec:expr) => {
+        const _: () = {
+            $crate::vision::tower::scatter! {
+                #[scatter($crate::vision::tower::CODECS)]
+                static CODEC: $crate::vision::tower::VisionCodec = $codec;
             }
-        }
-    }
+        };
+    };
 }
+pub(crate) use codec;
+
+/// Builds vision tower input tensors on the worker thread.
+pub(crate) type MakeInputs = Box<dyn FnOnce() -> Vec<Tensor> + Send>;
 
 type VisReply = mpsc::Sender<Result<Vec<f32>, String>>;
-type VisJob = (PackedInputs, VisReply);
+type VisJob = (MakeInputs, VisReply);
 
 /// Running multimodal vision tower for chat prompts.
 pub struct VisionTower {
-    kind: VisionKind,
+    codec: &'static VisionCodec,
     jobs: Mutex<mpsc::Sender<VisJob>>,
     newline: Option<Vec<f32>>,
-    pos_grid: usize,
-    min_pixels: usize,
-    max_pixels: usize,
+    pub(crate) pos_grid: usize,
+    pub(crate) min_pixels: usize,
+    pub(crate) max_pixels: usize,
     image_token: u32,
-    max_merged: usize,
+    pub(crate) max_merged: usize,
 }
 
 impl VisionTower {
     /// Loads the vision tower on a dedicated worker thread.
     pub fn open(vis: DecoderVision, settings: Settings) -> Result<Self, Error> {
-        let kind = vis.kind;
+        let codec = CODECS
+            .iter()
+            .find(|c| c.kind == vis.kind)
+            .ok_or_else(|| format!("unknown vision kind `{}`", vis.kind))?;
         let pos_grid = vis.pos_grid;
         let min_pixels = vis.min_pixels;
         let max_pixels = vis.max_pixels;
@@ -104,8 +102,8 @@ impl VisionTower {
                         return;
                     }
                 };
-                while let Ok((packed, reply)) = rx.recv() {
-                    let inputs = packed.into_tensors();
+                while let Ok((make_inputs, reply)) = rx.recv() {
+                    let inputs = make_inputs();
                     let res = model
                         .run(&inputs)
                         .map_err(|e| e.to_string())
@@ -123,7 +121,7 @@ impl VisionTower {
             .map_err(|_| "vision worker exited before loading")?
             .map_err(Error::from)?;
         Ok(Self {
-            kind,
+            codec,
             jobs: Mutex::new(tx),
             newline,
             pos_grid,
@@ -136,31 +134,20 @@ impl VisionTower {
 
     /// Model identifier advertised on `/v1/models`.
     pub fn model_name(&self) -> &'static str {
-        match self.kind {
-            VisionKind::Hy4 => "hy4",
-            VisionKind::Glm53 => "glm53v",
-            VisionKind::Qwen35 => "qwen35",
-        }
+        self.codec.model_name
     }
 
     /// Fallback `(image_mark, wrapped_mark)` when a template drops images.
     pub fn image_marks(&self) -> Option<(&'static str, &'static str)> {
-        match self.kind {
-            VisionKind::Hy4 => None,
-            VisionKind::Glm53 => Some(("<|image|>", "<|begin_of_image|><|image|><|end_of_image|>")),
-            VisionKind::Qwen35 => Some((
-                "<|image_pad|>",
-                "<|vision_start|><|image_pad|><|vision_end|>",
-            )),
-        }
+        self.codec.image_marks
     }
 
-    fn run_batch(&self, inputs: PackedInputs) -> Result<Vec<f32>, Error> {
+    fn run_batch(&self, make_inputs: MakeInputs) -> Result<Vec<f32>, Error> {
         let (tx, rx) = mpsc::channel();
         self.jobs
             .lock()
             .map_err(|_| "vision worker poisoned")?
-            .send((inputs, tx))
+            .send((make_inputs, tx))
             .map_err(|_| "vision worker stopped")?;
         rx.recv()
             .map_err(|_| "vision worker dropped reply")?
@@ -173,74 +160,16 @@ impl VisionTower {
         prompt: Vec<u32>,
         raw_images: &[Vec<u8>],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
-        let (all_embeds, hidden, raw_spans) = match self.kind {
-            VisionKind::Hy4 => {
-                let mut prepped = Vec::with_capacity(raw_images.len());
-                for bytes in raw_images {
-                    prepped.push(prepare_hy4(
-                        bytes,
-                        self.min_pixels,
-                        self.max_pixels,
-                        self.max_merged,
-                    )?);
-                }
-                self.run_chunks(
-                    &prepped,
-                    |p| (p.vit_h / MERGE, p.vit_w / MERGE),
-                    |slice| PackedInputs::Hy4(pack_hy4(slice, self.pos_grid)),
-                )?
-            }
-            VisionKind::Glm53 => {
-                let mut prepped = Vec::with_capacity(raw_images.len());
-                for bytes in raw_images {
-                    let p = glm53::prepare_bytes(bytes)?;
-                    let merged = p.merged();
-                    if merged > self.max_merged {
-                        return Err(format!(
-                            "image needs {merged} merged tokens (max {})",
-                            self.max_merged
-                        )
-                        .into());
-                    }
-                    prepped.push(p);
-                }
-                self.run_chunks(
-                    &prepped,
-                    |p| (p.vit_h / glm53::MERGE, p.vit_w / glm53::MERGE),
-                    |slice| PackedInputs::Glm53(glm53::pack_batch(slice)),
-                )?
-            }
-            VisionKind::Qwen35 => {
-                let mut prepped = Vec::with_capacity(raw_images.len());
-                for bytes in raw_images {
-                    let im = decode_image(bytes)?;
-                    let enc = encode_image(&im, self.min_pixels, self.max_pixels, self.pos_grid)?;
-                    let merged = enc.tokens();
-                    if merged > self.max_merged {
-                        return Err(format!(
-                            "image needs {merged} merged tokens (max {})",
-                            self.max_merged
-                        )
-                        .into());
-                    }
-                    prepped.push(enc);
-                }
-                self.run_chunks(
-                    &prepped,
-                    |p| (p.vit_h / MERGE, p.vit_w / MERGE),
-                    |slice| PackedInputs::Qwen35(slice.to_vec()),
-                )?
-            }
-        };
+        let (all_embeds, hidden, raw_spans) = (self.codec.encode)(self, raw_images)?;
         expand_prompt(prompt, self.image_token, raw_spans, all_embeds, hidden)
     }
 
-    fn run_chunks<T>(
+    pub(crate) fn run_chunks<T>(
         &self,
         prepped: &[T],
         grid: impl Fn(&T) -> (usize, usize),
-        pack: impl Fn(&[T]) -> PackedInputs,
-    ) -> Result<(Vec<f32>, usize, Vec<RawSpan>), Error> {
+        pack: impl Fn(&[T]) -> MakeInputs,
+    ) -> Result<EncodedBatch, Error> {
         let mut all_embeds = Vec::new();
         let mut hidden = 0usize;
         let mut raw_spans = Vec::with_capacity(prepped.len());
@@ -402,7 +331,7 @@ fn pos_lerp(i: usize, n: usize, g: usize) -> (usize, usize, f32) {
     (i0, i1, w1)
 }
 
-fn pack_hy4(images: &[Hy4Prepared], grid: usize) -> Hy4Packed {
+fn pack_hy4(images: &[Hy4Prepared], grid: usize) -> MakeInputs {
     let total_m: usize = images.iter().map(Hy4Prepared::merged).sum();
     let total_p = total_m * 4;
     let mut patches = vec![0.0f32; total_p * HY4_PATCH_DIM];
@@ -452,11 +381,36 @@ fn pack_hy4(images: &[Hy4Prepared], grid: usize) -> Hy4Packed {
         p_off += n_p;
     }
 
-    Hy4Packed {
-        total_m,
-        patches,
-        pos_ids,
-        pos_w,
-        bounds,
-    }
+    Box::new(move || {
+        vec![
+            Tensor::f32(vec![total_m, 4, HY4_PATCH_DIM], patches),
+            Tensor::u32(vec![total_m, 4, 4], pos_ids),
+            Tensor::f32(vec![total_m, 4, 4], pos_w),
+            Tensor::u32(vec![total_m, 4, 2], bounds),
+        ]
+    })
 }
+
+fn encode_hy4(tower: &VisionTower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+    let mut prepped = Vec::with_capacity(raw_images.len());
+    for bytes in raw_images {
+        prepped.push(prepare_hy4(
+            bytes,
+            tower.min_pixels,
+            tower.max_pixels,
+            tower.max_merged,
+        )?);
+    }
+    tower.run_chunks(
+        &prepped,
+        |p| (p.vit_h / MERGE, p.vit_w / MERGE),
+        |slice| pack_hy4(slice, tower.pos_grid),
+    )
+}
+
+codec!(VisionCodec {
+    kind: "hy4",
+    model_name: "hy4",
+    image_marks: None,
+    encode: encode_hy4,
+});

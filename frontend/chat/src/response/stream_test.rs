@@ -74,7 +74,10 @@ fn streams_split_tokens() {
 
 #[test]
 fn streams_glm53_tags() {
-    let cfg = format!(r#"{{"response_template": {}}}"#, include_str!("glm53.json"));
+    let cfg = format!(
+        r#"{{"response_template": {}}}"#,
+        include_str!("../../formats/glm53.json")
+    );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let pieces = [
         "<tool_call>submit_",
@@ -143,7 +146,7 @@ fn streams_glm53_tags() {
 fn streams_qwen35_tags() {
     let cfg = format!(
         r#"{{"response_template": {}}}"#,
-        include_str!("qwen35.json")
+        include_str!("../../formats/qwen35.json")
     );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let pieces = [
@@ -181,7 +184,10 @@ fn streams_qwen35_tags() {
 
 #[test]
 fn streams_qwen3_json() {
-    let cfg = format!(r#"{{"response_template": {}}}"#, include_str!("qwen3.json"));
+    let cfg = format!(
+        r#"{{"response_template": {}}}"#,
+        include_str!("../../formats/qwen3.json")
+    );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let pieces = [
         "<tool_call>\n{\"name\": \"edit\", ",
@@ -219,7 +225,10 @@ fn streams_qwen3_json() {
 
 #[test]
 fn streams_truncated_call() {
-    let cfg = format!(r#"{{"response_template": {}}}"#, include_str!("glm53.json"));
+    let cfg = format!(
+        r#"{{"response_template": {}}}"#,
+        include_str!("../../formats/glm53.json")
+    );
     let parser = ResponseParser::from_config(&cfg).unwrap().unwrap();
     let mut stream = parser.stream(true, false);
     let mut events = Vec::new();
@@ -350,7 +359,10 @@ fn streams_regex_and_numbers() {
 fn check_tag_inline_flags() {
     let base = r"<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter>";
     assert!(TagDelims::from_pattern(&format!("(?s){base}")).is_some());
-    for raw in [include_str!("qwen35.json"), include_str!("glm53.json")] {
+    for raw in [
+        include_str!("../../formats/qwen35.json"),
+        include_str!("../../formats/glm53.json"),
+    ] {
         let v: Value = serde_json::from_str(raw).unwrap();
         let pat = v["fields"]["tool_calls"]["content_args"]["pattern"]
             .as_str()
@@ -590,7 +602,8 @@ fn check_glm_key_parity() {
         ),
     ];
     for buffered in [false, true] {
-        let mut tmpl: Value = serde_json::from_str(include_str!("glm53.json")).unwrap();
+        let mut tmpl: Value =
+            serde_json::from_str(include_str!("../../formats/glm53.json")).unwrap();
         if buffered {
             let t = tmpl["fields"]["tool_calls"].as_object_mut().unwrap();
             t.remove("close");

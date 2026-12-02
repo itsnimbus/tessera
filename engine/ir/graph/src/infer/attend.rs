@@ -38,10 +38,31 @@ pub(crate) fn heads_fit(
         || "attention needs one float dtype".into(),
     )?;
     let p = [q.placement, k.placement, v.placement];
-    let split =
-        [q_heads as u32, kv_axis as u32, kv_axis as u32].map(|axis| Placement::Split { axis });
+    let split = matches!(
+        p,
+        [
+            Placement::Split {
+                axis: aq,
+                groups: gq
+            },
+            Placement::Split {
+                axis: ak,
+                groups: gk
+            },
+            Placement::Split {
+                axis: av,
+                groups: gv
+            },
+        ] if aq == q_heads as u32
+            && ak == kv_axis as u32
+            && av == kv_axis as u32
+            && gq == gk
+            && gk == gv
+    );
     // One key head serves query heads split any way.
-    let shared = kv_heads == Some(1) && p[1..] == [Placement::Replicated; 2] && p[0] == split[0];
+    let shared = kv_heads == Some(1)
+        && p[1..] == [Placement::Replicated; 2]
+        && matches!(p[0], Placement::Split { axis, .. } if axis == q_heads as u32);
     // Replicated caches serve owned query rows directly.
     let owned = ragged
         && p == [
@@ -50,7 +71,7 @@ pub(crate) fn heads_fit(
             Placement::Replicated,
         ];
     need(
-        p == [Placement::Replicated; 3] || p == split || shared || owned,
+        p == [Placement::Replicated; 3] || split || shared || owned,
         ErrorKind::Placement,
         || format!("attention needs whole or head-split tensors, got {p:?}"),
     )
@@ -146,7 +167,9 @@ pub(crate) fn attend(
                 format!("sinks {} vs {}", s.shape, q.shape)
             })?;
             let want = match q.placement {
-                Placement::Split { axis } if axis == q_heads as u32 => Placement::Split { axis: 0 },
+                Placement::Split { axis, groups } if axis == q_heads as u32 => {
+                    Placement::Split { axis: 0, groups }
+                }
                 _ => Placement::Replicated,
             };
             need(s.placement == want, ErrorKind::Placement, || {

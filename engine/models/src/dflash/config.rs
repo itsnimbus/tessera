@@ -42,6 +42,14 @@ pub struct BridgeConfig {
     pub eps: f32,
 }
 
+/// Sequential low-rank Markov head dimensions for DSpark drafters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkovConfig {
+    pub rank: u64,
+    /// Acceptance confidence head, flagging whether Markov embeds concatenate.
+    pub confidence: Option<bool>,
+}
+
 const DF: &str = "dflash_config";
 const BRIDGE: &str = "dflash_config.selected_prefix_code_bridge";
 
@@ -101,6 +109,58 @@ impl BridgeConfig {
     }
 }
 
+impl MarkovConfig {
+    fn read(k: &mut Keys) -> Option<Self> {
+        let rank: u64 = k.or(
+            &[
+                "dflash_config.markov_rank",
+                "dspark_config.markov_rank",
+                "markov_rank",
+            ],
+            0,
+        );
+        if rank == 0 {
+            return None;
+        }
+        let kind = k.or::<Option<String>>(
+            &[
+                "dflash_config.markov_head_type",
+                "dspark_config.markov_head_type",
+                "markov_head_type",
+            ],
+            None,
+        );
+        if let Some(kind) = kind.as_deref()
+            && !kind.eq_ignore_ascii_case("vanilla")
+        {
+            k.misfit(
+                "markov_head_type",
+                format!("unsupported markov_head_type `{kind}`"),
+            );
+        }
+        let enable_conf: bool = k.or(
+            &[
+                "dflash_config.enable_confidence_head",
+                "dspark_config.enable_confidence_head",
+                "enable_confidence_head",
+            ],
+            false,
+        );
+        let with_markov: bool = k.or(
+            &[
+                "dflash_config.confidence_head_with_markov",
+                "dspark_config.confidence_head_with_markov",
+                "confidence_head_with_markov",
+            ],
+            true,
+        );
+        Some(Self {
+            rank,
+            confidence: enable_conf.then_some(with_markov),
+        })
+    }
+}
+
 /// Target model dimensions a drafter inherits when omitted.
 #[derive(Clone, Copy, Debug)]
 pub struct TargetSpec {
@@ -147,6 +207,10 @@ pub struct Config {
     pub selector: Option<SelectorConfig>,
     /// Optional adjacent causal injection bridge (DSpine).
     pub bridge: Option<BridgeConfig>,
+    /// Optional sequential Markov and confidence heads (DSpark).
+    pub markov: Option<MarkovConfig>,
+    /// Whether the anchor query position also predicts a draft token.
+    pub sample_from_anchor: bool,
     /// Optional tiered Act-PCA vocab head (4b+2b).
     pub tiered_head: Option<TieredHeadConfig>,
     /// True when target emits pre-rotated `x_had` taps.
@@ -197,10 +261,15 @@ impl Config {
         let rope_theta = rope_theta(k);
         let eps = k.read(&top, EPS);
         let tied = k.read_or(&top, TIED, target.tied);
-        let block_size = k.or(&["block_size", "dflash_config.block_size"], 16u64);
-        if block_size < 2 {
-            k.misfit("block_size", "block_size must be at least 2");
+        if let Some(dv) = k.or::<Option<u64>>(&["draft_vocab_size"], None)
+            && dv != vocab
+        {
+            k.misfit(
+                "draft_vocab_size",
+                format!("draft_vocab_size {dv} does not match vocab_size {vocab}"),
+            );
         }
+        let block_size = k.or(&["block_size", "dflash_config.block_size"], 16u64);
         let mask_token: u32 = k.need(&["dflash_config.mask_token_id", "mask_token_id"]);
         let total_target = k.or(&["num_target_layers"], target.layers);
         let explicit: Option<Vec<u64>> = k.or(
@@ -232,6 +301,35 @@ impl Config {
         let tiered_head = TieredHeadConfig::read(k);
         let shared_tap_gauge: bool = k.or(&["dflash_config.shared_tap_gauge"], false);
         let bridge = BridgeConfig::read(k, eps);
+        let markov = MarkovConfig::read(k);
+        let sample_from_anchor: bool = k.or(
+            &[
+                "dflash_config.sample_from_anchor",
+                "dspark_config.sample_from_anchor",
+                "sample_from_anchor",
+            ],
+            markov.is_some(),
+        );
+        let min_block = if sample_from_anchor { 1 } else { 2 };
+        if block_size < min_block {
+            k.misfit(
+                "block_size",
+                format!("block_size must be at least {min_block}"),
+            );
+        }
+        if markov.is_some() && (selector.is_some() || bridge.is_some()) {
+            k.misfit(
+                "markov_rank",
+                "markov head cannot combine with selector or bridge",
+            );
+        }
+        if let Some(proj) = k
+            .or::<Option<String>>(&["dflash_config.projector_type", "projector_type"], None)
+            .as_deref()
+            && proj.eq_ignore_ascii_case("domino")
+        {
+            k.misfit("projector_type", "domino projector is unsupported");
+        }
         let causal = explicit_causal.unwrap_or(bridge.is_some());
         let output_multiplier = k.or(&["dflash_config.output_multiplier"], 1.0f32);
         let logit_softcap = k
@@ -290,6 +388,8 @@ impl Config {
             conv,
             selector,
             bridge,
+            markov,
+            sample_from_anchor,
             tiered_head,
             shared_tap_gauge,
             output_multiplier,
@@ -327,6 +427,15 @@ impl Config {
         let c = Self::read(&mut k, target, max_seqs, max_context);
         k.finish().expect("toy dflash config");
         c
+    }
+
+    /// Draft tokens predicted per block.
+    pub fn draft_len(&self) -> u64 {
+        if self.sample_from_anchor {
+            self.block_size
+        } else {
+            self.block_size - 1
+        }
     }
 
     /// 1-based layer positions for `Stack::taps` (offset +1000 for gauge taps).

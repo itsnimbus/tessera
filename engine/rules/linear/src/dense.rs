@@ -4,7 +4,7 @@ use tessera_graph::Op;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Rotated;
 use tessera_lower::{Arg, Draft, Kernel, Read, Step, T, Term, Tree};
-use tessera_mem::trellis::parse_form;
+use tessera_mem::trellis::{parse_form, parse_form_half};
 
 /// `x` times a 2D trellis leaf `w`, maybe between rotations.
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +17,7 @@ pub struct Dense {
     pub n: usize,
     pub k: usize,
     pub bits: u32,
+    pub k2: u32,
     pub book: u32,
     pub x_bf16: bool,
     pub y_bf16: bool,
@@ -36,6 +37,26 @@ impl Dense {
         block: usize,
         allow_bf16: bool,
     ) -> Option<Result<Self, String>> {
+        Self::find_mode(tree, at, block, allow_bf16, false)
+    }
+
+    /// As `find_with`, also accepting half-width and `pmul1x-f16` forms.
+    pub fn find_half(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        allow_bf16: bool,
+    ) -> Option<Result<Self, String>> {
+        Self::find_mode(tree, at, block, allow_bf16, true)
+    }
+
+    fn find_mode(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        allow_bf16: bool,
+        allow_half: bool,
+    ) -> Option<Result<Self, String>> {
         let node = tree.node(at);
         let rotated = tree.site::<Rotated>(at);
         let (x, w, turn) = match rotated {
@@ -46,7 +67,15 @@ impl Dense {
         if !tree.node(w).form.name().starts_with("trellis") {
             return None;
         }
-        Some(Self::check(tree, at, [x, w], turn, block, allow_bf16))
+        Some(Self::check(
+            tree,
+            at,
+            [x, w],
+            turn,
+            block,
+            allow_bf16,
+            allow_half,
+        ))
     }
 
     fn check(
@@ -56,6 +85,7 @@ impl Dense {
         turn: Option<[T; 2]>,
         block: usize,
         allow_bf16: bool,
+        allow_half: bool,
     ) -> Result<Self, String> {
         let f32_form = |t: T| tree.node(t).form.name() == "f32";
         let y_name = tree.node(at).form.name();
@@ -65,7 +95,13 @@ impl Dense {
             _ => return Err(format!("output form {y_name} (requires f32)")),
         };
         let form = tree.node(w).form;
-        let Some((bits, book)) = parse_form(form.name()) else {
+        let parsed = if allow_half {
+            parse_form_half(form.name())
+                .map(|(k2, b)| (if k2 % 2 == 0 { k2 / 2 } else { 0 }, k2, b))
+        } else {
+            parse_form(form.name()).map(|(k, b)| (k, 2 * k, b))
+        };
+        let Some((bits, k2, book)) = parsed else {
             return Err(format!("unsupported trellis form {}", form.name()));
         };
         let [n, k] = tree.node(w).shape[..] else {
@@ -107,6 +143,7 @@ impl Dense {
             n,
             k,
             bits,
+            k2,
             book,
             x_bf16,
             y_bf16,

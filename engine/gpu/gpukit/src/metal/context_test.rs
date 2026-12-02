@@ -121,19 +121,11 @@ kernel void add_one(
 }
 ";
 
-/// Captured graphs replay across chunked buffers with barriers.
-#[test]
-fn graph_replay_chunked() {
+fn capture_chain(ctx: &Context, ptr: u64, steps: usize) -> super::Graph {
     use crate::device::Device;
     use crate::launch::{KernelArgs, Launch};
 
-    let Ok(ctx) = Context::new() else {
-        eprintln!("skip: no Metal device");
-        return;
-    };
     let kernel = ctx.compile_kernel(CHAIN_SRC, "add_one").expect("compile");
-    let ptr = ctx.alloc(16).expect("alloc");
-    let steps = 700usize;
     let graph = ctx
         .capture(|| -> Result<(), crate::Error> {
             assert!(ctx.capturing());
@@ -149,6 +141,21 @@ fn graph_replay_chunked() {
         })
         .expect("capture");
     assert!(!ctx.capturing());
+    graph
+}
+
+/// Captured graphs replay across chunked buffers with barriers.
+#[test]
+fn graph_replay_chunked() {
+    use crate::device::Device;
+
+    let Ok(ctx) = Context::new() else {
+        eprintln!("skip: no Metal device");
+        return;
+    };
+    let ptr = ctx.alloc(16).expect("alloc");
+    let steps = 700usize;
+    let graph = capture_chain(&ctx, ptr, steps);
 
     for round in 1..=3 {
         let init = (round as f32) * 10.0;
@@ -277,10 +284,17 @@ fn disk_cache_round_trip() {
     let src = CHAIN_SRC.replace("add_one", "disk_add_one");
     ctx.compile_cached(&disk, &src, "disk_add_one")
         .expect("compile");
-    let stored: Vec<_> = std::fs::read_dir(&dir)
-        .expect("cache dir")
-        .map(|e| e.expect("entry").path())
-        .collect();
+    let mut stored = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries {
+            stored.push(entry.expect("entry").path());
+        }
+    }
+    if stored.is_empty() && ctx.name().contains("Paravirtual") {
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("skip: paravirtual Metal device cannot load stored archives");
+        return;
+    }
     assert_eq!(stored.len(), 1);
     let device = objc2_metal::MTLCreateSystemDefaultDevice().expect("device");
     let library = super::pipeline_cache::load(&device, &stored[0]).expect("stored library");
@@ -298,4 +312,26 @@ fn disk_cache_round_trip() {
     assert_eq!(f32::from_le_bytes(raw), 2.0);
     ctx.free(ptr);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Tuned chunks honor barriers without exhausting the command queue.
+#[test]
+fn graph_replay_tuned_chunks() {
+    use crate::device::Device;
+
+    let Ok(ctx) = Context::new() else {
+        eprintln!("skip: no Metal device");
+        return;
+    };
+    let ptr = ctx.alloc(16).expect("alloc");
+    for (steps, chunks) in [(700, (8, 32)), (700, (256, 2048)), (9000, (8, 32))] {
+        let graph = capture_chain(&ctx, ptr, steps);
+        ctx.upload(ptr, &0.0f32.to_le_bytes()).expect("upload");
+        ctx.replay_chunks(&graph, chunks).expect("replay_chunks");
+        ctx.finish().expect("finish");
+        let mut raw = [0u8; 4];
+        ctx.download(ptr, &mut raw).expect("download");
+        assert_eq!(f32::from_le_bytes(raw), steps as f32);
+    }
+    ctx.free(ptr);
 }

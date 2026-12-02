@@ -5,7 +5,7 @@ use crate::task::{Pick, flags_of, pick};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
-use tessera_bundle::{DecoderVision, VisionKind};
+use tessera_bundle::DecoderVision;
 use tessera_engine::Settings;
 use tessera_tasks::api::Finish;
 
@@ -173,7 +173,7 @@ fn vision_path_spec_flags() {
     let mut follower = Options::default();
     follower.flag("--rank", "1".into()).unwrap();
     let fake_vis = DecoderVision {
-        kind: VisionKind::Glm53,
+        kind: "glm53",
         dir: "/nonexistent".into(),
         vision_path: Some("/nonexistent/vision.safetensors".into()),
         manifest: None,

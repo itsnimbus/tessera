@@ -1,12 +1,12 @@
-//! Display-carveout memory client for `spark-attic` `atticd`.
+//! Display-carveout memory client for `atticd` and `dispramd`.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
-use tessera_engine_settings::{Attic, Settings};
+use tessera_engine_settings::{Attic, AtticKey, AtticLender, Settings};
 
-/// Minimum slice unit that `atticd` lends.
+/// Minimum slice unit a lender hands out.
 pub(crate) const SLICE: usize = 2 << 20;
 const KEY_MAX: usize = 127;
 const KEY_FILE_MAX: usize = 4096;
@@ -27,21 +27,82 @@ pub(crate) fn current() -> Option<Attic> {
     CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Free 2 MiB-aligned bytes `atticd` can lend now.
+/// Short lender label for logs and error text.
+fn lender_name(key: &AtticKey) -> &'static str {
+    match key {
+        AtticKey::File(_) => "atticd",
+        AtticKey::Inline(_) => "dispramd",
+    }
+}
+
+/// Largest aligned slice the lender can grant now.
+fn usable_bytes(info: Info, gran: usize) -> u64 {
+    if gran == 0 {
+        return 0;
+    }
+    let cap = info.largest.min(info.free);
+    (cap / gran as u64) * gran as u64
+}
+
+/// Opens one lender and checks its free carveout.
+fn open_lender(
+    lender: &AtticLender,
+    gran: usize,
+) -> Result<(wire::Client, Info, &'static str), (bool, String)> {
+    let name = lender_name(&lender.key);
+    let key = match &lender.key {
+        AtticKey::Inline(k) => k.clone(),
+        AtticKey::File(path) => {
+            if !cfg!(target_os = "linux") {
+                String::new()
+            } else if let Err(err) = std::fs::metadata(&lender.socket) {
+                return Err((false, format!("connect {}: {err}", lender.socket.display())));
+            } else {
+                read_key(path).map_err(|e| (true, e))?
+            }
+        }
+    };
+    let mut conn =
+        wire::Client::open(&lender.socket, name, key, TIMEOUT_MS).map_err(|e| (false, e))?;
+    let info = conn.info(TIMEOUT_MS).map_err(|e| (true, e))?;
+    if usable_bytes(info, gran) < gran as u64 {
+        return Err((true, format!("{name} has no free 2 MiB carveout slice")));
+    }
+    Ok((conn, info, name))
+}
+
+/// Connects to the first ready lender in `cfg`.
+fn probe(cfg: &Attic, gran: usize) -> Result<(wire::Client, Info, &'static str), String> {
+    if cfg.lenders.is_empty() {
+        return Err("no carveout lender configured".into());
+    }
+    let mut best: Option<(bool, String)> = None;
+    for lender in &cfg.lenders {
+        match open_lender(lender, gran) {
+            Ok(found) => return Ok(found),
+            Err((reached, why)) => {
+                let take = match &best {
+                    None => true,
+                    Some((prev, _)) => !*prev && reached,
+                };
+                if take {
+                    best = Some((reached, why));
+                }
+            }
+        }
+    }
+    Err(best.map_or_else(|| "no carveout lender available".into(), |(_, e)| e))
+}
+
+/// Free 2 MiB-aligned bytes a carveout lender can lend now.
 pub fn available(settings: &Settings) -> u64 {
     let Some(cfg) = &settings.attic else {
         return 0;
     };
-    let Ok(key) = read_key(&cfg.key_file) else {
+    let Ok((_, info, _)) = probe(cfg, SLICE) else {
         return 0;
     };
-    let Ok(mut conn) = wire::Client::open(&cfg.socket, key, TIMEOUT_MS) else {
-        return 0;
-    };
-    let Ok(info) = conn.info(TIMEOUT_MS) else {
-        return 0;
-    };
-    (info.free / SLICE as u64) * SLICE as u64
+    usable_bytes(info, SLICE)
 }
 
 /// Planned split between carveout prefix and device tail.
@@ -234,17 +295,14 @@ pub(crate) fn json_str(body: &str, key: &str) -> Option<String> {
     json_delim(rest).then_some(text)
 }
 
-/// Capacity summary from an `atticd` `info` reply.
+/// Capacity summary from a lender `info` reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Info {
-    #[allow(dead_code)]
-    pub size: u64,
     pub free: u64,
-    #[allow(dead_code)]
     pub largest: u64,
 }
 
-/// Outcome of an `alloc` request to `atticd`.
+/// Outcome of an `alloc` request to a lender.
 #[cfg_attr(
     not(all(target_os = "linux", any(feature = "cuda", test))),
     allow(dead_code)
@@ -283,7 +341,7 @@ mod wire {
         std::io::Error::last_os_error()
     }
 
-    fn wait_fd(fd: i32, events: i16, timeout_ms: i32) -> Result<(), String> {
+    fn wait_fd(fd: i32, events: i16, timeout_ms: i32, name: &str) -> Result<(), String> {
         let start = Instant::now();
         loop {
             let spent = start.elapsed().as_millis().min(timeout_ms as u128) as i32;
@@ -302,16 +360,17 @@ mod wire {
                 return Err(format!("poll failed: {err}"));
             }
             if rc == 0 {
-                return Err("timed out waiting for atticd".into());
+                return Err(format!("timed out waiting for {name}"));
             }
             return Ok(());
         }
     }
 
-    /// Open `SOCK_SEQPACKET` connection to `atticd`.
+    /// Open `SOCK_SEQPACKET` connection to a carveout lender.
     pub(crate) struct Client {
         fd: i32,
         broken: bool,
+        name: &'static str,
         key: String,
     }
 
@@ -322,7 +381,12 @@ mod wire {
     }
 
     impl Client {
-        pub(crate) fn open(path: &Path, key: String, timeout_ms: i32) -> Result<Self, String> {
+        pub(crate) fn open(
+            path: &Path,
+            name: &'static str,
+            key: String,
+            timeout_ms: i32,
+        ) -> Result<Self, String> {
             if !key_ok(&key) {
                 return Err("invalid attic key".into());
             }
@@ -361,7 +425,7 @@ mod wire {
                     close_fd(fd);
                     return Err(format!("connect {}: {err}", path.display()));
                 }
-                if let Err(why) = wait_fd(fd, libc::POLLOUT, timeout_ms) {
+                if let Err(why) = wait_fd(fd, libc::POLLOUT, timeout_ms, name) {
                     close_fd(fd);
                     return Err(why);
                 }
@@ -394,6 +458,7 @@ mod wire {
             Ok(Self {
                 fd,
                 broken: false,
+                name,
                 key,
             })
         }
@@ -431,7 +496,7 @@ mod wire {
                 }
                 break;
             }
-            if let Err(why) = wait_fd(self.fd, libc::POLLIN, timeout_ms) {
+            if let Err(why) = wait_fd(self.fd, libc::POLLIN, timeout_ms, self.name) {
                 self.broken = true;
                 return Err(why);
             }
@@ -488,12 +553,12 @@ mod wire {
             if n <= 0 || trunc != 0 {
                 close_fd(got_fd);
                 self.broken = true;
-                return Err("atticd closed or truncated reply".into());
+                return Err(format!("{} closed or truncated reply", self.name));
             }
             let Ok(text) = std::str::from_utf8(&buf[..n as usize]) else {
                 close_fd(got_fd);
                 self.broken = true;
-                return Err("atticd reply is not UTF-8".into());
+                return Err(format!("{} reply is not UTF-8", self.name));
             };
             Ok((text.to_string(), got_fd))
         }
@@ -504,22 +569,18 @@ mod wire {
             close_fd(fd);
             if json_bool(&reply, "ok") == Some(false) {
                 let reason = json_str(&reply, "error").unwrap_or_else(|| "refused".into());
-                return Err(format!("atticd refused: {reason}"));
+                return Err(format!("{} refused: {reason}", self.name));
             }
             if let Some(reason) = json_str(&reply, "error") {
-                return Err(format!("atticd refused: {reason}"));
+                return Err(format!("{} refused: {reason}", self.name));
             }
-            let (Some(size), Some(free)) = (json_u64(&reply, "size"), json_u64(&reply, "free"))
+            let (Some(_size), Some(free)) = (json_u64(&reply, "size"), json_u64(&reply, "free"))
             else {
                 self.broken = true;
-                return Err("atticd info reply missing size or free".into());
+                return Err(format!("{} info reply missing size or free", self.name));
             };
             let largest = json_u64(&reply, "largest").unwrap_or(free);
-            Ok(Info {
-                size,
-                free,
-                largest,
-            })
+            Ok(Info { free, largest })
         }
 
         #[cfg_attr(
@@ -538,17 +599,17 @@ mod wire {
             let Some(ok) = json_bool(&reply, "ok") else {
                 close_fd(fd);
                 self.broken = true;
-                return AllocReply::Broken("atticd alloc reply missing ok".into());
+                return AllocReply::Broken(format!("{} alloc reply missing ok", self.name));
             };
             if !ok {
                 close_fd(fd);
                 let reason = json_str(&reply, "error").unwrap_or_else(|| "refused".into());
-                return AllocReply::Refused(format!("atticd refused: {reason}"));
+                return AllocReply::Refused(format!("{} refused: {reason}", self.name));
             }
             if fd < 0 || json_u64(&reply, "size") != Some(bytes as u64) {
                 close_fd(fd);
                 self.broken = true;
-                return AllocReply::Broken("atticd alloc reply missing fd or size".into());
+                return AllocReply::Broken(format!("{} alloc reply missing fd or size", self.name));
             }
             AllocReply::Granted { fd }
         }
@@ -569,8 +630,13 @@ mod wire {
     pub(crate) struct Client;
 
     impl Client {
-        pub(crate) fn open(_path: &Path, _key: String, _timeout_ms: i32) -> Result<Self, String> {
-            Err("spark-attic requires Linux".into())
+        pub(crate) fn open(
+            _path: &Path,
+            _name: &'static str,
+            _key: String,
+            _timeout_ms: i32,
+        ) -> Result<Self, String> {
+            Err("display carveout requires Linux".into())
         }
 
         #[cfg_attr(
@@ -582,7 +648,7 @@ mod wire {
         }
 
         pub(crate) fn info(&mut self, _timeout_ms: i32) -> Result<Info, String> {
-            Err("spark-attic requires Linux".into())
+            Err("display carveout requires Linux".into())
         }
 
         #[cfg_attr(
@@ -590,7 +656,7 @@ mod wire {
             allow(dead_code)
         )]
         pub(crate) fn alloc(&mut self, _bytes: usize, _timeout_ms: i32) -> AllocReply {
-            AllocReply::Broken("spark-attic requires Linux".into())
+            AllocReply::Broken("display carveout requires Linux".into())
         }
     }
 }
@@ -709,7 +775,7 @@ fn unmap_parts<V: Vmm>(vmm: &V, va: u64, parts: &[usize], total: usize) {
     vmm.free_va(va, total);
 }
 
-/// Manages one `atticd` connection and its live VMM spans.
+/// Manages one lender connection and its live VMM spans.
 #[derive(Default)]
 #[cfg_attr(
     not(any(feature = "cuda", all(test, target_os = "linux"))),
@@ -717,6 +783,7 @@ fn unmap_parts<V: Vmm>(vmm: &V, va: u64, parts: &[usize], total: usize) {
 )]
 pub(crate) struct Session {
     conn: Option<wire::Client>,
+    lender: &'static str,
     last_cfg: Option<Attic>,
     probed: bool,
     unavailable: bool,
@@ -740,6 +807,7 @@ impl Session {
 
     fn reset(&mut self) {
         self.conn = None;
+        self.lender = "";
         self.probed = false;
         self.unavailable = false;
         self.warned = false;
@@ -776,33 +844,16 @@ impl Session {
         let gran = lcm(SLICE, gmin);
         if !self.probed {
             self.probed = true;
-            let key = match read_key(&cfg.key_file) {
-                Ok(key) => key,
+            let (conn, info, name) = match probe(cfg, gran) {
+                Ok(found) => found,
                 Err(why) => {
                     self.fail_open(&why);
                     return None;
                 }
             };
-            let mut conn = match wire::Client::open(&cfg.socket, key, TIMEOUT_MS) {
-                Ok(conn) => conn,
-                Err(why) => {
-                    self.fail_open(&why);
-                    return None;
-                }
-            };
-            let info = match conn.info(TIMEOUT_MS) {
-                Ok(info) => info,
-                Err(why) => {
-                    self.fail_open(&why);
-                    return None;
-                }
-            };
-            self.rem = (info.free / gran as u64) * gran as u64;
-            if self.rem < gran as u64 {
-                self.fail_open("no free 2 MiB carveout slice");
-                return None;
-            }
+            self.rem = usable_bytes(info, gran);
             self.conn = Some(conn);
+            self.lender = name;
         }
         if self.rem < gran as u64 {
             return None;
@@ -824,8 +875,9 @@ impl Session {
                 self.borrowed += plan.carve as u64;
                 self.spans.insert(va, span);
                 eprintln!(
-                    "tessera: attic: borrowed {} MiB display carveout (arena {} MiB)",
+                    "tessera: attic: borrowed {} MiB display carveout from {} (arena {} MiB)",
                     plan.carve >> 20,
+                    self.lender,
                     plan.total >> 20
                 );
                 Some(va)
@@ -837,7 +889,7 @@ impl Session {
         }
     }
 
-    /// Requests one slice from `atticd` and retries once after refusal.
+    /// Requests one slice from the lender and retries once.
     fn lease(&mut self, plan: &mut SpanPlan, bytes: usize, gran: usize) -> Result<i32, String> {
         let Some(conn) = self.conn.as_mut() else {
             return Err("attic connection closed".into());
@@ -850,7 +902,7 @@ impl Session {
                     return Err(why);
                 }
                 let info = conn.info(TIMEOUT_MS)?;
-                self.rem = (info.free / gran as u64) * gran as u64;
+                self.rem = usable_bytes(info, gran);
                 *plan = plan_span(bytes, gran, self.rem);
                 if plan.carve < gran {
                     return Err(why);
@@ -863,7 +915,7 @@ impl Session {
         }
     }
 
-    /// Unmaps `ptr` if borrowed. Closes `atticd` after the last span.
+    /// Unmaps `ptr` if borrowed. Closes lender after last span.
     pub(crate) fn free<V: Vmm>(&mut self, vmm: &V, ptr: u64) -> bool {
         let Some(span) = self.spans.remove(&ptr) else {
             return false;
@@ -897,5 +949,10 @@ impl Session {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn has_conn(&self) -> bool {
         self.conn.is_some()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn lender(&self) -> &'static str {
+        self.lender
     }
 }

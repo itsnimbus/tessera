@@ -39,7 +39,7 @@ fn off(got: &Tensor, g: &Graph, weights: &[Tensor], inputs: &[Tensor]) -> f32 {
 fn two_ranks() {
     let (g, sharded, weights, inputs) = toy();
     let split = |axis| {
-        let is = |w: &&tessera_graph::Weight| w.ty.placement == Placement::Split { axis };
+        let is = |w: &&tessera_graph::Weight| w.ty.placement == Placement::split(axis);
         sharded.weights.iter().filter(is).count()
     };
     // Per layer: five column splits, two row splits.
@@ -103,26 +103,25 @@ fn step_splits_heads() {
     let sharded = step_ranks(&g, &Parts::even(2));
     assert_eq!(sharded.whole, []);
     let g = &sharded.graph;
-    let (columns, rows) = (Placement::Split { axis: 0 }, Placement::Split { axis: 1 });
+    let (columns, rows) = (Placement::split(0), Placement::split(1));
     for name in ["q", "k", "v"] {
         assert_eq!(placed(g, columns, Some(name)), 2, "{name}");
     }
     assert_eq!(placed(g, rows, Some("o")), 2);
-    let heads = Placement::Split { axis: 2 };
+    let heads = Placement::split(2);
     assert!(g.kept.iter().all(|k| k.placement == heads));
 }
 
 #[test]
 fn uneven_heads_stay_whole() {
-    // Two KV heads cannot take three quarters and one.
+    // Two KV heads split on [3, 1], not 3 ranks.
     let g = stepper::<Norm, Swiglu>(&Config::toy(2, 8));
-    let sharded = step_ranks(&g, &Parts(vec![3, 1]));
-    // Per layer q, k, v and o stay whole.
+    let ragged = step_ranks(&g, &Parts(vec![3, 1]));
+    assert_eq!(ragged.whole, []);
+    let heads = Placement::Split { axis: 2, groups: 2 };
+    assert!(ragged.graph.kept.iter().all(|k| k.placement == heads));
+    let sharded = step_ranks(&g, &Parts::even(3));
     assert_eq!(sharded.whole.len(), 8);
-    assert_eq!(
-        placed(&sharded.graph, Placement::Split { axis: 1 }, None),
-        2
-    );
     let whole = |k: &TensorType| k.placement == Placement::Replicated;
     assert!(sharded.graph.kept.iter().all(whole));
 }

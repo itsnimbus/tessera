@@ -80,6 +80,17 @@ struct FlashKept {
     }
 };
 
+// Writes four packed f16 values into swizzled V^T LDS.
+template <u32 D, u32 BK>
+TESSERA_FN void flash_store_vt(_Float16 (&s_vt)[D][BK], u32 kr, u32 kc, u32 p01, u32 p23) {
+    flash_f16x2 v01 = __builtin_bit_cast(flash_f16x2, p01);
+    flash_f16x2 v23 = __builtin_bit_cast(flash_f16x2, p23);
+    s_vt[kc][kr ^ flash_swiz<BK>(kc)] = v01[0];
+    s_vt[kc + 1u][kr ^ flash_swiz<BK>(kc + 1u)] = v01[1];
+    s_vt[kc + 2u][kr ^ flash_swiz<BK>(kc + 2u)] = v23[0];
+    s_vt[kc + 3u][kr ^ flash_swiz<BK>(kc + 3u)] = v23[1];
+}
+
 // Stages one KV tile as f16 K or swizzled V^T.
 template <u32 D, u32 BK, u32 THREADS, u32 KV_FMT, bool IS_V>
 TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK], const u8* buf,
@@ -100,12 +111,7 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
         u32 p01 = flash_pack_f16(f.x, f.y);
         u32 p23 = flash_pack_f16(f.z, f.w);
         if constexpr (IS_V) {
-            flash_f16x2 v01 = __builtin_bit_cast(flash_f16x2, p01);
-            flash_f16x2 v23 = __builtin_bit_cast(flash_f16x2, p23);
-            s_vt[kc][kr ^ flash_swiz<BK>(kc)] = v01[0];
-            s_vt[kc + 1u][kr ^ flash_swiz<BK>(kc + 1u)] = v01[1];
-            s_vt[kc + 2u][kr ^ flash_swiz<BK>(kc + 2u)] = v23[0];
-            s_vt[kc + 3u][kr ^ flash_swiz<BK>(kc + 3u)] = v23[1];
+            flash_store_vt<D, BK>(s_vt, kr, kc, p01, p23);
         } else {
             *reinterpret_cast<uint2*>(&s_k[kr][kc]) = make_uint2(p01, p23);
         }
@@ -325,7 +331,7 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
             for (u32 dt = 0u; dt < DT; dt++) {
                 flash_f16x16 vf = Soft::load_v(src, dt, nt, col16);
                 o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf, o_acc[dt]);
-                if ((dt & 1u) == 1u) asm volatile("" ::: "memory");
+                asm volatile("" ::: "memory");
             }
         }
     }

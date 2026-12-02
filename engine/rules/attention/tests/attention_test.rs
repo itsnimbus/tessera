@@ -700,6 +700,37 @@ fn indexer_narrow_kept() {
 }
 
 #[test]
+fn register_slot_caps() {
+    let dev = Device::guess(&host());
+    for (name, g, shape, rule) in [
+        (
+            "listed_fused",
+            ragged(Mask::Causal, 2, 1, 160),
+            vec![(Seqs, 1), (Context, 3), (Rows, 3)],
+            "listed_attend",
+        ),
+        (
+            "indexer",
+            indexer_whole(2, 160, None),
+            vec![(Seqs, 1), (Context, 3)],
+            "indexer_warp",
+        ),
+    ] {
+        let mut dev = dev.clone().favoring(name);
+        let offers = |dev: &Device| {
+            lower(&g, 0, &shape, dev)
+                .unwrap()
+                .steps
+                .iter()
+                .any(|s| s.kernel.name() == rule)
+        };
+        assert!(offers(&dev));
+        dev.knobs.set(&format!("{name}:reg_slots"), 4).unwrap();
+        assert!(!offers(&dev));
+    }
+}
+
+#[test]
 fn indexer_whole_matches() {
     let mut draws = Noise(67);
     let cases = [

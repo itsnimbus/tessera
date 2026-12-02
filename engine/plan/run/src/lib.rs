@@ -16,6 +16,7 @@ pub mod rank;
 pub mod run;
 pub mod sizer;
 pub mod testing;
+mod watch;
 
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
@@ -231,9 +232,13 @@ pub(crate) fn free(settings: &Settings) -> Option<u64> {
     tessera_gpukit::backend::dispatch(settings.gpu(), Free).ok()?
 }
 
+fn asked_lower(settings: &Settings) -> Option<tessera_gpukit::LowerPlatform> {
+    asked(settings).map(Into::into)
+}
+
 tessera_lower::rule::scatter! {
     #[scatter(tessera_lower::ASKERS)]
-    static ASK: tessera_lower::Ask = asked;
+    static ASK: tessera_lower::Ask = asked_lower;
 }
 
 struct Pin<D: tessera_gpukit::device::Device>(&'static D);
