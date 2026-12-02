@@ -23,17 +23,35 @@ fn one_block_key(
     for o in 0..r {
         let src = &k[(s * keys + b * r + o) * dim..][..dim];
         for d in 0..dim {
-            dst[d] += src[d];
+            dst[d] += src[d] * inv_r;
         }
     }
-    let mut sq = 0.0f32;
-    for v in dst.iter_mut() {
-        *v *= inv_r;
-        sq += *v * *v;
+    let mut max_abs = 0.0f32;
+    for &v in dst.iter() {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
     }
-    let inv = 1.0 / (sq / dim as f32 + op.eps).sqrt();
+    let scale = if max_abs.is_finite() && (max_abs > 1e10 || (max_abs > 0.0 && max_abs < 1e-10)) {
+        max_abs.max(op.eps.sqrt())
+    } else {
+        1.0
+    };
+    let mut sq = 0.0f32;
+    for &v in dst.iter() {
+        let u = if scale == 1.0 { v } else { v / scale };
+        sq += u * u;
+    }
+    let eps_s = if scale == 1.0 {
+        op.eps
+    } else {
+        (op.eps / scale) / scale
+    };
+    let inv = 1.0 / (sq / dim as f32 + eps_s).sqrt();
     for d in 0..dim {
-        dst[d] *= inv * (1.0 + kn[d]);
+        let base = if scale == 1.0 { dst[d] } else { dst[d] / scale };
+        dst[d] = base * inv * (1.0 + kn[d]);
     }
     let pos = b * r;
     for j in 0..half {

@@ -1,7 +1,7 @@
 //! QSA block indexer parity across interpreter, CPU and GPU backends.
 
 use tessera_attention as _;
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::DimName::{Context, HeadDim as Hd, Heads, KvHeads as Kv, Rows, Seqs};
 use tessera_graph::{
     DType, Dim, DimExpr, DimName, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType,
 };
@@ -27,23 +27,16 @@ fn ty(s: &[DimName]) -> TensorType {
 
 fn qsa_graph(seqs: u64, ctx: u64, cfg: Qsa, ragged: bool, cached: bool, mode: u8) -> Graph {
     let mut dims = vec![Dim::bounded(Seqs, seqs), Dim::bounded(Context, ctx)];
-    let fixed = [(Heads, 4), (KvHeads, 2), (HeadDim, 8), (IH, 2), (ID, 16)];
+    let fixed = [(Heads, 4), (Kv, 2), (Hd, 8), (IH, 2), (ID, 16)];
     dims.extend(fixed.map(|(n, v)| Dim::fixed(n, v)));
     dims.extend(ragged.then(|| Dim::bounded(Rows, ctx)));
-    dims.extend(cached.then(|| Dim::fixed(IBD, 8)));
+    dims.extend(cached.then(|| Dim::fixed(IBD, 16 / u64::from(cfg.compress))));
     let m = Model::new(dims);
     let kn_w = (mode != 2).then(|| m.weight(&[PathSeg::Field("k_norm".into())], ty(&[ID])));
     let lead: &[DimName] = if ragged { &[Rows] } else { &[Seqs, Context] };
     let pt = |role, ty| Port { role, ty };
     let tp = |t: &[DimName]| pt(Role::Tokens, ty(&[lead, t].concat()));
-    let [p0, p1, p2, p3, p4] = [
-        &[IH, ID][..],
-        &[ID],
-        &[Heads, HeadDim],
-        &[KvHeads, HeadDim],
-        &[KvHeads, HeadDim],
-    ]
-    .map(tp);
+    let [p0, p1, p2, p3, p4] = [&[IH, ID][..], &[ID], &[Heads, Hd], &[Kv, Hd], &[Kv, Hd]].map(tp);
     let (out, picked) = if !ragged {
         let [qi, kr, q, k, v] = m.entry(EntryKind::Forward, [p0, p1, p2, p3, p4]);
         let idx = m.qsa(cfg, [&qi, &kr, kn_w.as_ref().unwrap()]);
@@ -57,10 +50,12 @@ fn qsa_graph(seqs: u64, ctx: u64, cfg: Qsa, ragged: bool, cached: bool, mode: u8
                 m.entry(EntryKind::Step, [p0, p1, p2, p3, p4, sp, pp, kp]);
             ([a, b, c, d, e, f, g], kn)
         } else {
-            let ps = m.entry(EntryKind::Step, [p0, p1, p2, p3, p4, sp, pp]);
-            (ps, kn_w.unwrap())
+            (
+                m.entry(EntryKind::Step, [p0, p1, p2, p3, p4, sp, pp]),
+                kn_w.unwrap(),
+            )
         };
-        let (kv, by) = (ty(&[Seqs, Context, KvHeads, HeadDim]), [&sl, &pos]);
+        let (kv, by) = (ty(&[Seqs, Context, Kv, Hd]), [&sl, &pos]);
         let kr_a = kr.append(&m.kept(ty(&[Seqs, Context, ID])), by);
         let kr_in = if mode == 1 { kr_a.scale(1.0) } else { kr_a };
         let (k_a, v_a) = (k.append(&m.kept(kv.clone()), by), v.append(&m.kept(kv), by));
@@ -70,8 +65,10 @@ fn qsa_graph(seqs: u64, ctx: u64, cfg: Qsa, ragged: bool, cached: bool, mode: u8
         } else {
             m.qsa_rows(cfg, [&qi, &kr_in, &kn], by)
         };
-        let a = m.attend_rows(Mask::Causal, 0.25, [&q, &k_a, &v_a], by, Some(&idx));
-        (a, idx)
+        (
+            m.attend_rows(Mask::Causal, 0.25, [&q, &k_a, &v_a], by, Some(&idx)),
+            idx,
+        )
     };
     m.finish([(Role::Logits, &out), (Role::Keys, &picked)])
 }
@@ -102,36 +99,44 @@ fn each_kept(
     cached: bool,
     mut f: impl FnMut(&mut dyn Run, bool, &str),
 ) {
+    let old = ["plan_qsa_keys_dense", "plan_qsa_score", "plan_qsa_all"];
     for st in runs() {
-        for &lay in lays {
-            for &bf16 in bf16s {
-                if bf16 && lay.name() == "interleaved" {
-                    continue;
-                }
-                let mut dev = Device::guess(&st);
-                dev.kept = lay;
-                if bf16 {
-                    dev = dev.pinned(Pins::all(BF16_FORM));
-                }
-                let plan = lower(g, 0, sz, &dev).unwrap();
-                for p in ["plan_qsa_keys_inc_", "plan_qsa_score_cached_"] {
-                    let hit = plan.steps.iter().any(
-                        |s| matches!(s.kernel.source(), Source::Made(b) if b.entry.starts_with(p)),
-                    );
-                    assert_eq!(hit, cached);
-                }
-                let tables = [plan.table, plan.index_table];
-                let mut r = open(plan, &st).unwrap();
-                for (i, t) in w.iter().enumerate() {
-                    r.load(i as u32, t.view()).unwrap();
-                }
-                for tbl in tables.into_iter().flatten() {
-                    let it = (0..tbl.len as u32).rev().flat_map(u32::to_le_bytes);
-                    r.held_mut().upload(tbl, &it.collect::<Vec<_>>()).unwrap();
-                }
-                let tag = format!("{} {} bf16={bf16}", r.device(), lay.name());
-                f(&mut *r, bf16, &tag);
+        for (&lay, &bf16) in lays.iter().flat_map(|l| bf16s.iter().map(move |b| (l, b))) {
+            if bf16 && lay.name() == "interleaved" {
+                continue;
             }
+            let mut dev = Device::guess(&st);
+            dev.kept = lay;
+            let dev = if bf16 {
+                dev.pinned(Pins::all(BF16_FORM))
+            } else {
+                dev
+            };
+            let plan = lower(g, 0, sz, &dev).unwrap();
+            let mut hits = [false; 2];
+            for s in &plan.steps {
+                if let Source::Made(b) = s.kernel.source() {
+                    let e = b.entry.as_str();
+                    assert!(!old.contains(&e), "legacy {e}");
+                    hits[0] |= e.starts_with("plan_qsa_keys_inc_");
+                    hits[1] |= e.starts_with("plan_qsa_score_cached_");
+                }
+            }
+            assert_eq!(hits, [cached; 2]);
+            let tables = [plan.table, plan.index_table];
+            let mut r = open(plan, &st).unwrap();
+            for (i, t) in w.iter().enumerate() {
+                r.load(i as u32, t.view()).unwrap();
+            }
+            for tbl in tables.into_iter().flatten() {
+                let it: Vec<u8> = (0..tbl.len as u32)
+                    .rev()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                r.held_mut().upload(tbl, &it).unwrap();
+            }
+            let tag = format!("{} {} {bf16}", r.device(), lay.name());
+            f(&mut *r, bf16, &tag);
         }
     }
 }
@@ -146,8 +151,10 @@ fn fill_all(g: &Graph, sz: &[(DimName, u64)], seed: u64) -> (Vec<Tensor>, Vec<Te
 #[test]
 fn qsa_whole_matches_interp() {
     for (ctx, budget, bf16) in [(10u64, 4u32, false), (6, 8, false), (10, 4, true)] {
-        let g = qsa_graph(2, ctx, cfg(budget, 8), false, false, 0);
-        let sz = [(Seqs, 2), (Context, ctx)];
+        let (g, sz) = (
+            qsa_graph(2, ctx, cfg(budget, 8), false, false, 0),
+            [(Seqs, 2), (Context, ctx)],
+        );
         let (w, ins) = fill_all(&g, &sz, 13 + ctx);
         let want = run(&g, &w, 0, &ins).unwrap();
         each_kept(&g, &sz, &LAYS[..1], &[bf16], &w, false, |r, _, _| {
@@ -162,21 +169,25 @@ fn qsa_whole_matches_interp() {
 }
 
 fn slice_feeds(ins: &[Tensor], ctx: usize, pairs: &[(usize, usize)]) -> Vec<Tensor> {
+    let n = pairs.len();
     let mut f: Vec<_> = ins
         .iter()
         .map(|t| {
             let (w, src) = (t.shape[2..].iter().product::<usize>(), t.floats().unwrap());
             let d = pairs
                 .iter()
-                .flat_map(|&(s, p)| &src[(s * ctx + p) * w..][..w]);
-            Tensor::f32(
-                [&[pairs.len()][..], &t.shape[2..]].concat(),
-                d.copied().collect(),
-            )
+                .flat_map(|&(s, p)| &src[(s * ctx + p) * w..][..w])
+                .copied()
+                .collect();
+            Tensor::f32([&[n][..], &t.shape[2..]].concat(), d)
         })
         .collect();
-    let col = |i: usize| pairs.iter().map(|p| [p.0, p.1][i] as u32).collect();
-    f.extend([0, 1].map(|i| Tensor::u32(vec![pairs.len()], col(i))));
+    f.extend([0, 1].map(|i| {
+        Tensor::u32(
+            vec![n],
+            pairs.iter().map(|p| [p.0, p.1][i] as u32).collect(),
+        )
+    }));
     f
 }
 
@@ -251,19 +262,19 @@ fn check_ow(mut exec: impl FnMut(&[Tensor]) -> Vec<Tensor>, dk: bool, one: bool,
     } else {
         (None, None, [2, 3, 6])
     };
-    if one {
-        (0..6).for_each(|p| drop(exec(&ow_feed(&[p], false, k0))));
+    let ps: &[&[u32]] = if one {
+        &[&[0], &[1], &[2], &[3], &[4], &[5]]
     } else {
-        exec(&ow_feed(&[0, 1, 2, 3, 4, 5], false, k0));
+        &[&[0, 1, 2, 3, 4, 5]]
+    };
+    for p in ps {
+        exec(&ow_feed(p, false, k0));
     }
     if !dk {
         exec(&ow_feed(&[0], true, k0));
     }
-    assert_eq!(
-        exec(&ow_feed(&[6], false, k1))[1].indices().unwrap(),
-        &want,
-        "{tag}"
-    );
+    let got = exec(&ow_feed(&[6], false, k1));
+    assert_eq!(got[1].indices().unwrap(), &want, "{tag}");
 }
 
 #[test]
@@ -277,21 +288,15 @@ fn qsa_cached_nonfinal_overwrite() {
         (false, 2, false),
         (true, 2, true),
     ];
-    for (c, m, run_dev) in cases {
-        let gr = qsa_graph(1, 16, cfg(2, 0), true, c, m);
-        let (ok, dk) = (c && m == 0, m == 2);
+    for (c, m, dev) in cases {
+        let (gr, ok, dk) = (qsa_graph(1, 16, cfg(2, 0), true, c, m), c && m == 0, m == 2);
         let wt = if dk { &[][..] } else { &w[..] };
         let mut s = Store::default();
-        check_ow(
-            |f| run_kept(&gr, wt, &mut s, 0, f).unwrap(),
-            dk,
-            false,
-            "interp",
-        );
-        if run_dev {
+        check_ow(|f| run_kept(&gr, wt, &mut s, 0, f).unwrap(), dk, false, "i");
+        if dev {
             let ls = if ok { &LAYS[..] } else { &LAYS[..1] };
             each_kept(&gr, &sz, ls, &[false, true], wt, ok, |r, _, t| {
-                check_ow(|f| run_v(r, f), dk, true, t);
+                check_ow(|f| run_v(r, f), dk, true, t)
             });
         }
     }

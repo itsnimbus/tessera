@@ -239,7 +239,7 @@ fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
     emits = qbatch_emits,
     needs = qbatch_needs(),
     order = Order::PerConfig,
-    source = qsa_source("tessera_qsa_batch"),
+    source = qsa_source("tessera_qsa_batch_v2"),
     launches = qbatch_launches,
     load = qbatch_load,
     load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.cached, self.kept.name(), self.score_off))),

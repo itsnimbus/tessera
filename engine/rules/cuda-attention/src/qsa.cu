@@ -190,11 +190,11 @@ extern "C" __global__ __launch_bounds__(QSA_KEY_THREADS) void tessera_qsa_keys(
         for (u32 o = 0u; o < compress; o++) {
             bool is_host = false;
             u64 row = kv_row_tier(page_table, s, b * compress + o, ctx_param, page_shift, is_host);
-            sum += qsa_load_k(is_host ? k_host : k_ptr, row * u64(dim) + d, k_fmt);
+            float kv = qsa_load_k(is_host ? k_host : k_ptr, row * u64(dim) + d, k_fmt);
+            sum = fmaf(kv, inv_r, sum);
         }
-        float m = sum * inv_r;
-        if (dim <= QSA_KEY_SMEM) s_pool[d] = m;
-        else out[dst + d] = m;
+        if (dim <= QSA_KEY_SMEM) s_pool[d] = sum;
+        else out[dst + d] = sum;
     }
     prim::block_sync();
     if (tid == 0u) {
@@ -632,7 +632,7 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
     }
 }
 
-extern "C" __global__ __launch_bounds__(QSA_BATCH_THREADS) void tessera_qsa_batch(
+extern "C" __global__ __launch_bounds__(QSA_BATCH_THREADS) void tessera_qsa_batch_v2(
     const void* q, const void* bk, float* scores_buf, const u32* slots,
     const u32* positions, u32* out, const u32* page_table, const void* bk_host,
     u32 mode, u32 m0, u32 nm, u32 live_rows, u32 seqs, u32 queries, u32 max_blocks,

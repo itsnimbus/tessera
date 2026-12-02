@@ -66,16 +66,30 @@ fn qsa_keys(
     }
     let row_w = dim / compress;
     let inv_r = 1.0f32 / compress as f32;
+    let mut max_abs = 0.0f32;
+    for d in 0..dim {
+        let mut sum = 0.0f32;
+        for o in 0..compress {
+            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64] * inv_r;
+        }
+        max_abs = max(max_abs, if sum < 0.0f32 { -sum } else { sum });
+    }
+    let fin = (max_abs.to_bits() & 0x7f80_0000) != 0x7f80_0000;
+    let norm_sc = if fin && (max_abs > 1e10f32 || (max_abs > 0.0f32 && max_abs < 1e-10f32)) {
+        max(max_abs, if eps > 0.0f32 { eps * rsqrt(eps) } else { 0.0 })
+    } else {
+        1.0f32
+    };
     let mut sq = 0.0f32;
     for d in 0..dim {
         let mut sum = 0.0f32;
         for o in 0..compress {
-            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64];
+            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64] * inv_r;
         }
-        let m = sum * inv_r;
-        sq += m * m;
+        let u = sum / norm_sc;
+        sq += u * u;
     }
-    let scale = inv_r * rsqrt(sq / dim as f32 + eps);
+    let inv = rsqrt(sq / dim as f32 + (eps / norm_sc) / norm_sc);
     let base = if !inc {
         g as u64 * dim as u64
     } else if contig {
@@ -91,30 +105,29 @@ fn qsa_keys(
         let mut sc = 0.0f32;
         for o in 0..compress {
             let kr = kept_row(s, start + o) as u64 * dim as u64;
-            sa += k[kr + j as u64];
-            sc += k[kr + j2 as u64];
+            sa += k[kr + j as u64] * inv_r;
+            sc += k[kr + j2 as u64] * inv_r;
         }
-        let a = sa * scale * (1.0f32 + kn[j as u64]);
-        let c = sc * scale * (1.0f32 + kn[j2 as u64]);
+        let a = (sa / norm_sc) * inv * (1.0f32 + kn[j as u64]);
+        let c = (sc / norm_sc) * inv * (1.0f32 + kn[j2 as u64]);
         let ang = fpos * pow(theta, -((2 * j) as f32) / rotary as f32);
         let cs = cos(ang);
         let sn = sin(ang);
-        if !inc || contig {
-            out[base + j as u64] = a * cs - c * sn;
-            out[base + j2 as u64] = a * sn + c * cs;
-        } else {
-            out[kept_row(s, start + j / row_w) as u64 * row_w as u64 + (j % row_w) as u64] =
-                a * cs - c * sn;
-            out[kept_row(s, start + j2 / row_w) as u64 * row_w as u64 + (j2 % row_w) as u64] =
-                a * sn + c * cs;
+        let mut d0 = base + j as u64;
+        let mut d1 = base + j2 as u64;
+        if inc && !contig {
+            d0 = kept_row(s, start + j / row_w) as u64 * row_w as u64 + (j % row_w) as u64;
+            d1 = kept_row(s, start + j2 / row_w) as u64 * row_w as u64 + (j2 % row_w) as u64;
         }
+        out[d0] = a * cs - c * sn;
+        out[d1] = a * sn + c * cs;
     }
     for d in rotary..dim {
         let mut sum = 0.0f32;
         for o in 0..compress {
-            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64];
+            sum += k[kept_row(s, start + o) as u64 * dim as u64 + d as u64] * inv_r;
         }
-        let v = sum * scale * (1.0f32 + kn[d as u64]);
+        let v = (sum / norm_sc) * inv * (1.0f32 + kn[d as u64]);
         let dst = if !inc || contig {
             base + d as u64
         } else {
@@ -164,10 +177,8 @@ fn qsa_score(
     let row_w = dim / compress;
     let kb = if cached && contig {
         kept_row(slot, start) as u64 * row_w as u64
-    } else if !cached {
-        (slot * max_blocks + b) as u64 * dim as u64
     } else {
-        0u64
+        (slot * max_blocks + b) as u64 * dim as u64
     };
     let mut sum = 0.0f32;
     for h in 0..heads {
@@ -244,12 +255,8 @@ fn qsa_expand(
     if ragged == 1 {
         pos = positions[row as u64];
     }
-    if all {
-        out[gid() as u64] = if i <= pos { i } else { SKIP };
-        return;
-    }
     let complete = (pos + 1) / compress;
-    if complete <= block_topk {
+    if all || complete <= block_topk {
         out[gid() as u64] = if i <= pos { i } else { SKIP };
         return;
     }
@@ -338,11 +345,7 @@ fn keys_source(k: &QsaKeys) -> Source {
     let (s, [_, kf, nf, bf]) = (&k.0, k.0.forms);
     let contig = s.kept.run(s.context) >= s.r();
     let body = kept::attach(qsa_keys_ir(s.cached, contig, kf, nf, bf), s.kept);
-    let m = ["", "_inc_s", "_inc_c"][if !s.cached {
-        0
-    } else {
-        1 + usize::from(contig)
-    }];
+    let m = ["_v2", "_inc_s", "_inc_c"][usize::from(s.cached) * (1 + usize::from(contig))];
     let tag = crate::listed::Sizes::form_suffix(&[kf, nf, bf]);
     Source::named(body, format!("plan_qsa_keys{m}_{}{tag}", s.kept.name()))
 }
@@ -392,20 +395,15 @@ fn score_accepts(k: &QsaScore, input: usize, form: &dyn Stored) -> bool {
 
 fn score_source(k: &QsaScore) -> Source {
     let (s, [qf, _, _, bf]) = (&k.0, k.0.forms);
-    let (layout, contig) = (
-        if s.cached { s.kept } else { &Dense },
-        s.kept.run(s.context) >= s.r(),
-    );
-    let body = kept::attach(qsa_score_ir(s.cached, contig, qf, bf), layout);
+    let lay: &dyn Layout = if s.cached { s.kept } else { &Dense };
+    let contig = s.kept.run(s.context) >= s.r();
+    let body = kept::attach(qsa_score_ir(s.cached, contig, qf, bf), lay);
     let suf = crate::listed::Sizes::form_suffix(&[qf, bf][..1 + usize::from(s.cached)]);
     let name = if s.cached {
-        format!(
-            "plan_qsa_score_cached_{}_{}{suf}",
-            layout.name(),
-            ["s", "c"][usize::from(contig)]
-        )
+        let m = ["s", "c"][usize::from(contig)];
+        format!("plan_qsa_score_cached_{}_{m}{suf}", lay.name())
     } else {
-        format!("plan_qsa_score{suf}")
+        format!("plan_qsa_score_v2{suf}")
     };
     Source::named(body, name)
 }
@@ -455,7 +453,7 @@ fn expand_accepts(k: &QsaExpand, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn expand_source(k: &QsaExpand) -> Source {
-    let name = ["plan_qsa_expand", "plan_qsa_all"][usize::from(k.1)];
+    let name = ["plan_qsa_expand", "plan_qsa_all_v2"][usize::from(k.1)];
     Source::named(qsa_expand_ir(k.1), name)
 }
 
@@ -466,11 +464,11 @@ fn expand_launches(k: &QsaExpand, step: &Step) -> Vec<Launch> {
         (s.op.budget / s.op.compress) as usize,
     );
     let c = [s.rows, s.queries, pk, tk, s.r(), s.op.ragged as usize];
-    let (top, pos) = (
+    let mut args = vec![
         step.read(if k.1 { 4 } else { 0 }),
         step.read(if k.1 { 4 } else { 1 }),
-    );
-    let mut args = vec![top, pos, step.out()];
+        step.out(),
+    ];
     args.extend(c.map(Arg::count));
     vec![Launch {
         args,
@@ -484,11 +482,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Term::Op(Op::Qsa(op)) = node.term else {
         return None;
     };
-    let (q, k, kn) = (node.args[0], node.args[1], node.args[2]);
+    let [q, k, kn] = [node.args[0], node.args[1], node.args[2]];
     let &[seqs, most, dim] = &tree.node(k).shape[..] else {
         return None;
     };
-    let kf = plain(tree.node(k).form);
+    let pf = |t| plain(tree.node(t).form);
+    let kf = pf(k);
     let mut s = Sizes {
         op,
         rows: 0,
@@ -501,12 +500,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         heads: 0,
         dim,
         cached: false,
-        forms: [
-            plain(tree.node(q).form),
-            kf,
-            plain(tree.node(kn).form),
-            F32_FORM,
-        ],
+        forms: [pf(q), kf, pf(kn), F32_FORM],
     };
     let (sl, pos) = if op.ragged {
         let &[rows, heads, _] = &tree.node(q).shape[..] else {
@@ -516,9 +510,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let (_, l, c) = tree.kept_layout(*ki)?;
             (s.kept, s.context) = (l, c);
         }
-        let qn = tree.node(q);
-        (s.rows, s.rows_ext, s.heads, s.keys) =
-            (rows, qn.extents[0], heads, tree.node(k).extents[1]);
+        (s.rows, s.rows_ext) = (rows, tree.node(q).extents[0]);
+        (s.heads, s.keys) = (heads, tree.node(k).extents[1]);
         (node.args[3], node.args[4])
     } else {
         let &[_, queries, heads, _] = &tree.node(q).shape[..] else {
@@ -536,36 +529,34 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && tree.node(k).args[1] == sl
         && tree.node(k).args[2] == pos
         && matches!(&tree.node(kn).term, Term::Leaf(Home::Weight(_)));
+    let r = op.compress as usize;
     let cached_bk = op.block_cache.filter(|&bk| {
-        let r = op.compress as usize;
+        let same = tree
+            .kept_layout(bk)
+            .is_some_and(|(_, l, c)| l == s.kept && c == s.context);
         direct_k
             && dim.is_multiple_of(r)
-            && tree
-                .kept_layout(bk)
-                .is_some_and(|(_, l, c)| l == s.kept && c == s.context)
+            && same
             && s.kept.page().is_none_or(|p| p >= r && p.is_multiple_of(r))
     });
     if cached_bk.is_some() {
-        s.cached = true;
-        s.forms[3] = [F32_FORM, BF16_FORM][usize::from(kf.name() != "f32")];
+        (s.cached, s.forms[3]) = (true, [F32_FORM, BF16_FORM][usize::from(kf.name() != "f32")]);
     }
     let inc = |bk| Draft::new(QsaKeys(s), [Rn(k), Rn(kn), Rn(sl), Rn(pos), Rk(bk)], 1);
-    let (out, b, tk) = (
-        s.rows * s.op.picks() as usize,
-        s.blocks(),
-        (s.op.budget / s.op.compress) as usize,
-    );
+    let (b, tk) = (s.blocks(), (s.op.budget / s.op.compress) as usize);
+    let out = s.rows * s.op.picks() as usize;
     if b <= tk {
         let mut d: Vec<_> = cached_bk.into_iter().map(inc).collect();
         d.push(Draft::new(QsaExpand(s, true), [q, k, kn, sl, pos], out));
         return Some(d);
     }
-    let (prep, sr) = match cached_bk {
-        Some(bk) => (inc(bk), vec![Rn(q), Rk(bk), Rn(sl), Rn(pos), Rd(0)]),
-        None => (
+    let (prep, sr) = if let Some(bk) = cached_bk {
+        (inc(bk), vec![Rn(q), Rk(bk), Rn(sl), Rn(pos), Rd(0)])
+    } else {
+        (
             Draft::new(QsaKeys(s), [k, kn, k, k], seqs * b * dim),
             vec![Rn(q), Rd(0), Rn(sl), Rn(pos)],
-        ),
+        )
     };
     let top = QsaTop {
         rows: s.rows,
