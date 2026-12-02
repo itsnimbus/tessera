@@ -16,6 +16,7 @@ use tessera_trace::Model;
 
 const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 const INDEX_DIM: DimName = DimName::named("IndexDim");
+const INDEX_BLOCK_DIM: DimName = DimName::named("IndexBlockDim");
 
 fn qsa_cfg(compress: u32, budget: u32, rotary: u32) -> Qsa {
     Qsa {
@@ -25,6 +26,7 @@ fn qsa_cfg(compress: u32, budget: u32, rotary: u32) -> Qsa {
         theta: 1e4,
         eps: 1e-6,
         ragged: false,
+        block_cache: None,
     }
 }
 
@@ -65,36 +67,76 @@ fn whole_qsa_graph(seqs: u64, ctx: u64, heads: u64, dim: u64, cfg: Qsa) -> Graph
 }
 
 fn ragged_qsa_graph(seqs: u64, ctx: u64, rows: u64, heads: u64, dim: u64, cfg: Qsa) -> Graph {
-    let m = make_qsa_model(seqs, ctx, Some(rows), heads, dim);
-    let kn = m.weight(
-        &[PathSeg::Field("k_norm".into())],
-        TensorType::new([INDEX_DIM], DType::F32),
-    );
-    let [qi, kr, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, INDEX_DIM], DType::F32),
-            },
-            Port {
-                role: Role::Slots,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-        ],
-    );
+    ragged_qsa_graph_ex(seqs, ctx, rows, heads, dim, cfg, false, 0)
+}
+
+fn ragged_qsa_graph_ex(
+    seqs: u64,
+    ctx: u64,
+    rows: u64,
+    heads: u64,
+    dim: u64,
+    cfg: Qsa,
+    cached: bool,
+    mode: u8,
+) -> Graph {
+    let mut dims = vec![
+        Dim::fixed(INDEX_HEADS, heads),
+        Dim::fixed(INDEX_DIM, dim),
+        Dim::bounded(Seqs, seqs),
+        Dim::bounded(Context, ctx),
+        Dim::bounded(Rows, rows),
+    ];
+    if cached {
+        dims.push(Dim::fixed(INDEX_BLOCK_DIM, dim / u64::from(cfg.compress)));
+    }
+    let m = Model::new(dims);
+    let kn_w = (mode != 2).then(|| {
+        m.weight(
+            &[PathSeg::Field("k_norm".into())],
+            TensorType::new([INDEX_DIM], DType::F32),
+        )
+    });
+    let p_q = Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
+    };
+    let p_k = Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, INDEX_DIM], DType::F32),
+    };
+    let p_sl = Port {
+        role: Role::Slots,
+        ty: TensorType::new([Rows], DType::U32),
+    };
+    let p_pos = Port {
+        role: Role::Positions,
+        ty: TensorType::new([Rows], DType::U32),
+    };
+    let ([qi, kr, slots, pos], kn) = if mode == 2 {
+        let p_kn = Port {
+            role: Role::Tokens,
+            ty: TensorType::new([INDEX_DIM], DType::F32),
+        };
+        let [qi, kr, slots, pos, kn] = m.entry(EntryKind::Step, [p_q, p_k, p_sl, p_pos, p_kn]);
+        ([qi, kr, slots, pos], kn)
+    } else {
+        let ps = m.entry(EntryKind::Step, [p_q, p_k, p_sl, p_pos]);
+        (ps, kn_w.unwrap())
+    };
     let kr_kept = m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32));
     let by = [&slots, &pos];
     let kr_all = kr.append(&kr_kept, by);
-    let picked = m.qsa_rows(cfg, [&qi, &kr_all, &kn], by);
+    let kr_in = if mode == 1 { kr_all.scale(1.0) } else { kr_all };
+    let picked = if cached {
+        let bk_kept = m.kept(TensorType::new(
+            [Seqs, Context, INDEX_BLOCK_DIM],
+            DType::F32,
+        ));
+        m.qsa_rows_cached(cfg, [&qi, &kr_in, &kn], by, &bk_kept)
+    } else {
+        m.qsa_rows(cfg, [&qi, &kr_in, &kn], by)
+    };
     m.finish([(Role::Keys, &picked)])
 }
 
@@ -113,13 +155,13 @@ fn fast_qsa_selection() {
         );
     }
 
-    // Budget covers all blocks -> fast_qsa declines so qsa_all handles it.
+    // Budget covers all blocks so qsa_expand handles it.
     let g_all = ragged_qsa_graph(2, 16, 8, 4, 128, qsa_cfg(4, 32, 64));
     let plan_all = lower(&g_all, 0, &[(Seqs, 2), (Context, 16), (Rows, 8)], &cuda).unwrap();
     let names_all: Vec<&str> = plan_all.steps.iter().map(|s| s.kernel.name()).collect();
     assert!(
-        !names_all.contains(&"fast_qsa_batch") && names_all.contains(&"qsa_all"),
-        "expected qsa_all fallback, got {names_all:?}"
+        !names_all.contains(&"fast_qsa_batch") && names_all.contains(&"qsa_expand"),
+        "expected qsa_expand fallback, got {names_all:?}"
     );
 
     // block_topk > 2048 -> fast_qsa declines cleanly.
@@ -650,5 +692,266 @@ fn fast_qsa_parent_parity() {
             &[0, 0, 2],
             "angle=2 rotation FMA",
         );
+    }
+}
+
+fn ragged_qsa_cached_graph(
+    seqs: u64,
+    ctx: u64,
+    rows: u64,
+    heads: u64,
+    dim: u64,
+    cfg: Qsa,
+    mode: u8,
+) -> Graph {
+    ragged_qsa_graph_ex(seqs, ctx, rows, heads, dim, cfg, true, mode)
+}
+
+#[test]
+fn fast_qsa_cached_selection() {
+    let cuda = Device::default().favoring("fast_qsa");
+    let sizes = [(Seqs, 2), (Context, 64), (Rows, 16)];
+    let g = ragged_qsa_cached_graph(2, 64, 16, 4, 128, qsa_cfg(4, 16, 64), 0);
+    for kv_form in [F32_FORM, BF16_FORM, FP8_FORM] {
+        for paged in [false, true] {
+            let mut dev = cuda.clone().pinned(Pins::default().kept(kv_form));
+            dev.kept = if paged { &kept::PAGED16 } else { kept::DENSE };
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert!(
+                names.contains(&"fast_qsa_keys_inc")
+                    && names.contains(&"fast_qsa_batch")
+                    && !names.contains(&"fast_qsa_keys"),
+                "kv={} paged={paged}: expected incremental fast_qsa, got {names:?}",
+                kv_form.name()
+            );
+        }
+    }
+
+    // Transformed k and dynamic k_norm fall back to uncached.
+    for (mode, label) in [(1u8, "transformed_k"), (2u8, "dynamic_k_norm")] {
+        let gm = ragged_qsa_cached_graph(2, 64, 16, 4, 128, qsa_cfg(4, 16, 64), mode);
+        let plan = lower(&gm, 0, &sizes, &cuda).unwrap();
+        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(
+            names.contains(&"fast_qsa_keys")
+                && names.contains(&"fast_qsa_batch")
+                && !names.contains(&"fast_qsa_keys_inc"),
+            "{label}: expected uncached fast_qsa_keys fallback, got {names:?}"
+        );
+    }
+}
+
+#[test]
+fn fast_qsa_cached_parity() {
+    let (seqs, ctx, max_rows, heads, dim) = (2usize, 64usize, 36usize, 4usize, 128usize);
+    let cfg = qsa_cfg(4, 12, 64);
+    let g = ragged_qsa_cached_graph(
+        seqs as u64,
+        ctx as u64,
+        max_rows as u64,
+        heads as u64,
+        dim as u64,
+        cfg,
+        0,
+    );
+    let sizes = [
+        (Seqs, seqs as u64),
+        (Context, ctx as u64),
+        (Rows, max_rows as u64),
+    ];
+    let mut noise = Noise(211);
+    let w: Vec<Tensor> = g
+        .weights
+        .iter()
+        .map(|w| fill(&g, &w.ty, &sizes, &mut noise).unwrap())
+        .collect();
+
+    let make_chunk = |pairs: &[(usize, usize)], noise: &mut Noise| -> Vec<Tensor> {
+        let rows = pairs.len();
+        let qi = fill(
+            &g,
+            &TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
+            &[(Rows, rows as u64)],
+            noise,
+        )
+        .unwrap();
+        let kr = fill(
+            &g,
+            &TensorType::new([Rows, INDEX_DIM], DType::F32),
+            &[(Rows, rows as u64)],
+            noise,
+        )
+        .unwrap();
+        let slots = Tensor::u32(vec![rows], pairs.iter().map(|p| p.0 as u32).collect());
+        let pos = Tensor::u32(vec![rows], pairs.iter().map(|p| p.1 as u32).collect());
+        vec![qi, kr, slots, pos]
+    };
+
+    // Mixed-slot chunks with block split and overwrite.
+    let mut c0 = Vec::new();
+    for p in 0..18 {
+        c0.push((0, p));
+        c0.push((1, p));
+    }
+    let mut c1 = vec![(0, 0), (1, 18)];
+    for p in 18..35 {
+        c1.push((0, p));
+        c1.push((1, p + 1));
+    }
+    let mut c2 = Vec::new();
+    for p in 35..53 {
+        c2.push((0, p));
+        c2.push((1, p + 1));
+    }
+    let chunks = [
+        make_chunk(&c0, &mut noise),
+        make_chunk(&c1, &mut noise),
+        make_chunk(&c2, &mut noise),
+    ];
+
+    let mut store = Store::default();
+    let wants: Vec<_> = chunks
+        .iter()
+        .map(|f| run_kept(&g, &w, &mut store, 0, f).unwrap())
+        .collect();
+
+    for settings in runs() {
+        if settings.gpu() != Some(Backend::Cuda) {
+            continue;
+        }
+        // Exact F32 parity across dense and paged16.
+        for paged in [false, true] {
+            let mut dev = Device::guess(&settings).pinned(Pins::default().kept(F32_FORM));
+            dev.kept = if paged { &kept::PAGED16 } else { kept::DENSE };
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert!(
+                names.contains(&"fast_qsa_keys_inc") && names.contains(&"fast_qsa_batch"),
+                "f32 paged={paged}: expected incremental fast_qsa, got {names:?}"
+            );
+            let mut runner = open(plan.clone(), &settings).unwrap();
+            upload_reversed_tables(runner.as_mut(), &plan);
+            for (i, t) in w.iter().enumerate() {
+                runner.load(i as u32, t.view()).unwrap();
+            }
+            for (ci, (feeds, want)) in chunks.iter().zip(wants.iter()).enumerate() {
+                let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                let got = runner.run(&views).unwrap();
+                assert_eq!(
+                    got[0].indices().unwrap(),
+                    want[0].indices().unwrap(),
+                    "cached f32 paged={paged} chunk={ci} ids mismatch"
+                );
+            }
+        }
+
+        // Narrow KV and pinned BF16 parity vs portable qsa.
+        let narrow = [
+            ("bf16_kv", Pins::default().kept(BF16_FORM)),
+            ("fp8_kv", Pins::default().kept(FP8_FORM)),
+            ("pinned_bf16_all", Pins::all(BF16_FORM)),
+            ("bf16_io_fp8_kv", Pins::all(BF16_FORM).kept(FP8_FORM)),
+        ];
+        for (label, pins) in narrow {
+            for lay in [kept::DENSE, &kept::PAGED16 as &'static dyn kept::Layout] {
+                let mut dev_fast = Device::guess(&settings).pinned(pins.clone());
+                dev_fast.kept = lay;
+                let dev_ref = dev_fast
+                    .clone()
+                    .without("fast_qsa_keys_inc")
+                    .without("fast_qsa_batch");
+                let pf = lower(&g, 0, &sizes, &dev_fast).unwrap();
+                let pr = lower(&g, 0, &sizes, &dev_ref).unwrap();
+                assert!(
+                    pf.steps.iter().any(|s| s.kernel.name() == "fast_qsa_keys_inc"),
+                    "{label} {}: fast_qsa_keys_inc not selected",
+                    lay.name()
+                );
+                assert!(
+                    pr.steps.iter().all(|s| s.kernel.name() != "fast_qsa_batch"),
+                    "{label} {}: ref unexpectedly used fast_qsa",
+                    lay.name()
+                );
+                let mut rf = open(pf.clone(), &settings).unwrap();
+                let mut rr = open(pr.clone(), &settings).unwrap();
+                upload_reversed_tables(rf.as_mut(), &pf);
+                upload_reversed_tables(rr.as_mut(), &pr);
+                for (i, t) in w.iter().enumerate() {
+                    rf.load(i as u32, t.view()).unwrap();
+                    rr.load(i as u32, t.view()).unwrap();
+                }
+                for (ci, feeds) in chunks.iter().enumerate() {
+                    let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                    let got = rf.run(&vs).unwrap();
+                    let want = rr.run(&vs).unwrap();
+                    assert_eq!(
+                        got[0].indices().unwrap(),
+                        want[0].indices().unwrap(),
+                        "cached {label} {} chunk={ci} diverged",
+                        lay.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_qsa_cached_range() {
+    // Extreme finite keys must not overflow or underflow RMSNorm.
+    let (ctx, rows, heads, dim) = (16usize, 16usize, 1usize, 16usize);
+    for (scale, eps, label) in [
+        (1e20f32, 1e-6f32, "large_1e20"),
+        (1e-20f32, 0.0f32, "tiny_1e-20_eps0"),
+    ] {
+        let mut cfg = qsa_cfg(4, 4, 0);
+        cfg.eps = eps;
+        let g = ragged_qsa_cached_graph(1, ctx as u64, rows as u64, heads as u64, dim as u64, cfg, 0);
+        let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
+        let norm = Tensor::f32(vec![dim], vec![0.0f32; dim]);
+        // Query targets dim 1 so block 1 wins.
+        let mut kr_data = vec![0.0f32; rows * dim];
+        for t in 0..rows {
+            let blk = t / 4;
+            let col = if blk == 1 { 1 } else if blk == 0 { 0 } else { 2 };
+            kr_data[t * dim + col] = scale;
+        }
+        let mut qi_data = vec![0.0f32; rows * heads * dim];
+        for r in 0..rows {
+            qi_data[r * dim + 1] = 1.0;
+        }
+        let feeds = [
+            Tensor::f32(vec![rows, heads, dim], qi_data),
+            Tensor::f32(vec![rows, dim], kr_data),
+            Tensor::u32(vec![rows], vec![0u32; rows]),
+            Tensor::u32(vec![rows], (0..rows as u32).collect()),
+        ];
+        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+        for settings in runs() {
+            if settings.gpu() != Some(Backend::Cuda) {
+                continue;
+            }
+            let dev = Device::guess(&settings).pinned(Pins::all(F32_FORM));
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            assert!(
+                plan.steps
+                    .iter()
+                    .any(|s| s.kernel.name() == "fast_qsa_keys_inc"),
+                "{label}: fast_qsa_keys_inc not selected"
+            );
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load(0, norm.view()).unwrap();
+            let got = runner.run(&views).unwrap();
+            let ids = got[0].indices().unwrap();
+            let picks = cfg.picks() as usize;
+            // Last row selects block 1 tokens 4..8.
+            let last_row = &ids[(rows - 1) * picks..rows * picks];
+            assert_eq!(
+                &last_row[..4],
+                &[4, 5, 6, 7],
+                "{label}: extreme-range RMSNorm failed to select block 1, got {last_row:?}"
+            );
+        }
     }
 }
