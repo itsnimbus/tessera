@@ -1,8 +1,6 @@
 //! Native CUDA and ROCm ragged prefill attention.
 
-use crate::decode::{
-    RaggedMeta, decode_row_cap, parse_ragged, parse_ragged_io, rocm_bk, sunk_args,
-};
+use crate::decode::{RaggedMeta, decode_row_cap, parse_ragged_io, rocm_bk, sunk_args};
 use tessera_device::{Backend, ROCM_LACKS, cuda_rule, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -41,11 +39,19 @@ fn sunk_entry(
         (true, 128, "fp8", _, _, false, false) => Some("cuda_flash_sunk_128_fp8"),
         (true, 256, "f32", _, _, false, false) => Some("cuda_flash_sunk_256_f32"),
         (true, 256, "bf16", _, _, false, false) => Some("cuda_flash_sunk_256_bf16"),
+        (true, 256, "bf16", _, _, true, false) => Some("cuda_flash_sunk_256_bf16_xbf16"),
+        (true, 256, "bf16", _, _, false, true) => Some("cuda_flash_sunk_256_bf16_ybf16"),
+        (true, 256, "bf16", _, _, true, true) => Some("cuda_flash_sunk_256_bf16_xbf16_ybf16"),
         (true, 256, "fp8", true, _, false, false) => Some("cuda_flash_sunk_256_fp8"),
         (true, 256, "fp8", true, _, true, false) => Some("cuda_flash_sunk_256_fp8_xbf16"),
         (true, 256, "fp8", true, _, false, true) => Some("cuda_flash_sunk_256_fp8_ybf16"),
         (true, 256, "fp8", true, _, true, true) => Some("cuda_flash_sunk_256_fp8_xbf16_ybf16"),
         (true, 256, "fp8", false, _, false, false) => Some("cuda_flash_sunk_256_fp8_bf16"),
+        (true, 256, "fp8", false, _, true, false) => Some("cuda_flash_sunk_256_fp8_bf16_xbf16"),
+        (true, 256, "fp8", false, _, false, true) => Some("cuda_flash_sunk_256_fp8_bf16_ybf16"),
+        (true, 256, "fp8", false, _, true, true) => {
+            Some("cuda_flash_sunk_256_fp8_bf16_xbf16_ybf16")
+        }
         (false, 64, "f32", _, false, false, false) => Some("rocm_flash_sunk_64_f32"),
         (false, 64, "bf16", _, false, false, false) => Some("rocm_flash_sunk_64_bf16"),
         (false, 64, "fp8", _, false, false, false) => Some("rocm_flash_sunk_64_fp8"),
@@ -248,7 +254,7 @@ fn check_sunk_for(
     cuda: bool,
     fp8_mma: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged_io(tree, at, cuda && fp8_mma)? {
+    let (m, reads) = match parse_ragged_io(tree, at, cuda)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -302,7 +308,7 @@ fn check_sunk_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 fn check_sunk_cuda_fallback(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let (m, _) = match parse_ragged(tree, at)? {
+    let (m, _) = match parse_ragged_io(tree, at, true)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };

@@ -429,11 +429,17 @@ fn cuda_sunk_entries() {
         "cuda_flash_sunk_128_fp8",
         "cuda_flash_sunk_256_f32",
         "cuda_flash_sunk_256_bf16",
+        "cuda_flash_sunk_256_bf16_xbf16",
+        "cuda_flash_sunk_256_bf16_ybf16",
+        "cuda_flash_sunk_256_bf16_xbf16_ybf16",
         "cuda_flash_sunk_256_fp8",
         "cuda_flash_sunk_256_fp8_xbf16",
         "cuda_flash_sunk_256_fp8_ybf16",
         "cuda_flash_sunk_256_fp8_xbf16_ybf16",
         "cuda_flash_sunk_256_fp8_bf16",
+        "cuda_flash_sunk_256_fp8_bf16_xbf16",
+        "cuda_flash_sunk_256_fp8_bf16_ybf16",
+        "cuda_flash_sunk_256_fp8_bf16_xbf16_ybf16",
     ] {
         assert!(src.contains(entry), "missing {entry}");
     }
@@ -513,64 +519,130 @@ fn cuda_sunk_selection() {
     let plan75 = lower(&g128, 0, &sizes, &dev75).unwrap();
     assert!(plan75.steps.iter().all(|s| s.rule != r_cu));
 
-    // Distinct override keys and load_keys across all 4 I/O ABIs.
-    let mut g256_xbf16 = g256.clone();
-    g256_xbf16.entries[0].inputs[0].ty.dtype = DType::Bf16;
-    for node in &mut g256_xbf16.nodes {
-        if matches!(node.op, Op::Input { port: 0, .. }) {
-            node.ty.dtype = DType::Bf16;
+    // Distinct override and load keys across D=256 BF16/FP8 I/O.
+    let make_xbf16 = |base: &Graph| {
+        let mut g = base.clone();
+        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+        for node in &mut g.nodes {
+            if matches!(node.op, Op::Input { port: 0, .. }) {
+                node.ty.dtype = DType::Bf16;
+            }
         }
-    }
+        g
+    };
+    let g256_unsunk = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, 256, false);
+    let g256_xbf16 = make_xbf16(&g256);
+    let g256_unsunk_xbf16 = make_xbf16(&g256_unsunk);
     let gb10 = cuda_gpu_named("sm_121", "NVIDIA GB10");
-    let mut seen_override_keys = HashSet::new();
-    let mut seen_load_keys = HashSet::new();
-    for (x_bf16, y_bf16, want_entry) in [
-        (false, false, "cuda_flash_sunk_256_fp8"),
-        (true, false, "cuda_flash_sunk_256_fp8_xbf16"),
-        (false, true, "cuda_flash_sunk_256_fp8_ybf16"),
-        (true, true, "cuda_flash_sunk_256_fp8_xbf16_ybf16"),
+    for (plat, kv, rule, base_entry, sunk) in [
+        (
+            gb10.clone(),
+            FP8_FORM,
+            r_cu,
+            "cuda_flash_sunk_256_fp8",
+            true,
+        ),
+        (
+            gb10.clone(),
+            BF16_FORM,
+            r_cu,
+            "cuda_flash_sunk_256_bf16",
+            true,
+        ),
+        (
+            gb10.clone(),
+            BF16_FORM,
+            r_cu,
+            "cuda_flash_sunk_256_bf16",
+            false,
+        ),
+        (
+            cuda_gpu("sm_80"),
+            BF16_FORM,
+            r_cu,
+            "cuda_flash_sunk_256_bf16",
+            true,
+        ),
+        (
+            cuda_gpu("sm_80"),
+            FP8_FORM,
+            r_fb,
+            "cuda_flash_sunk_256_fp8_bf16",
+            true,
+        ),
+        (
+            cuda_gpu("sm_89"),
+            FP8_FORM,
+            r_fb,
+            "cuda_flash_sunk_256_fp8_bf16",
+            true,
+        ),
+        (
+            cuda_gpu("sm_90"),
+            FP8_FORM,
+            r_fb,
+            "cuda_flash_sunk_256_fp8_bf16",
+            true,
+        ),
     ] {
-        let g_io = if x_bf16 { &g256_xbf16 } else { &g256 };
-        let mut pins = Pins::default().kept(FP8_FORM);
-        if y_bf16 {
-            pins = pins.site(Site::Attention, BF16_FORM).outputs(BF16_FORM);
+        let mut seen_override_keys = HashSet::new();
+        let mut seen_load_keys = HashSet::new();
+        for (x_bf16, y_bf16, suffix) in [
+            (false, false, ""),
+            (true, false, "_xbf16"),
+            (false, true, "_ybf16"),
+            (true, true, "_xbf16_ybf16"),
+        ] {
+            let want_entry = format!("{base_entry}{suffix}");
+            let g_io = match (sunk, x_bf16) {
+                (true, false) => &g256,
+                (true, true) => &g256_xbf16,
+                (false, false) => &g256_unsunk,
+                (false, true) => &g256_unsunk_xbf16,
+            };
+            let mut pins = Pins::default().kept(kv);
+            if y_bf16 {
+                pins = pins.site(Site::Attention, BF16_FORM).outputs(BF16_FORM);
+            }
+            let dev_io = Device::guess(&Settings::default())
+                .on(plat.clone())
+                .with_compute(Compute::Bf16)
+                .pinned(pins);
+            let plan_io = lower(g_io, 0, &sizes128, &dev_io).unwrap();
+            let step_io = plan_io
+                .steps
+                .iter()
+                .find(|s| s.rule == rule)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected {rule} ({want_entry}) for sunk={sunk} x_bf16={x_bf16} y_bf16={y_bf16}"
+                    )
+                });
+            let src = step_io.kernel.source();
+            let override_key = overrides::entry(&src);
+            assert_eq!(&*step_io.kernel.entry(), want_entry);
+            assert_eq!(override_key, want_entry);
+            assert!(seen_override_keys.insert(override_key.to_string()));
+            assert!(seen_load_keys.insert(step_io.kernel.load_key()));
+            let want_q: &'static dyn Load = if x_bf16 { BF16_FORM } else { F32_FORM };
+            let other_q: &'static dyn Load = if x_bf16 { F32_FORM } else { BF16_FORM };
+            let want_y: &'static dyn Load = if y_bf16 { BF16_FORM } else { F32_FORM };
+            let other_y: &'static dyn Load = if y_bf16 { F32_FORM } else { BF16_FORM };
+            assert!(step_io.kernel.accepts(0, want_q));
+            assert!(!step_io.kernel.accepts(0, other_q));
+            assert!(step_io.kernel.emits(want_y));
+            assert!(!step_io.kernel.emits(other_y));
         }
-        let dev_io = Device::guess(&Settings::default())
-            .on(gb10.clone())
-            .with_compute(Compute::Bf16)
-            .pinned(pins);
-        let plan_io = lower(g_io, 0, &sizes128, &dev_io).unwrap();
-        let step_io = plan_io
-            .steps
-            .iter()
-            .find(|s| s.rule == r_cu)
-            .unwrap_or_else(|| panic!("expected {r_cu} for x_bf16={x_bf16} y_bf16={y_bf16}"));
-        let src = step_io.kernel.source();
-        let override_key = overrides::entry(&src);
-        assert_eq!(&*step_io.kernel.entry(), want_entry);
-        assert_eq!(override_key, want_entry);
-        assert!(seen_override_keys.insert(override_key.to_string()));
-        assert!(seen_load_keys.insert(step_io.kernel.load_key()));
-        let want_q: &'static dyn Load = if x_bf16 { BF16_FORM } else { F32_FORM };
-        let other_q: &'static dyn Load = if x_bf16 { F32_FORM } else { BF16_FORM };
-        let want_y: &'static dyn Load = if y_bf16 { BF16_FORM } else { F32_FORM };
-        let other_y: &'static dyn Load = if y_bf16 { F32_FORM } else { BF16_FORM };
-        assert!(step_io.kernel.accepts(0, want_q));
-        assert!(!step_io.kernel.accepts(0, other_q));
-        assert!(step_io.kernel.emits(want_y));
-        assert!(!step_io.kernel.emits(other_y));
+        assert_eq!(seen_override_keys.len(), 4);
+        assert_eq!(seen_load_keys.len(), 4);
     }
-    assert_eq!(seen_override_keys.len(), 4);
-    assert_eq!(seen_load_keys.len(), 4);
 
-    // BF16 I/O stays confined to cuda_flash_sunk_256_fp8 on sm_120+.
+    // BF16 I/O stays confined to D=256 bf16/fp8 KV on CUDA.
     for (dim, arch, kv_forms) in [
         (64u64, "sm_121", &[F32_FORM, BF16_FORM, FP8_FORM][..]),
         (128u64, "sm_121", &[F32_FORM, BF16_FORM, FP8_FORM][..]),
-        (256u64, "sm_121", &[F32_FORM, BF16_FORM][..]),
-        (256u64, "sm_80", &[FP8_FORM][..]),
-        (256u64, "sm_89", &[FP8_FORM][..]),
-        (256u64, "sm_90", &[FP8_FORM][..]),
+        (256u64, "sm_121", &[F32_FORM][..]),
+        (256u64, "sm_80", &[F32_FORM][..]),
     ] {
         let mut g_other = common::kept_graph_sunk_dim(Mask::Causal, 256, 256, dim, true);
         g_other.entries[0].inputs[0].ty.dtype = DType::Bf16;
@@ -610,6 +682,159 @@ fn cuda_sunk_selection() {
         .pinned(Pins::default().kept(FP8_FORM));
     let plan_dec = lower(&g256, 0, &[(Context, 128), (Rows, 1)], &dev_dec).unwrap();
     assert!(plan_dec.steps.iter().all(|s| s.rule != r_cu));
+}
+
+fn fill_bf16(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
+    let n: usize = shape.iter().product();
+    let mut bytes = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        let bits = (rng.draw() * 0.35).to_bits();
+        let rounded = ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16;
+        bytes.extend_from_slice(&rounded.to_le_bytes());
+    }
+    Tensor::from_bytes(shape, DType::Bf16, &bytes)
+}
+
+fn run_cuda_io(
+    use_fallback: bool,
+    kv_form: &'static dyn Load,
+    rule: &str,
+    base_entry: &str,
+    min_cos: f32,
+    max_diff: f32,
+) {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let probe = lower(
+        &sunk_graph(64, 4, 2, 64, Mask::Causal, 0, false),
+        0,
+        &[(Context, 64), (Rows, 16)],
+        &Device::guess(&settings),
+    )
+    .unwrap();
+    let live_plat = open(probe, &settings).unwrap().platform();
+    if live_plat.bf16_tile().is_none() {
+        return;
+    }
+    let plat = if use_fallback {
+        cuda_gpu("sm_89")
+    } else {
+        live_plat
+    };
+    let mut rng = Noise(9191);
+    let krows = 72usize;
+    let kctx = 160u64;
+    for (x_bf16, y_bf16, suffix) in [
+        (true, false, "_xbf16"),
+        (false, true, "_ybf16"),
+        (true, true, "_xbf16_ybf16"),
+    ] {
+        let want_entry = format!("{base_entry}{suffix}");
+        for (mask, sunk) in [(Mask::Causal, false), (Mask::Back(31), true)] {
+            let gk_ref = common::kept_graph_sunk_dim(mask, kctx, krows as u64, 256, sunk);
+            let mut gk = gk_ref.clone();
+            if x_bf16 {
+                gk.entries[0].inputs[0].ty.dtype = DType::Bf16;
+                for node in &mut gk.nodes {
+                    if matches!(node.op, Op::Input { port: 0, .. }) {
+                        node.ty.dtype = DType::Bf16;
+                    }
+                }
+            }
+            let mut pins = Pins::default().kept(kv_form);
+            if y_bf16 {
+                pins = pins.site(Site::Attention, BF16_FORM).outputs(BF16_FORM);
+            }
+            let dev = Device::guess(&settings)
+                .on(plat.clone())
+                .with_compute(Compute::Bf16)
+                .pinned(pins);
+            let plan = lower(&gk, 0, &[(Context, kctx), (Rows, krows as u64)], &dev).unwrap();
+            let hit = plan
+                .steps
+                .iter()
+                .find(|s| s.rule == rule)
+                .unwrap_or_else(|| panic!("expected {rule} ({want_entry})"));
+            assert_eq!(&*hit.kernel.entry(), want_entry);
+            let want_q: &'static dyn Load = if x_bf16 { BF16_FORM } else { F32_FORM };
+            let want_y: &'static dyn Load = if y_bf16 { BF16_FORM } else { F32_FORM };
+            assert!(hit.kernel.accepts(0, want_q));
+            assert!(hit.kernel.emits(want_y));
+            let mut store = Store::default();
+            let mut runner = open(plan, &settings).unwrap();
+            for chunk in 0..2u32 {
+                let pos: Vec<u32> = (0..krows as u32)
+                    .map(|i| chunk * krows as u32 + i)
+                    .collect();
+                let q_in = if x_bf16 {
+                    fill_bf16(vec![krows, 24, 256], &mut rng)
+                } else {
+                    fill_f32(vec![krows, 24, 256], &mut rng)
+                };
+                let q_ref = Tensor::f32(vec![krows, 24, 256], q_in.view().to_f32().unwrap());
+                let k_in = fill_f32(vec![krows, 8, 256], &mut rng);
+                let v_in = fill_f32(vec![krows, 8, 256], &mut rng);
+                let sl_in = Tensor::u32(vec![krows], vec![0u32; krows]);
+                let po_in = Tensor::u32(vec![krows], pos);
+                let si_in = sunk.then(|| fill_f32(vec![krows, 24], &mut rng));
+                let mut ref_in = vec![
+                    q_ref,
+                    Tensor::from_bytes(k_in.shape.clone(), k_in.dtype(), k_in.bytes()),
+                    Tensor::from_bytes(v_in.shape.clone(), v_in.dtype(), v_in.bytes()),
+                    Tensor::from_bytes(sl_in.shape.clone(), sl_in.dtype(), sl_in.bytes()),
+                    Tensor::from_bytes(po_in.shape.clone(), po_in.dtype(), po_in.bytes()),
+                ];
+                let mut gpu_in = vec![q_in, k_in, v_in, sl_in, po_in];
+                if let Some(si) = si_in {
+                    ref_in.push(Tensor::from_bytes(si.shape.clone(), si.dtype(), si.bytes()));
+                    gpu_in.push(si);
+                }
+                let want = run_kept(&gk_ref, &[], &mut store, 0, &ref_in).unwrap();
+                let views: Vec<_> = gpu_in.iter().map(Tensor::view).collect();
+                let got = runner.run(&views).unwrap().remove(0);
+                let got_f32 = got.view().to_f32().unwrap();
+                let want_f32 = want[0].view().to_f32().unwrap();
+                assert!(
+                    got_f32.iter().all(|v| v.is_finite()),
+                    "{want_entry} {mask:?} sunk={sunk} chunk={chunk}: non-finite"
+                );
+                let cos = cosine_f32(&got_f32, &want_f32);
+                let diff = max_abs_diff(&got_f32, &want_f32);
+                assert!(
+                    cos >= min_cos && diff < max_diff,
+                    "{want_entry} {mask:?} sunk={sunk} chunk={chunk}: cos={cos:.6} diff={diff:.3e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cuda_sunk_bf16() {
+    run_cuda_io(
+        false,
+        BF16_FORM,
+        "flash_sunk_cuda",
+        "cuda_flash_sunk_256_bf16",
+        0.999,
+        2e-2,
+    );
+}
+
+#[test]
+fn cuda_sunk_fallback() {
+    run_cuda_io(
+        true,
+        FP8_FORM,
+        "flash_sunk_cuda_fallback",
+        "cuda_flash_sunk_256_fp8_bf16",
+        0.995,
+        8e-2,
+    );
 }
 
 #[test]
