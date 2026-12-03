@@ -1,4 +1,6 @@
-use crate::pressure::{Level, Memory, Process, Snapshot, darwin_level, psi_level, psi_stall};
+use crate::pressure::{
+    Fragmentation, Level, Memory, Process, Snapshot, buddy_frag, darwin_level, psi_level, psi_stall,
+};
 
 #[test]
 fn reads_psi() {
@@ -28,6 +30,12 @@ fn warns_per_problem() {
         memory: Memory {
             level: Some(Level::High),
             stall: Some([20.0, 12.0]),
+            fragmentation: Some(Fragmentation {
+                level: Level::Critical,
+                unusable: 1.0,
+                block_bytes: 512 << 20,
+                largest_bytes: 64 << 20,
+            }),
             ..Memory::default()
         },
         others: Some(vec![
@@ -45,8 +53,31 @@ fn warns_per_problem() {
         snapshot.warnings(),
         [
             "warning: memory pressure is high (PSI some 20%, full 12%); load may be slow",
+            "warning: memory fragmentation is critical (100% below 512 MiB, largest block 64 MiB); \
+             drop caches and compact memory or reboot",
             "warning: 2 other processes are using this GPU (pids 1234 python, 5678); \
              load and first compile may be slow",
         ]
     );
+}
+
+#[test]
+fn reads_buddyinfo() {
+    let healthy = "Node 0, zone DMA 10 12 11 11 10 6 9 8 3 3 2 2 0 0\n\
+                   Node 0, zone Normal 513 186 83 29 23 11 8 3 2 1 0 2 3 232\n";
+    let frag = buddy_frag(healthy, 64 << 10, 512 << 20, Some(124 << 30)).unwrap();
+    assert_eq!(frag.level, Level::Normal);
+    assert_eq!(frag.largest_bytes, 512 << 20);
+
+    let aged =
+        "Node 0, zone Normal 22389 16186 15321 11771 9915 7135 5481 3571 1288 202 10 0 0 0\n";
+    let frag = buddy_frag(aged, 64 << 10, 512 << 20, Some(124 << 30)).unwrap();
+    assert_eq!(frag.level, Level::Critical);
+    assert_eq!(frag.largest_bytes, 64 << 20);
+    assert_eq!(buddy_frag(aged, 64 << 10, 512 << 20, Some(400 << 30)), None);
+
+    let four_k = "Node 0, zone Normal 4096 2048 1024 512 256 128 64 32 16 4 0\n";
+    let frag = buddy_frag(four_k, 4 << 10, 2 << 20, None).unwrap();
+    assert_eq!(frag.level, Level::High);
+    assert_eq!(frag.block_bytes, 2 << 20);
 }

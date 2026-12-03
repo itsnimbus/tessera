@@ -299,7 +299,7 @@ pub fn host_available() -> u64 {
 
 /// One `/proc/meminfo` field in bytes, or zero when unknown.
 #[cfg(not(target_os = "macos"))]
-fn meminfo(field: &str) -> u64 {
+pub(crate) fn meminfo(field: &str) -> u64 {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let line = info.lines().find_map(|l| l.strip_prefix(field));
     let kib = line.and_then(|l| l.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
