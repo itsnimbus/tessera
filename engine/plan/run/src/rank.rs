@@ -25,12 +25,29 @@ pub struct AddNorm {
     pub eps: f32,
     pub wire: DType,
     pub w_bf16: bool,
+    pub io_bf16: bool,
+}
+
+/// Parameters for a reduce-scatter or contiguous row gather.
+#[derive(Clone, Copy, Debug)]
+pub struct SliceOp {
+    pub from: u64,
+    pub to: u64,
+    pub start: usize,
+    pub len: usize,
+    pub total: usize,
+    pub wire: DType,
+    pub bf16: bool,
 }
 
 /// A sum or gather across ranks between two device addresses.
 pub trait Sum {
     /// Queues `len` floats as `wire` parts. Zero starts the grid.
     fn sum(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>;
+    /// Queues `len` BF16 values as `wire` parts.
+    fn sum_bf16(&mut self, _from: u64, _to: u64, _len: usize, _wire: DType) -> Result<bool, Error> {
+        Ok(false)
+    }
     /// Queues a fused all-reduce, residual add, and RMS norm.
     fn sum_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
         Ok(false)
@@ -54,28 +71,23 @@ pub trait Sum {
     ) -> Result<bool, Error> {
         Ok(false)
     }
-    /// Queues a reduce-scatter writing `len` floats at `start`.
-    fn reduce_scatter(
+    /// Queues a gather of `part` BF16 values over `rows` rows.
+    fn gather_bf16(
         &mut self,
         _from: u64,
         _to: u64,
-        _start: usize,
-        _len: usize,
+        _part: usize,
         _total: usize,
-        _wire: DType,
+        _rows: usize,
     ) -> Result<bool, Error> {
         Ok(false)
     }
-    /// Queues a contiguous row gather landing at `start`.
-    fn gather_rows(
-        &mut self,
-        _from: u64,
-        _to: u64,
-        _start: usize,
-        _part: usize,
-        _total: usize,
-        _wire: DType,
-    ) -> Result<bool, Error> {
+    /// Queues a reduce-scatter writing `op.len` values at `op.start`.
+    fn reduce_scatter(&mut self, _op: SliceOp) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Queues a contiguous row gather landing at `op.start`.
+    fn gather_rows(&mut self, _op: SliceOp) -> Result<bool, Error> {
         Ok(false)
     }
     /// Whether launches capture into a device graph.
@@ -180,33 +192,44 @@ fn carried(plan: &Plan, grid: Option<&dyn Sum>) -> Result<(), Error> {
 pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result<bool, Error> {
     let (src, dst) = (step.reads[0], step.write);
     match step.kernel.name() {
-        AllReduce::NAME => {
-            if src.form.name() != "f32" || dst.form.name() != "f32" {
-                return Ok(false);
+        AllReduce::NAME => match (src.form.name(), dst.form.name()) {
+            ("f32", "f32") => {
+                grid.sum(from, to, dst.len, wire(step))?;
+                Ok(true)
             }
-            grid.sum(from, to, dst.len, wire(step))?;
-            Ok(true)
-        }
+            ("bf16", "bf16") => grid.sum_bf16(from, to, dst.len, wire(step)),
+            _ => Ok(false),
+        },
         AllGather::NAME => {
-            if src.form.name() != "f32" || dst.form.name() != "f32" {
-                return Ok(false);
-            }
             let rows = step.kernel.sizes()[0];
-            grid.gather(from, to, src.len, dst.len, rows)
-        }
-        ReduceScatter::NAME => {
-            if src.form.name() != "f32" || dst.form.name() != "f32" {
-                return Ok(false);
+            match (src.form.name(), dst.form.name()) {
+                ("f32", "f32") => grid.gather(from, to, src.len, dst.len, rows),
+                ("bf16", "bf16") => grid.gather_bf16(from, to, src.len, dst.len, rows),
+                _ => Ok(false),
             }
+        }
+        ReduceScatter::NAME | GatherRows::NAME => {
+            let bf16 = match (src.form.name(), dst.form.name()) {
+                ("f32", "f32") => false,
+                ("bf16", "bf16") => true,
+                _ => return Ok(false),
+            };
             let sizes = step.kernel.sizes();
-            grid.reduce_scatter(from, to, sizes[0], dst.len, sizes[1], wire(step))
-        }
-        GatherRows::NAME => {
-            if src.form.name() != "f32" || dst.form.name() != "f32" {
-                return Ok(false);
+            let is_rs = step.kernel.name() == ReduceScatter::NAME;
+            let op = SliceOp {
+                from,
+                to,
+                start: sizes[0],
+                len: if is_rs { dst.len } else { src.len },
+                total: if is_rs { sizes[1] } else { dst.len },
+                wire: wire(step),
+                bf16,
+            };
+            if is_rs {
+                grid.reduce_scatter(op)
+            } else {
+                grid.gather_rows(op)
             }
-            let start = step.kernel.sizes()[0];
-            grid.gather_rows(from, to, start, src.len, dst.len, wire(step))
         }
         _ => Ok(false),
     }
@@ -450,6 +473,7 @@ impl<T: Transport> Rank<T> {
     ) -> Result<(), Error> {
         let start = Instant::now();
         let part = self.runner.run().read(step.reads[0])?;
+        let dtype = part.dtype();
         let mut at = self.lap(&format!("{tag}: read"), start);
         if self.base().profile.is_some() {
             self.transport.exchange(&[])?;
@@ -457,15 +481,32 @@ impl<T: Transport> Rank<T> {
         }
         let parts = self.transport.exchange(part.bytes())?;
         at = self.lap(&format!("{tag}: transfer"), at);
-        let floats = |p: &Vec<u8>| Tensor::from_bytes(vec![p.len() / 4], DType::F32, p);
-        let parts: Vec<Tensor> = parts.iter().map(floats).collect();
+        let elem = dtype.bytes();
+        let parts: Vec<Vec<f32>> = parts
+            .iter()
+            .map(|p| {
+                Tensor::from_bytes(vec![p.len() / elem], dtype, p)
+                    .view()
+                    .to_f32()
+                    .expect("floats")
+            })
+            .collect();
         let wire = wire(step);
-        let iter = parts.iter().map(|p| p.floats().expect("floats"));
+        let iter = parts.iter().map(Vec::as_slice);
         let sum = match slice {
             Some(range) => summed_slice(iter, range, |x| wire.round(x)),
             None => summed(iter, |x| wire.round(x)),
         };
-        let sum = Tensor::f32(vec![step.write.len], sum);
+        let sum = match step.write.form.name() {
+            "bf16" => {
+                let raw: Vec<u8> = sum
+                    .into_iter()
+                    .flat_map(|x| tessera_graph::Bf16::from(x).0.to_le_bytes())
+                    .collect();
+                Tensor::from_bytes(vec![step.write.len], DType::Bf16, &raw)
+            }
+            _ => Tensor::f32(vec![step.write.len], sum),
+        };
         self.runner.run_mut().write(step.write, sum.view())?;
         self.lap(&format!("{tag}: sum"), at);
         self.lap(tag, start);

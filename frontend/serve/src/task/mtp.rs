@@ -44,7 +44,7 @@ fn draft_recipe(
     share_kept: bool,
 ) -> tessera_engine::Recipe {
     let mut recipe = o.lower.clone().unwrap_or_default();
-    recipe.pins = super::generate::draft_kv_pin(o, pins);
+    recipe.pins = super::generate::draft_kv_pin(o, pins, false);
     if share_kept && let Some(tokens) = o.kv_cache_tokens {
         recipe.share_kept(tokens);
     }

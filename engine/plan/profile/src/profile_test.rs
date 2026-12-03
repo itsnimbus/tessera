@@ -45,6 +45,7 @@ fn rates_round_trip() {
             start,
             total: 1024,
             wire: tessera_lower::DType::Bf16,
+            bf16: false,
         };
         key(tessera_lower::KernelRef::new(k), 1024, 512)
     };
@@ -53,6 +54,7 @@ fn rates_round_trip() {
             len: 1024,
             start,
             wire: tessera_lower::DType::Bf16,
+            bf16: false,
         };
         key(tessera_lower::KernelRef::new(k), 512, 1024)
     };

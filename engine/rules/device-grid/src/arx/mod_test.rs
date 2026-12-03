@@ -21,7 +21,18 @@ fn arx_kernel_flattens() {
             && text.contains("copy_self_rows")
             && text.contains("ranges_disjoint")
             && text.contains("tessera_arx_one_norm_fp8")
+            && text.contains("tessera_arx_one_bf16io_fp8")
+            && text.contains("tessera_arx_one_norm_bf16io_fp8")
+            && text.contains("tessera_arx_two_bf16io_fp8")
+            && text.contains("tessera_arx_allgather_bf16io")
             && text.contains("ARX_GR_DEF(tessera_arx_rs_fp8")
+            && text.contains("ARX_GR_DEF(tessera_arx_rs_bf16io_fp8")
+            && text.contains("ARX_GR_DEF(tessera_arx_gr_bf16io_fp8")
+            && text.contains("ARX_GR_DEF(tessera_arx_gr1_bf16io_fp8")
+            && text.contains("scatter_round")
+            && text.contains("SEND_BYTES = 64ull << 20")
+            && text.contains("PIECES = 16")
+            && text.contains("direct_dst")
     );
     for wire in [DType::F32, DType::Bf16, DType::Fp8] {
         let align = pipe_align(wire);

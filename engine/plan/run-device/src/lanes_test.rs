@@ -61,6 +61,7 @@ fn collectives_serialize() {
         kernel: KernelRef::new(AllReduce {
             len: 4,
             wire: DType::F32,
+            bf16: false,
         }),
         ..dummy(lane, vec![r], w)
     };

@@ -156,11 +156,15 @@ fn config_and_names() {
         b"lm_head.weight:0:64:64"
     );
 
-    let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
+    let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"layer_types":["sliding_attention","sliding_attention"],"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
     let cfg4 = read_cfg(json4, &target);
     assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8);
+    assert!(cfg4.causal);
+    assert_eq!(cfg4.quant, DraftQuant::Bf16);
     assert_eq!(cfg4.tap_layers(), vec![2, 6]);
     assert_eq!(cfg4.sliding_window, Some(32768));
+    let json4_full = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"layer_types":["full_attention","full_attention"],"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"tie_word_embeddings":false,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
+    assert!(!read_cfg(json4_full, &target).causal);
     let mut d4 = draft_slices(2);
     d4.push(sl("markov_head.markov_w1.weight", &[256, 32]));
     d4.push(sl("markov_head.markov_w2.weight", &[256, 32]));
@@ -186,6 +190,21 @@ fn config_and_names() {
     let claims4 = names::resolve(&g4, &ov4.slices(), &[&rules4]).unwrap();
     assert_eq!(claims4.len(), g4.weights.len());
     assert_eq!(claims4[0].name, "tok_embeddings.weight");
+    let pins4_def = draft_pins(&g4, &ov4, cfg4.stack.layers, &[&rules4], cfg4.quant).unwrap();
+    for w in &g4.weights {
+        assert_ne!(
+            pins4_def.form(&w.path).name(),
+            "int4_g32",
+            "dspark default must not repack {}",
+            PathSeg::dotted(&w.path)
+        );
+        assert_ne!(
+            pins4_def.form(&w.path).name(),
+            "mxfp8",
+            "dspark default must not repack {}",
+            PathSeg::dotted(&w.path)
+        );
+    }
     let pins4 = draft_pins(&g4, &ov4, cfg4.stack.layers, &[&rules4], DraftQuant::MxFp8).unwrap();
     for dot in [
         "markov_head.markov_w1",
@@ -254,6 +273,7 @@ fn mxfp8_quant() {
     };
     let json = r#"{"block_size":8,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"block_size":8,"conv_group_size":64,"conv_kernel_size":2,"mask_token_id":0,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}"#;
     let cfg = read_cfg(json, &target);
+    assert_eq!(cfg.quant, DraftQuant::MxFp8);
     let (draft, tgt) = mxfp8_slices();
     let g = stepper::<Norm>(&cfg);
     let extra = extra_rules(&cfg, &draft);

@@ -526,13 +526,8 @@ fn mla64_wins() {
 fn kernel_flattens() {
     let flat = super::mla_source();
     for entry in [
-        "GQA_DEF(tessera_gqa_attend_fp8,",
-        "GQA_DEF(tessera_gqa_attend_bf16,",
-        "GQA_DEF(tessera_gqa_attend_f32,",
         "MLA_DEF(tessera_mla_attend_int4,",
-        "const T* k_host, const T* v_host",
         "kv_row_tier(",
-        "void REDUCE_FORM(GQA_REDUCE_NAME)(",
         "void REDUCE_FORM(MLA_REDUCE_NAME)(",
         "tessera_mla_attend_fp8_v512(",
         "tessera_indexer_fp8",
@@ -542,6 +537,17 @@ fn kernel_flattens() {
         "tessera_indexer_f32",
     ] {
         assert!(flat.contains(entry), "missing {entry}");
+    }
+    let flat_gqa = super::gqa_source();
+    for entry in [
+        "GQA_DEF(tessera_gqa_attend_fp8,",
+        "GQA_DEF(tessera_gqa_attend_bf16,",
+        "GQA_DEF(tessera_gqa_attend_f32,",
+        "const T* k_host, const T* v_host",
+        "kv_row_tier(",
+        "void GQA_REDUCE_FORM(GQA_REDUCE_NAME)(",
+    ] {
+        assert!(flat_gqa.contains(entry), "missing {entry}");
     }
     let flat64 = super::mla64_source();
     for entry in [
@@ -568,14 +574,15 @@ fn attend_bf16_io_defines() {
         let tree = ring_tree(&g, &dev, 1);
         let check = if mla { check_mla } else { check_gqa };
         let drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
-        assert_eq!(drafts.len(), 2);
-        let cuda = |i: usize| match drafts[i].kernel.source() {
+        let way0: Vec<_> = drafts.iter().filter(|d| d.choice == 0).collect();
+        assert_eq!(way0.len(), 2);
+        let cuda = |i: usize| match way0[i].kernel.source() {
             Source::Fixed { text, .. } => text[tessera_lower::Backend::Cuda],
             Source::Made(_) => panic!("expected fixed source"),
         };
         let (cuda_a, cuda_r) = (cuda(0), cuda(1));
-        assert!(drafts[0].kernel.accepts(0, BF16_FORM));
-        assert!(drafts[0].kernel.accepts(5, BF16_FORM));
+        assert!(way0[0].kernel.accepts(0, BF16_FORM));
+        assert!(way0[0].kernel.accepts(5, BF16_FORM));
         assert!(cuda_a.contains("#define X_BF16 1"));
         assert!(!cuda_a.contains("#define Y_BF16 1"));
         assert!(cuda_r.contains("#define Y_BF16 1"));
@@ -621,4 +628,98 @@ fn reducer_override_storage() {
         std::fs::remove_file(files.path(f32_key)).unwrap();
     }
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn gqa_split_selection() {
+    let pick_for = |dev: &Device, kv_heads: u64, ctx: u64, rows: u64| -> usize {
+        let mut g = ring_graph(16, kv_heads, GQA_WIDTH as u64, false);
+        for n in &mut g.nodes {
+            if let Op::Attend(a) = &mut n.op {
+                a.mask = Mask::Back(ctx.saturating_sub(1));
+            }
+        }
+        let mut tree = Tree::upto(
+            &g,
+            0,
+            Wants::ALL,
+            &[(Rows, rows), (Seqs, 4), (Context, ctx)],
+            &[],
+            &dev.pins,
+            dev.kept,
+            &dev.division(),
+            0,
+        )
+        .unwrap();
+        tree.knobs = dev.knobs.clone();
+        tree.chip.clone_from(&dev.platform.arch);
+        let drafts = check_gqa(&tree, tree.outputs[0].0).unwrap().unwrap();
+        let mut by_way: std::collections::BTreeMap<usize, Vec<&Draft>> =
+            std::collections::BTreeMap::new();
+        for d in &drafts {
+            by_way.entry(d.choice).or_default().push(d);
+        }
+        by_way
+            .into_values()
+            .map(|way| {
+                let splits = *way[0].kernel.sizes().last().unwrap();
+                let secs: f64 = way.iter().map(|d| dev.seconds(&*d.kernel, d.len)).sum();
+                (splits, secs)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0
+    };
+    let pick_best = |dev: &Device, ctx: u64, rows: u64| pick_for(dev, 4, ctx, rows);
+    let gb10 = Device::default()
+        .pinned(Pins::default().kept(FP8_FORM).outputs(BF16_FORM))
+        .on(tessera_lower::Platform {
+            name: "NVIDIA GB10".into(),
+            backend: "cuda".into(),
+            arch: "sm_121a".into(),
+            units: 48,
+            bandwidth: 273e9,
+            limits: tessera_lower::Limits::assumed(),
+            ..Default::default()
+        });
+    assert_eq!(AttendKind::Gqa.smem(), 13_184);
+    assert_eq!(pick_best(&gb10, 64, 1), 1);
+    assert_eq!(pick_best(&gb10, 1024, 1), 12);
+    assert_eq!(pick_best(&gb10, 4096, 1), 24);
+    assert_eq!(pick_best(&gb10, 16384, 1), 24);
+    assert_eq!(pick_best(&gb10, 65536, 1), 24);
+    assert_eq!(pick_best(&gb10, 64, 4), 1);
+    assert_eq!(pick_best(&gb10, 1024, 4), 12);
+    assert_eq!(pick_best(&gb10, 4096, 4), 24);
+    assert_eq!(pick_best(&gb10, 16384, 4), 24);
+    assert_eq!(pick_best(&gb10, 65536, 4), 24);
+
+    // Ergo TP=4 sliding window splits across GB10 SMs at C=4.
+    let pick_ergo = |ctx: u64, rows: u64| pick_for(&gb10, 2, ctx, rows);
+    assert_eq!(pick_ergo(64, 1), 1);
+    assert_eq!(pick_ergo(512, 1), 24);
+    assert_eq!(pick_ergo(2048, 1), 24);
+    assert_eq!(pick_ergo(64, 4), 1);
+    assert_eq!(pick_ergo(512, 4), 12);
+    assert_eq!(pick_ergo(2048, 4), 12);
+    assert_eq!(pick_ergo(8192, 4), 24);
+    let sm120 = Device::default()
+        .pinned(Pins::default().kept(FP8_FORM).outputs(BF16_FORM))
+        .on(tessera_lower::Platform {
+            name: "NVIDIA GeForce RTX 5090".into(),
+            backend: "cuda".into(),
+            arch: "sm_120".into(),
+            units: 170,
+            bandwidth: 1792e9,
+            limits: tessera_lower::Limits::assumed(),
+            ..Default::default()
+        });
+    assert_eq!(pick_best(&sm120, 64, 1), 1);
+    assert_eq!(pick_best(&sm120, 4096, 1), 32);
+    assert_eq!(pick_best(&sm120, 65536, 1), 32);
+
+    // Explicit splits knob overrides multi-way choices cleanly.
+    let mut forced = gb10.clone();
+    forced.knobs.parse("fast_gqa_attend:splits=8").unwrap();
+    assert_eq!(pick_best(&forced, 4096, 1), 8);
 }

@@ -383,7 +383,19 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads());
     let (x_elem, y_elem) = (if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 });
     let passes = if k.x_bf16 { 1 } else { 2 };
-    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
+    let x_bytes = (x_elem * k.m * k.k) as f64;
+    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, x_bytes];
+    let extra = match k.kind {
+        MmKind::Mxfp8Tall
+        | MmKind::Mxfp8TallSplit
+        | MmKind::Mxfp8TallDbuf
+        | MmKind::Mxfp8TallDbufSplit
+        | MmKind::Bf16Tall
+        | MmKind::Bf16TallSplit => k.n.div_ceil(64).saturating_sub(1).min(2),
+        MmKind::Bf16Wide | MmKind::Bf16Big => k.n.div_ceil(128).saturating_sub(1).min(2),
+        _ => 0,
+    };
+    reads.extend((0..extra).map(|_| x_bytes));
     push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
     let out_mult = if k.kind.is_fused_split() { 1 } else { k.ks };
     let mut load = Load {
@@ -412,12 +424,15 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit => {
             mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n, k.x_bf16);
         }
-        Mxfp8Tall | Mxfp8TallSplit => {
+        Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit => {
+            let dbuf = matches!(k.kind, Mxfp8TallDbuf | Mxfp8TallDbufSplit);
+            let (fl, e4) = if dbuf { (0.0, 128.0) } else { (128.0, 256.0) };
             (t.held, t.bf16_flops, t.loads, t.width, t.float, t.e4m3) =
-                (80.0, 8192.0, 20.25, 16.0, 128.0, 256.0);
-        }
-        Mxfp8TallDbuf | Mxfp8TallDbufSplit => {
-            (t.held, t.bf16_flops, t.loads, t.width, t.e4m3) = (80.0, 8192.0, 20.25, 16.0, 128.0);
+                (80.0, 8192.0, 20.25, 16.0, fl, e4);
+            if k.m > 64 {
+                let extra = k.n.div_ceil(64).saturating_sub(1).min(63);
+                load.reads.extend(std::iter::repeat_n(x_bytes, extra));
+            }
         }
         Int4 | Int4Split => set(t, 1024, 9.0),
         Int4Wide | Int4WideSplit => set(t, 2048, 9.0),

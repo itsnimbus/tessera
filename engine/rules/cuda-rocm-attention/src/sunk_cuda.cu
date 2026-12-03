@@ -184,8 +184,9 @@ TESSERA_FN float cs_sink_inv(
 template <u32 D, bool USE_FP8>
 struct CsSmem {
     static constexpr u32 BK = CS_BK_V<D, USE_FP8>;
-    static constexpr bool FAST_STAGE = USE_FP8 && (D >= 256u);
-    static constexpr u32 Q_SK = USE_FP8 ? ((D >= 256u) ? 0u : (D / 32u)) : ((D >= 256u) ? 12u : 0u);
+    static constexpr bool FAST_STAGE = USE_FP8;
+    static constexpr u32 Q_SK = USE_FP8 ? ((D >= 256u || CS_HAVE_FP8_256) ? 0u : (D / 32u))
+                                        : ((D >= 256u) ? 12u : 0u);
     static constexpr u32 Q_RK = (USE_FP8 ? (D / 32u) : (D / 16u)) - Q_SK;
     alignas(16) typename CsKvElem<USE_FP8>::type s_k[BK][D], s_v[BK][D];
     alignas(16) u16 kr[CS_BQ + BK][CS_RD];
@@ -248,7 +249,7 @@ TESSERA_FN void cs_stage_kv(
     u32 kt = (k0 < kv_end) ? min(kv_end - k0, BK) : 0u;
     u32 vec_id = tid & (VECS - 1u), kc = vec_id * ELEMS, base_kr = tid / VECS;
     u32 leader = (tid & 31u) & ~(VECS - 1u);
-    if constexpr (USE_FP8 && (D >= 256u)) {
+    if constexpr (CsSmem<D, USE_FP8>::FAST_STAGE) {
         if (use_fast_row0) {
             u64 stride = u64(ROWS_STEP) * kv_heads * u64(D);
             const u8* ptr = buf + (u64(fast_row0 + base_kr) * kv_heads + hkv) * u64(D) + kc;
@@ -855,6 +856,9 @@ CS_SUNK_ENTRY(cuda_flash_sunk_64_fp8, 64u, 2u, CS_FP8_MIN_BLOCKS)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_f32, 128u, 0u, 2)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_bf16, 128u, 1u, 2)
 CS_SUNK_ENTRY(cuda_flash_sunk_128_fp8, 128u, 2u, CS_FP8_MIN_BLOCKS)
+CS_SUNK_ENTRY_IO(cuda_flash_sunk_128_fp8_xbf16, 128u, 2u, CS_FP8_MIN_BLOCKS, true, u16, float)
+CS_SUNK_ENTRY_IO(cuda_flash_sunk_128_fp8_ybf16, 128u, 2u, CS_FP8_MIN_BLOCKS, true, float, u16)
+CS_SUNK_ENTRY_IO(cuda_flash_sunk_128_fp8_xbf16_ybf16, 128u, 2u, CS_FP8_MIN_BLOCKS, true, u16, u16)
 CS_SUNK_ENTRY(cuda_flash_sunk_256_f32, 256u, 0u, 2)
 CS_SUNK_ENTRY(cuda_flash_sunk_256_bf16, 256u, 1u, 2)
 CS_SUNK_ENTRY(cuda_flash_sunk_256_fp8, 256u, 2u, 2)

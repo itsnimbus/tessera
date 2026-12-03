@@ -302,6 +302,7 @@ fn ranked_plan(scratch_bytes: usize) -> Plan {
                 KernelRef::new(AllReduce {
                     len: 4,
                     wire: DType::F32,
+                    bf16: false,
                 }),
                 "all_reduce",
                 vec![a],
@@ -312,13 +313,18 @@ fn ranked_plan(scratch_bytes: usize) -> Plan {
                 KernelRef::new(AllReduce {
                     len: 4,
                     wire: DType::F32,
+                    bf16: false,
                 }),
                 "all_reduce",
                 vec![b],
                 a,
             ),
             step(
-                KernelRef::new(AllGather { len: 8, rows: 1 }),
+                KernelRef::new(AllGather {
+                    len: 8,
+                    rows: 1,
+                    bf16: false,
+                }),
                 "all_gather",
                 vec![a],
                 c,

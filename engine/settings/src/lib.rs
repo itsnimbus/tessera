@@ -262,6 +262,10 @@ pub struct Settings {
     pub own_rows: usize,
     /// Optional sidecar vision checkpoint path override.
     pub vision_path: Option<PathBuf>,
+    /// File path for one-shot per-layer MoE routing count dump.
+    pub dump_route_counts: Option<PathBuf>,
+    /// Load-time per-layer expert permutation spec (`mod:<n>`, `bias:<n>`, or JSON path).
+    pub expert_perm: Option<String>,
 }
 
 impl Default for Settings {
@@ -296,6 +300,8 @@ impl Default for Settings {
             split_rows: 4096,
             own_rows: 64,
             vision_path: None,
+            dump_route_counts: None,
+            expert_perm: None,
         }
     }
 }

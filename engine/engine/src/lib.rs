@@ -329,10 +329,14 @@ impl Engine {
         }
         let mut device = Device::guess(settings).with(recipe);
         let sums = place.map(|_| recipe.sums.clone()).unwrap_or_default();
-        if let Some(place) = place {
-            graph = place.split(&graph, (&recipe.pins, &recipe.sums))?;
+        let uncoalesced = if let Some(place) = place {
+            let split_g = place.split(&graph, (&recipe.pins, &recipe.sums))?;
             device = place.device(device);
-        }
+            graph = tessera_graph::coalesce_moe_sums(&split_g);
+            Some(split_g)
+        } else {
+            None
+        };
         let mut plans = Cache::default();
         let most = |name| graph.dims.iter().find(|d| d.name == name);
         let slots = most(Seqs).map_or(1, |d| d.size.max() as usize);
@@ -372,18 +376,19 @@ impl Engine {
         let ring_slack = tessera_lower::sliding_ring_slack(&graph);
         let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
         let stateful = recurrent || ring_chunk > 0;
+        let own_src = uncoalesced.as_ref().unwrap_or(&graph);
         let (owned, used_attn) = match place {
             Some(_) if settings.own_rows > 0 => owned::stage_owned(
-                &graph,
+                own_src,
                 full,
                 (slots, context, settings.own_rows),
                 &device,
                 runner.as_mut(),
             )?,
-            Some(_) => (ranks::build_owned(&graph, settings.own_rows, false), false),
+            Some(_) => (ranks::build_owned(own_src, settings.own_rows, false), false),
             None => (None, false),
         };
-        let split = place.and_then(|_| ranks::build_split(&graph, full, settings.split_rows));
+        let split = place.and_then(|_| ranks::build_split(own_src, full, settings.split_rows));
         let split_owned = split
             .as_ref()
             .zip(owned.as_ref())

@@ -22,7 +22,7 @@ pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
 pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
-pub use rank::{AddNorm, Rank, RankRun, Sum, sum_wire};
+pub use rank::{AddNorm, Rank, RankRun, SliceOp, Sum, sum_wire};
 pub use run::{Base, Outcome, Reload, Run};
 pub use tessera_engine_comm::{Backed, HostPool};
 pub use tessera_gpukit::device::KernelAttrs;

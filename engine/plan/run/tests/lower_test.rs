@@ -916,6 +916,7 @@ fn comm_overlaps_compute() {
         KernelRef::new(AllReduce {
             len: 16,
             wire: DType::F32,
+            bf16: false,
         })
     };
     use Home::{Input, Temp};

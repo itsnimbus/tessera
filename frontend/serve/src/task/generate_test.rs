@@ -33,15 +33,44 @@ fn flags_pick_entries() {
     o.flag("--kv-dtype", "int4".into()).unwrap();
     assert_eq!(o.kv_dtype.as_deref(), Some("int4"));
     assert_eq!(
-        super::generate::draft_kv_pin(&o, Pins::default())
+        super::generate::draft_kv_pin(&o, Pins::default(), false)
             .kept
             .name(),
         "fp8"
     );
+    assert_eq!(
+        super::generate::draft_kv_pin(&o, Pins::default(), true)
+            .kept
+            .name(),
+        "bf16"
+    );
     o.flag("--kv-dtype", "fp8".into()).unwrap();
     assert_eq!(o.kv_dtype.as_deref(), Some("fp8"));
     assert_eq!(
-        super::generate::draft_kv_pin(&o, Pins::default())
+        super::generate::draft_kv_pin(&o, Pins::default(), false)
+            .kept
+            .name(),
+        "fp8"
+    );
+    assert_eq!(
+        super::draft::dflash_recipe(&o, Pins::default(), true)
+            .pins
+            .kept
+            .name(),
+        "bf16"
+    );
+    let mut o_dtype = Options::default();
+    o_dtype.flag("--dtype", "@kept=fp8".into()).unwrap();
+    assert_eq!(
+        super::draft::dflash_recipe(&o_dtype, Pins::default(), true)
+            .pins
+            .kept
+            .name(),
+        "bf16"
+    );
+    assert_eq!(
+        super::draft::dflash_recipe(&o_dtype, Pins::default(), false)
+            .pins
             .kept
             .name(),
         "fp8"

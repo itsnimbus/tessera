@@ -311,35 +311,45 @@ impl<'a> Cover<'a> {
         {
             let len = self.tree.elements(t);
             let src = n.args[0];
+            let bf16 = self.tree.node(src).form.name() == "bf16" && n.form.name() == "bf16";
             let (rule, draft, moved_bytes) = match stage {
                 Stage::AllReduce => {
                     let wire = self.tree.wire(t)?;
-                    let sum = AllReduce { len, wire };
+                    let sum = AllReduce { len, wire, bf16 };
                     let bytes = moved(&sum, len, self.tree.bytes(t));
                     (AllReduce::NAME, Draft::new(sum, [src], len), bytes)
                 }
                 Stage::AllGather => {
                     let rows = len / n.shape.last().copied().unwrap_or(1).max(1);
-                    let gather = AllGather { len, rows };
+                    let gather = AllGather { len, rows, bf16 };
                     let bytes = moved(&gather, len, self.tree.bytes(t));
                     (AllGather::NAME, Draft::new(gather, [src], len), bytes)
                 }
                 Stage::ReduceScatter => {
                     let wire = self.tree.wire(t)?;
                     let total = self.tree.elements(src);
-                    let whole_rows = self.tree.node(src).shape[0];
                     let width = n.shape[1..].iter().product::<usize>();
-                    let start = self.tree.parts.rows(whole_rows, self.tree.rank as usize).0 * width;
-                    let rs = ReduceScatter { start, total, wire };
+                    let r = self.tree.node(src).shape[0];
+                    let start = self.tree.parts.rows(r, self.tree.rank as usize).0 * width;
+                    let rs = ReduceScatter {
+                        start,
+                        total,
+                        wire,
+                        bf16,
+                    };
                     let bytes = moved(&rs, total, self.tree.bytes(src));
                     (ReduceScatter::NAME, Draft::new(rs, [src], len), bytes)
                 }
                 Stage::GatherRows => {
                     let wire = self.tree.wire(t)?;
-                    let whole_rows = n.shape[0];
                     let width = n.shape[1..].iter().product::<usize>();
-                    let start = self.tree.parts.rows(whole_rows, self.tree.rank as usize).0 * width;
-                    let gr = GatherRows { len, start, wire };
+                    let start = self.tree.parts.rows(n.shape[0], self.tree.rank as usize).0 * width;
+                    let gr = GatherRows {
+                        len,
+                        start,
+                        wire,
+                        bf16,
+                    };
                     let bytes = moved(&gr, len, self.tree.bytes(t));
                     (GatherRows::NAME, Draft::new(gr, [src], len), bytes)
                 }

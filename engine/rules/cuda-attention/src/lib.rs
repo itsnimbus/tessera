@@ -19,13 +19,14 @@ use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
-    Tree,
+    Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
 const COMMON: &str = include_str!("mla_common.cuh");
 const KERNEL: &str = concat!(include_str!("mla.cu"), "\n", include_str!("indexer.cu"));
 const KERNEL64: &str = include_str!("mla64.cu");
+const GQA_KERNEL: &str = include_str!("gqa.cu");
 const MLA_WIDTH: usize = 576;
 const MLA_LATENT: usize = 512;
 const MLA64_SMEM: usize = 79_120;
@@ -55,7 +56,7 @@ impl AttendKind {
         match self {
             Self::Mla => 47_104,
             Self::Mla64 => 0,
-            Self::Gqa => 18_432,
+            Self::Gqa => 13_184,
         }
     }
 
@@ -126,13 +127,18 @@ const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", COMMON)];
 
 tessera_device::device_module!(mla_source = Cuda("mla.cu", KERNEL, LOCAL));
 tessera_device::device_module!(mla64_source = Cuda("mla64.cu", KERNEL64, LOCAL));
+tessera_device::device_module!(gqa_source = Cuda("gqa.cu", GQA_KERNEL, LOCAL));
 
 fn attend_entry(
     entry: &'static str,
-    wide: bool,
+    kind: AttendKind,
     defs: impl IntoIterator<Item = (&'static str, usize)>,
 ) -> Source {
-    let base = if wide { mla64_source() } else { mla_source() };
+    let base = match kind {
+        AttendKind::Mla => mla_source(),
+        AttendKind::Mla64 => mla64_source(),
+        AttendKind::Gqa => gqa_source(),
+    };
     let text = tessera_device::cuda_prefixed(base, defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
@@ -148,22 +154,6 @@ fn io_match(bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if bf16 { "bf16" } else { "f32" }
 }
 
-fn split_count(kind: AttendKind, groups: usize, tune: tune::AttendTune<'_>) -> usize {
-    if let Some(n) = tune.splits() {
-        return n;
-    }
-    let cap = tune.split_cap();
-    if let Some(goal) = tune.split_goal() {
-        return goal.div_ceil(groups.max(1)).next_power_of_two().min(cap);
-    }
-    let ends: &[usize] = match kind {
-        AttendKind::Mla => &[8, 16, 64, 128],
-        AttendKind::Mla64 => &[1, 2, 4, 8, 16],
-        AttendKind::Gqa => &[16, 32, 64, 128],
-    };
-    (1usize << ends.iter().filter(|&&end| groups <= end).count()).min(cap)
-}
-
 fn attend_source(k: &SplitAttend) -> Source {
     let def = k.min_blocks.map(|v| {
         let name = match k.kind {
@@ -173,11 +163,7 @@ fn attend_source(k: &SplitAttend) -> Source {
         };
         (name, v as usize)
     });
-    attend_entry(
-        k.entry,
-        k.kind == AttendKind::Mla64,
-        io_defs(def, k.x_bf16, k.y_bf16, false),
-    )
+    attend_entry(k.entry, k.kind, io_defs(def, k.x_bf16, k.y_bf16, false))
 }
 
 /// Grouped-Q split-K MLA or GQA over KV.
@@ -274,28 +260,58 @@ fn attend_load(k: &SplitAttend, _: usize) -> Option<Load> {
     let (w, threads) = (k.kind.width(), k.threads());
     let r_groups = k.kind.row_groups(k.rows, k.heads, k.kv_heads, k.kv_form);
     let groups = r_groups * k.hgroups() * k.splits;
-    let seen = k.picks.min(k.keys.most()).max(1);
+    let seen = if k.kind == AttendKind::Gqa {
+        let span = k.window.0.saturating_add(k.window.1).saturating_add(1);
+        k.picks.min(k.keys.most()).min(span).max(1)
+    } else {
+        k.picks.min(k.keys.most()).max(1)
+    };
     let (q_elem, y_elem) = (if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 });
     let q_bytes = (q_elem * k.rows * k.heads * w) as f64;
     let kv_mul = match k.kind {
         AttendKind::Mla | AttendKind::Mla64 => k.hgroups(),
         AttendKind::Gqa => 2 * (k.heads / k.kv_heads).div_ceil(16),
     };
-    let kv_bytes = (kv_mul * k.kv_form.bytes(r_groups * seen * k.kv_heads * w)) as f64;
+    let kv_rows = if k.kind == AttendKind::Gqa {
+        k.rows
+    } else {
+        r_groups
+    };
+    let kv_bytes = (kv_mul * k.kv_form.bytes(kv_rows * seen * k.kv_heads * w)) as f64;
     let out_stride = if k.splits == 1 {
         k.out_width
     } else {
         k.splits * k.stride()
     };
     let out_bytes = (y_elem * k.rows * k.heads * out_stride) as f64;
+    let (trip, flight, group_bytes) = if k.kind == AttendKind::Gqa {
+        let mut ops = Ops {
+            fresh: 1.0,
+            bf16_flops: (4 * 16 * 16 * w) as f64 / threads as f64,
+            ..Ops::default()
+        };
+        if k.kv_form.name() == "fp8" {
+            ops.e4m3 = (2 * 16 * w / threads) as f64;
+        }
+        (ops, 16.0, k.kind.smem() as f64)
+    } else {
+        (Ops::default(), 1024.0, 0.0)
+    };
+    let tile_trips = seen.div_ceil(k.kind.tile_keys() * k.splits) as f64;
+    let trips = if k.kind == AttendKind::Gqa && k.rows > r_groups {
+        tile_trips * (k.rows as f64 / r_groups as f64)
+    } else {
+        tile_trips
+    };
     Some(Load {
         threads: groups * threads,
         group: threads,
-        trips: seen.div_ceil(k.kind.tile_keys() * k.splits) as f64,
+        trips,
+        trip,
         reads: vec![kv_bytes, q_bytes],
         written: out_bytes,
-        flight: 1024.0,
-        ..Load::default()
+        flight,
+        group_bytes,
     })
 }
 
@@ -403,7 +419,12 @@ fn reduce_source(r: &SplitReduce) -> Source {
     if r.y_bf16 {
         entry = tessera_lower::prefixed("bf16_", entry);
     }
-    attend_entry(entry, false, io_defs(defs, false, r.y_bf16, false))
+    let red_kind = if r.kind == AttendKind::Gqa {
+        AttendKind::Gqa
+    } else {
+        AttendKind::Mla
+    };
+    attend_entry(entry, red_kind, io_defs(defs, false, r.y_bf16, false))
 }
 
 fn red_accepts(_: &SplitReduce, _: usize, form: &dyn Stored) -> bool {
@@ -598,7 +619,8 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let entry = entry?;
     let eff = hgroups << usize::from(entry == MLA_I4_32_ENTRY);
     let r_groups = kind.row_groups(rows, heads, kv_heads, kv_form);
-    let splits = split_count(kind, r_groups * eff, tune);
+    let groups = r_groups * eff;
+    let default_splits = tune::split_count(kind, groups, tune);
     let min_blocks = tune.min_blocks().map(|v| v as u32);
     let reduce_min_blocks = tune.reduce_min_blocks().map(|v| v as u32);
     let red_threads = tune.reduce_threads();
@@ -611,57 +633,67 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let stage = (kind.is_mla() && a.picked)
         .then(|| StageHost::plan(tune, rows, keys, context, kept, picks, window, kv_form))
         .flatten();
-    let attend = SplitAttend {
-        kind,
-        rows,
-        heads,
-        kv_heads,
-        out_width,
-        keys,
-        context,
-        kept,
-        picks,
-        from_list: a.picked,
-        has_sinks: a.sinks,
-        scale: a.scale,
-        window,
-        splits,
-        min_blocks,
-        x_bf16,
-        y_bf16: splits == 1 && y_bf16,
-        kv_form,
-        entry,
-        stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),
-        q_split: q_split.map(|(_, ns, rs)| (ns, rs)),
-    };
-    let mut drafts = Vec::with_capacity(3);
-    let mut attend_reads: Vec<Read> = reads.into_iter().map(Read::Node).collect();
-    if let Some((st, len)) = stage {
-        drafts.push(Draft::new(
-            st,
-            [reads[1], reads[2], reads[3], reads[4]],
-            len,
-        ));
-        attend_reads.push(Read::Draft(0));
+    let split_ways =
+        if kind == AttendKind::Gqa && tune.splits().is_none() && tune.split_goal().is_none() {
+            let span = window.0.saturating_add(window.1).saturating_add(1);
+            let seen = picks.min(keys.most()).min(span).max(1);
+            tune::gqa_split_candidates(groups, seen, tune.split_cap(), &tree.chip, default_splits)
+        } else {
+            vec![default_splits]
+        };
+    let mut base_reads: Vec<Read> = reads.into_iter().map(Read::Node).collect();
+    if stage.is_some() {
+        base_reads.push(Read::Draft(0));
     }
-    split_q::push_read(&mut attend_reads, q_split.map(|(r, _, _)| r));
-    let (lists, at_idx) = (rows * heads, drafts.len());
-    if splits == 1 {
-        drafts.push(Draft::new(attend, attend_reads, lists * out_width));
-        return Some(Ok(drafts));
+    split_q::push_read(&mut base_reads, q_split.map(|(r, _, _)| r));
+    let lists = rows * heads;
+    let mut drafts = Vec::with_capacity(split_ways.len() * 2 + 1);
+    for (way, splits) in split_ways.into_iter().enumerate() {
+        let mut way_idx = 0usize;
+        if let Some((st, len)) = stage {
+            drafts.push(Draft::new(st, [reads[1], reads[2], reads[3], reads[4]], len).choice(way));
+            way_idx = 1;
+        }
+        let attend = SplitAttend {
+            kind,
+            rows,
+            heads,
+            kv_heads,
+            out_width,
+            keys,
+            context,
+            kept,
+            picks,
+            from_list: a.picked,
+            has_sinks: a.sinks,
+            scale: a.scale,
+            window,
+            splits,
+            min_blocks,
+            x_bf16,
+            y_bf16: splits == 1 && y_bf16,
+            kv_form,
+            entry,
+            stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),
+            q_split: q_split.map(|(_, ns, rs)| (ns, rs)),
+        };
+        if splits == 1 {
+            drafts.push(Draft::new(attend, base_reads.clone(), lists * out_width).choice(way));
+            continue;
+        }
+        let reduce = SplitReduce {
+            kind,
+            lists,
+            splits,
+            out_width,
+            threads: red_threads,
+            min_blocks: reduce_min_blocks,
+            y_bf16,
+        };
+        let p_len = lists * splits * attend.stride();
+        drafts.push(Draft::new(attend, base_reads.clone(), p_len).choice(way));
+        drafts.push(Draft::new(reduce, [Read::Draft(way_idx)], lists * out_width).choice(way));
     }
-    let reduce = SplitReduce {
-        kind,
-        lists,
-        splits,
-        out_width,
-        threads: red_threads,
-        min_blocks: reduce_min_blocks,
-        y_bf16,
-    };
-    let p_len = lists * splits * attend.stride();
-    drafts.push(Draft::new(attend, attend_reads, p_len));
-    drafts.push(Draft::new(reduce, [Read::Draft(at_idx)], lists * out_width));
     Some(Ok(drafts))
 }
 
@@ -714,7 +746,7 @@ fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Op
     order = Order::PerConfig,
     source = attend_entry(
         self.entry,
-        false,
+        AttendKind::Mla,
         io_defs(
             match self.qt {
                 true => self.qt_min_blocks.map(|v| ("IDX_QT_MIN_BLOCKS", v as usize)),

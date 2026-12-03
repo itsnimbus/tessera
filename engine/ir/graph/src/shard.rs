@@ -1,6 +1,11 @@
 //! Tensor parallel splits matmuls. Expert parallel splits sets.
 
+mod coalesce;
+#[cfg(test)]
+mod coalesce_test;
 mod ragged;
+
+use coalesce::coalesce_moe_sums as coalesce_pass;
 
 use crate::infer::{infer, keeps_zero, poly};
 use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
@@ -112,6 +117,11 @@ pub fn shard_mode(
     }
     verify(&out)?;
     Ok(Sharded { graph: out, whole })
+}
+
+/// Coalesces paired MoE `AllReduce` sums into one collective.
+pub fn coalesce_moe_sums(g: &Graph) -> Graph {
+    retype(&coalesce_pass(g)).unwrap_or_else(|_| g.clone())
 }
 
 /// Drops each split a failed op reads, until it types.
@@ -497,15 +507,36 @@ fn route(g: &Graph) -> Graph {
     if !changed {
         return out;
     }
-    let mixes: Vec<NodeId> = (0..g.nodes.len())
+    let mixes: Vec<(NodeId, NodeId, Option<NodeId>)> = (0..g.nodes.len())
         .map(|i| NodeId(i as u32))
-        .filter(|&id| {
-            matches!(g.node(id).op, Op::Mix(_))
-                && g.node(id).ty.placement != Placement::Partial
-                && down_matmul(g, g.node(id).args[0]).is_some()
+        .filter_map(|id| {
+            if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement == Placement::Partial
+            {
+                return None;
+            }
+            let (down, _, sum_at) = down_matmul(g, g.node(id).args[0])?;
+            Some((id, down, sum_at))
         })
         .collect();
-    for id in mixes.into_iter().rev() {
+    for &(id, down, sum_at) in &mixes {
+        let Some(stop) = sum_at else {
+            continue;
+        };
+        let down_ids = g.node(g.node(down).args[1]).args[1];
+        let mut cur = g.node(id).args[0];
+        while cur != stop {
+            let node = g.node(cur);
+            for &arg in &node.args[1..] {
+                if let Some(w) = gathered(g, arg, 2)
+                    && g.node(arg).args[1] == down_ids
+                {
+                    out.weights[w as usize].ty.placement = Placement::split(0);
+                }
+            }
+            cur = node.args[0];
+        }
+    }
+    for (id, _, _) in mixes.into_iter().rev() {
         let sum = Node {
             op: Op::Row(Row(vec![Stage::AllReduce])),
             args: vec![id],

@@ -281,6 +281,7 @@ fn ranked_kernel(buffers: Vec<usize>, k: FixedKernel) -> Plan {
     let ar = KernelRef::new(AllReduce {
         len: 16,
         wire: DType::F32,
+        bf16: false,
     });
     let s1 = step_of(
         ar,
@@ -907,6 +908,7 @@ fn profile_collects_override_marks() {
     let ar = KernelRef::new(AllReduce {
         len: 16,
         wire: DType::F32,
+        bf16: false,
     });
     let mut plan = make_plan(
         vec![64, 64],

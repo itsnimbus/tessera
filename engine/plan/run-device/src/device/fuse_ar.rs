@@ -138,9 +138,12 @@ pub(super) fn check_add_norm(
         return None;
     }
     let (src, ar_out) = (step.reads[0], step.write);
-    if src.form.name() != "f32" || ar_out.form.name() != "f32" {
-        return None;
-    }
+    let io_bf16 = match (src.form.name(), ar_out.form.name()) {
+        ("f32", "f32") => false,
+        ("bf16", "bf16") => true,
+        _ => return None,
+    };
+    let io_name = if io_bf16 { "bf16" } else { "f32" };
     let (resid, weight) = if need_resid {
         let r = if slot_same(next.reads[0], ar_out) && !slot_overlaps(next.reads[1], ar_out) {
             next.reads[1]
@@ -149,7 +152,7 @@ pub(super) fn check_add_norm(
         } else {
             return None;
         };
-        if r.form.name() != "f32" {
+        if r.form.name() != io_name {
             return None;
         }
         (Some(r), next.reads[2])
@@ -160,7 +163,7 @@ pub(super) fn check_add_norm(
     };
     let out = next.write;
     let save = save_sum.then(|| next.also[0]);
-    if out.form.name() != "f32" || save.is_some_and(|s| s.form.name() != "f32") {
+    if out.form.name() != io_name || save.is_some_and(|s| s.form.name() != io_name) {
         return None;
     }
     let w_bf16 = match weight.form.name() {
@@ -191,5 +194,6 @@ pub(super) fn check_add_norm(
         eps,
         wire: wire(step),
         w_bf16,
+        io_bf16,
     })
 }

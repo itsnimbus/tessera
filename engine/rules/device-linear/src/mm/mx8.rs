@@ -279,6 +279,10 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
         ..Load::default()
     };
     load.trip.fresh = 1.0;
+    if !k.r64 {
+        load.trip.held = 203.0;
+        load.trip.shared = 24.0;
+    }
     load.trip.loads = if k.r64 {
         if k512 { 10.25 } else { 3.0 }
     } else {

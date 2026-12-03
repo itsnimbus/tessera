@@ -525,3 +525,134 @@ fn host_widens_fitting_weights() {
     device.platform.host_memory = 31; // 16 bf16 values need 32 bytes.
     assert_eq!(form(&device), "trellis_k4");
 }
+
+#[test]
+fn bf16_collectives_dispatch() {
+    use tessera_graph::{Act, Node, NodeId, Numerics, Op, Placement, Row, Stage};
+    use tessera_lower::form::BF16_FORM;
+    use tessera_run::rank::grid_cross;
+    use tessera_run::{Error, SliceOp, Sum};
+
+    let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 16)]);
+    let (role, ty) = (Role::Logits, TensorType::new([Rows, Hidden], DType::F32));
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role,
+            ty: ty.clone(),
+        }],
+    );
+    let mut g = m.finish([(role, &x.act(Act::Silu))]);
+    let y_id = g.entries[0].outputs[0].node;
+    let mut ty_owned = ty.clone();
+    ty_owned.placement = Placement::Owned { axis: 0 };
+    let wire = Some(Numerics {
+        wire: Some(DType::Fp8),
+        ..Default::default()
+    });
+    let rs_id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Row(Row(vec![Stage::ReduceScatter])),
+        args: vec![y_id],
+        ty: ty_owned,
+        numerics: wire,
+    });
+    let gr_id = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Row(Row(vec![Stage::GatherRows])),
+        args: vec![rs_id],
+        ty,
+        numerics: wire,
+    });
+    g.entries[0].outputs[0].node = gr_id;
+
+    let pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
+    let dev = Device::guess(&host())
+        .pinned(pins)
+        .ranked(vec![0, 0])
+        .as_rank(0);
+    let plan = lower(&g, 0, &[], &dev).unwrap();
+
+    // Both collectives stay native bf16 with zero casts.
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|s| matches!(s.kernel.name(), "widen" | "narrow"))
+    );
+    let rs_step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "reduce_scatter")
+        .unwrap();
+    let gr_step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "gather_rows")
+        .unwrap();
+    assert_eq!(
+        (rs_step.reads[0].form.name(), rs_step.write.form.name()),
+        ("bf16", "bf16")
+    );
+    assert_eq!(
+        (gr_step.reads[0].form.name(), gr_step.write.form.name()),
+        ("bf16", "bf16")
+    );
+
+    #[derive(Default)]
+    struct Rec(usize, usize, usize, usize);
+    impl Sum for Rec {
+        fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), Error> {
+            Ok(())
+        }
+        fn sum_bf16(&mut self, _: u64, _: u64, _: usize, w: DType) -> Result<bool, Error> {
+            assert_eq!(w, DType::Fp8);
+            self.2 += 1;
+            Ok(true)
+        }
+        fn gather_bf16(
+            &mut self,
+            _: u64,
+            _: u64,
+            part: usize,
+            total: usize,
+            rows: usize,
+        ) -> Result<bool, Error> {
+            assert!(part * 2 == total && rows == 4);
+            self.3 += 1;
+            Ok(true)
+        }
+        fn reduce_scatter(&mut self, op: SliceOp) -> Result<bool, Error> {
+            assert!(op.bf16 && op.wire == DType::Fp8);
+            self.0 += 1;
+            Ok(true)
+        }
+        fn gather_rows(&mut self, op: SliceOp) -> Result<bool, Error> {
+            assert!(op.bf16 && op.wire == DType::Fp8);
+            self.1 += 1;
+            Ok(true)
+        }
+    }
+    let mut rec = Rec::default();
+    assert!(grid_cross(rs_step, 0x100, 0x200, &mut rec).unwrap());
+    assert!(grid_cross(gr_step, 0x200, 0x300, &mut rec).unwrap());
+
+    // Also verify BF16 all_reduce and all_gather dispatch.
+    let mut ar_step = rs_step.clone();
+    ar_step.kernel = tessera_lower::KernelRef::new(tessera_lower::kernels::AllReduce {
+        len: 32,
+        wire: DType::Fp8,
+        bf16: true,
+    });
+    assert!(grid_cross(&ar_step, 0x100, 0x200, &mut rec).unwrap());
+    let mut ag_step = gr_step.clone();
+    ag_step.kernel = tessera_lower::KernelRef::new(tessera_lower::kernels::AllGather {
+        len: 64,
+        rows: 4,
+        bf16: true,
+    });
+    ag_step.reads[0].len = 32;
+    ag_step.write.len = 64;
+    assert!(grid_cross(&ag_step, 0x200, 0x300, &mut rec).unwrap());
+    assert_eq!((rec.0, rec.1, rec.2, rec.3), (1, 1, 1, 1));
+}

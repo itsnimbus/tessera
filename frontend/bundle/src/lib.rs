@@ -21,6 +21,9 @@ mod names_test;
 #[cfg(test)]
 mod overrides_test;
 pub mod parts;
+pub(crate) mod permute;
+#[cfg(test)]
+mod permute_test;
 pub(crate) mod repack;
 #[cfg(test)]
 mod repack_test;

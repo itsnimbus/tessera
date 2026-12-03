@@ -224,7 +224,11 @@ pub(crate) fn drafts(
                     return Err(format!("all_reduce #{sums} has no sum wire dtype at site"));
                 };
                 sums += 1;
-                (Draft::new(AllReduce { len, wire }, read, len), sum.writes)
+                let bf16 = tree.node(at).form.name() == "bf16";
+                (
+                    Draft::new(AllReduce { len, wire, bf16 }, read, len),
+                    sum.writes,
+                )
             }
         };
         if let Some(o) = writes {

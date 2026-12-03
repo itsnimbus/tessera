@@ -16,10 +16,10 @@
 #endif
 #ifdef MM_MX_DBUF
 #ifndef MM_MX_R8_BLK
-#define MM_MX_R8_BLK 4
+#define MM_MX_R8_BLK 5
 #endif
 #ifndef MM_MX_R8_SK_BLK
-#define MM_MX_R8_SK_BLK 4
+#define MM_MX_R8_SK_BLK 5
 #endif
 #else
 #ifndef MM_MX_R8_BLK
@@ -145,19 +145,34 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 tok = r0 + (ti << 3) + g;
-        float v0[4] = {0.f, 0.f, 0.f, 0.f}, v1[4] = {0.f, 0.f, 0.f, 0.f};
+        float v0[4] = {0.f, 0.f, 0.f, 0.f}, v1[4] = {0.f, 0.f, 0.f, 0.f}, amax;
+#if defined(X_BF16)
+        uint2 h0 = {0u, 0u}, h1 = {0u, 0u};
+        if (tok < m) {
+            const uint2* xp = reinterpret_cast<const uint2*>(x + u64(tok) * k + k_col);
+            h0 = xp[0]; h1 = xp[4];
+        }
+        u32 mx0, mx1, mx;
+        asm("max.bf16x2 %0, %1, %2;" : "=r"(mx0) : "r"(h0.x & 0x7FFF7FFFu), "r"(h0.y & 0x7FFF7FFFu));
+        asm("max.bf16x2 %0, %1, %2;" : "=r"(mx1) : "r"(h1.x & 0x7FFF7FFFu), "r"(h1.y & 0x7FFF7FFFu));
+        asm("max.bf16x2 %0, %1, %2;" : "=r"(mx) : "r"(mx0), "r"(mx1));
+        amax = fmaxf(__uint_as_float(mx << 16u), __uint_as_float(mx & 0xFFFF0000u));
+        v0[0] = __uint_as_float(h0.x << 16u); v0[1] = __uint_as_float(h0.x & 0xFFFF0000u);
+        v0[2] = __uint_as_float(h0.y << 16u); v0[3] = __uint_as_float(h0.y & 0xFFFF0000u);
+        v1[0] = __uint_as_float(h1.x << 16u); v1[1] = __uint_as_float(h1.x & 0xFFFF0000u);
+        v1[2] = __uint_as_float(h1.y << 16u); v1[3] = __uint_as_float(h1.y & 0xFFFF0000u);
+#else
         if (tok < m) {
             const mma::x_t* xp = x + u64(tok) * k + k_col;
-            mma::load_x4(xp, v0);
-            mma::load_x4(xp + 16u, v1);
+            mma::load_x4(xp, v0); mma::load_x4(xp + 16u, v1);
         }
-        float amax = fmaxf(
+        amax = fmaxf(
             fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3]))),
             fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3]))));
+#endif
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u, 4));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u, 4));
-        float inv;
-        u32 sb = mma::mx_scale(amax, inv);
+        float inv; u32 sb = mma::mx_scale(amax, inv);
         u32 b[2] = {u32(mma::f2_e4m3x2(v0[0] * inv, v0[1] * inv)) |
                         (u32(mma::f2_e4m3x2(v0[2] * inv, v0[3] * inv)) << 16u),
                     u32(mma::f2_e4m3x2(v1[0] * inv, v1[1] * inv)) |

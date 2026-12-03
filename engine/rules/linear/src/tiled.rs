@@ -693,11 +693,19 @@ fn tiled_load(t: &Tiled, _: usize) -> Option<Load> {
     for other in &t.product.other_forms {
         reads.push(other.bytes(m * n) as f64);
     }
+    let mut trip = t.product.trip(t.variant(), || t.tree());
+    if t.parts > 0 && form.name() == "mxfp8" {
+        let w_per = (t.schedule.block.1 * bk / t.schedule.threads(t.lanes)) as f64;
+        trip.loads += w_per;
+        trip.shared += w_per;
+        trip.decode += 4.0 * w_per;
+        trip.held = trip.held.max(72.0);
+    }
     Some(Load {
         threads: gm * gn * t.schedule.threads(t.lanes),
         group: t.schedule.threads(t.lanes),
         trips: (k.div_ceil(bk)) as f64,
-        trip: t.product.trip(t.variant(), || t.tree()),
+        trip,
         reads,
         written: out_form.bytes(m * n) as f64,
         flight: 16.0,

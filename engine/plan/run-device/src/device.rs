@@ -36,6 +36,9 @@ mod fuse_ar_test;
 mod replan;
 #[cfg(test)]
 mod replay_test;
+mod route_dump;
+#[cfg(test)]
+mod route_dump_test;
 mod tally;
 mod timing;
 
@@ -125,6 +128,8 @@ pub(crate) struct Runner<D: Device> {
     chip: String,
     /// Kernel file reloads that changed kernels, so far.
     swaps: u64,
+    /// Optional 1-shot per-layer MoE routing count dumper.
+    route_dump: Option<RefCell<route_dump::RouteDump>>,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -207,6 +212,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             knobs: Knobs::default(),
             chip: String::new(),
             swaps: 0,
+            route_dump: settings
+                .dump_route_counts
+                .clone()
+                .map(|p| RefCell::new(route_dump::RouteDump::new(p))),
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -281,7 +290,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         fired.map_err(|e| {
             let name = self.base.plan.steps[step].kernel.name().to_string();
             Error::Launch(step, name, Box::new(e))
-        })
+        })?;
+        if let Some(dump) = &self.route_dump {
+            let mut dump = dump.borrow_mut();
+            if dump.tracks(&self.base.plan, step) {
+                self.ctx.finish()?;
+                dump.record(&self.base.plan, step, launch, &self.base.held)?;
+            }
+        }
+        Ok(())
     }
 
     /// One grid launch. It waits, so held launches go first.
@@ -365,6 +382,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             && !metal_skip
             && !marked_skip
             && !self.resident[steps.clone()].contains(&true)
+            && self.route_dump.is_none()
             && self.base.plan.id != 0
     }
 

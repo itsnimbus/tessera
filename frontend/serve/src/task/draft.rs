@@ -271,6 +271,20 @@ pub(super) fn warm_drafter(
     })
 }
 
+/// Builds the drafter lowering recipe, preserving BF16 KV when required.
+pub(super) fn dflash_recipe(o: &Options, pins: tessera_engine::Pins, bf16_kv: bool) -> Recipe {
+    let base = Recipe {
+        pins: super::generate::draft_kv_pin(o, pins, bf16_kv),
+        sums: o.lower.as_ref().map(|r| r.sums.clone()).unwrap_or_default(),
+        ..Recipe::default()
+    };
+    let mut recipe = super::generate::dtyped(o, base);
+    if bf16_kv {
+        recipe.pins = recipe.pins.kept(tessera_engine::form::BF16_FORM);
+    }
+    recipe
+}
+
 /// Opens a single-rank or TP-sharded drafter and streams its weights.
 pub(super) fn open_drafter(
     o: &Options,
@@ -278,12 +292,7 @@ pub(super) fn open_drafter(
     pair: &DFlash,
     settings: &Settings,
 ) -> Result<Drafter, String> {
-    let base = Recipe {
-        pins: super::generate::draft_kv_pin(o, pair.pins.clone()),
-        sums: o.lower.as_ref().map(|r| r.sums.clone()).unwrap_or_default(),
-        ..Recipe::default()
-    };
-    let recipe = super::generate::dtyped(o, base);
+    let recipe = dflash_recipe(o, pair.pins.clone(), pair.bf16_kv);
     phase(&o.progress, "dflash", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
             match links {

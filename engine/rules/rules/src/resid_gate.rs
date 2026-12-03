@@ -7,7 +7,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Te
 
 /// One channel of the gated residual blend.
 #[kernel]
-fn blend_one(branch: f32, resid: f32, w: f32) -> f32 {
+pub(crate) fn blend_one(branch: f32, resid: f32, w: f32) -> f32 {
     let b = 1.0 / (1.0 + exp(-w));
     let sp = max(w, 0.0) + log(1.0 + exp(-max(w, -w)));
     let p = b + 1.0;
@@ -121,7 +121,7 @@ fn gate_load(k: &ResidGate, _: usize) -> Option<Load> {
     })
 }
 
-fn float_form(f: &dyn Stored) -> bool {
+pub(crate) fn float_form(f: &dyn Stored) -> bool {
     matches!(
         f.dtype(),
         DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8
@@ -174,34 +174,51 @@ fn match_pair(tree: &Tree, bmul: T, rmul: T, shape: &[usize], width: usize) -> O
     matches_r(tree, r, b, w).then_some([branch, resid, w])
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+/// Matches an Ergo residual gate, returning `[branch, resid, gate]`.
+pub(crate) fn match_resid_gate(tree: &Tree, at: T) -> Option<[T; 3]> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Add) || node.args.len() != 2 {
         return None;
     }
     let width = *node.shape.last()?;
-    let len = tree.elements(at);
-    if len == 0 || !width.is_multiple_of(4) || !len.is_multiple_of(4) {
-        return None;
-    }
     let [a, b] = [node.args[0], node.args[1]];
-    let reads = match_pair(tree, a, b, &node.shape, width)
-        .or_else(|| match_pair(tree, b, a, &node.shape, width))?;
-    let forms = reads.map(|r| plain(tree.node(r).form));
-    let out = writable(node.form);
-    if !forms.iter().all(|f| float_form(*f)) || !float_form(out) {
-        return None;
+    match_pair(tree, a, b, &node.shape, width)
+        .or_else(|| match_pair(tree, b, a, &node.shape, width))
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let mut drafts = Vec::new();
+    if let Some(fused) = crate::resid_gate_norm::propose_fused(tree, at) {
+        drafts.push(fused.choice(1));
     }
-    Some(vec![Draft::new(
-        ResidGate {
-            len,
-            width,
-            forms,
-            out,
-        },
-        reads,
-        len,
-    )])
+    if let Some(reads) = match_resid_gate(tree, at) {
+        let node = tree.node(at);
+        let width = *node.shape.last()?;
+        let len = tree.elements(at);
+        let forms = reads.map(|r| plain(tree.node(r).form));
+        let out = writable(node.form);
+        if len > 0
+            && width.is_multiple_of(4)
+            && len.is_multiple_of(4)
+            && forms.iter().all(|f| float_form(*f))
+            && float_form(out)
+        {
+            drafts.push(
+                Draft::new(
+                    ResidGate {
+                        len,
+                        width,
+                        forms,
+                        out,
+                    },
+                    reads,
+                    len,
+                )
+                .choice(0),
+            );
+        }
+    }
+    (!drafts.is_empty()).then_some(drafts)
 }
 
 tessera_lower::rule!("resid_gate", propose);

@@ -33,6 +33,7 @@ fn st(r: &[Slot], w: Slot, a: &[Slot], k: &'static str) -> Step {
         KernelRef::new(AllReduce {
             len: w.len,
             wire: DType::F32,
+            bf16: false,
         })
     } else {
         KernelRef::new(K(k))

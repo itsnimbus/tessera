@@ -13,6 +13,10 @@ mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
 mod reduce;
+mod relu2;
+mod shared_relu2;
+#[cfg(test)]
+mod shared_relu2_test;
 #[cfg(test)]
 mod source_test;
 mod tune;
@@ -30,7 +34,7 @@ use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Ste
 
 const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
-const DTR_SMEM: usize = 4096 * 4;
+pub(crate) const DTR_SMEM: usize = 4096 * 4;
 
 tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS));
 tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_source_with = Cuda("prefill.kernel", PREFILL));
@@ -38,7 +42,7 @@ tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_sou
 /// Split groups a matmul of 16 rows or fewer targets.
 pub(crate) const TARGET_GROUPS: usize = 288;
 
-fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
+pub(crate) fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     let tune = DtrTune::of(&tree.knobs, rule);
     let ibs = k / BLOCK;
     if let Some(want) = tune.splits() {
@@ -119,7 +123,7 @@ pub(crate) fn cuda_pre_ks(
     pick_divisor(ibs, pre.target().div_ceil(base).clamp(1, cap), cap)
 }
 
-fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
+pub(crate) fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
     let tune = DtrTune::of(&tree.knobs, rule);
     if m <= tune.tile8_max_rows() {
         8

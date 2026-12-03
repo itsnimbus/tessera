@@ -143,6 +143,60 @@ impl<'a> AttendTune<'a> {
     }
 }
 
+pub(super) fn split_count(kind: AttendKind, groups: usize, tune: AttendTune<'_>) -> usize {
+    if let Some(n) = tune.splits() {
+        return n;
+    }
+    let cap = tune.split_cap();
+    if let Some(goal) = tune.split_goal() {
+        return goal.div_ceil(groups.max(1)).next_power_of_two().min(cap);
+    }
+    let ends: &[usize] = match kind {
+        AttendKind::Mla => &[8, 16, 64, 128],
+        AttendKind::Mla64 => &[1, 2, 4, 8, 16],
+        AttendKind::Gqa => &[16, 32, 64, 128],
+    };
+    (1usize << ends.iter().filter(|&&end| groups <= end).count()).min(cap)
+}
+
+pub(super) fn gqa_split_candidates(
+    groups: usize,
+    seen: usize,
+    cap: usize,
+    chip: &str,
+    default: usize,
+) -> Vec<usize> {
+    let max_s = cap.min(seen.div_ceil(16)).max(1);
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<usize>, s: usize| {
+        if (1..=max_s).contains(&s) && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if chip.starts_with("sm_121") {
+        let g = groups.max(1);
+        for target in [96usize, 48, 192, 144] {
+            if target.is_multiple_of(g) {
+                push(&mut out, target / g);
+            }
+        }
+        if out.is_empty() && g < 48 {
+            push(&mut out, 48usize.div_ceil(g));
+        }
+        push(&mut out, 1);
+        if out.len() == 1 {
+            push(&mut out, default.min(max_s));
+        }
+    } else {
+        push(&mut out, default.min(max_s));
+        push(&mut out, 1);
+        for s in [4, 8, 12, 16, 24, 32] {
+            push(&mut out, s);
+        }
+    }
+    out
+}
+
 pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
     let target = Target {
         rows: rows as u64,

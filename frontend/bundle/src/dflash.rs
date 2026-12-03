@@ -101,6 +101,8 @@ pub struct DFlash {
     pub context: usize,
     pub mask_token: u32,
     pub causal: bool,
+    /// Keeps drafter KV in BF16 when target uses FP8/INT4.
+    pub bf16_kv: bool,
     /// 0-based target layer indices from the drafter config.
     pub target_layers: Vec<u64>,
 }
@@ -965,6 +967,7 @@ pub fn load(
         context: draft_ctx as usize,
         mask_token: config.mask_token,
         causal: config.causal,
+        bf16_kv: config.markov.is_some(),
         target_layers: config.target_layers,
     })
 }

@@ -119,6 +119,9 @@ fn r64_smem_override_contract() {
         0,
         MX64_DBUF_SMEM,
     );
+    let g_pf = with_bf16_x(linear(&[Dim::bounded(Rows, 2048)], 8192, 256));
+    let pf = lower(&g_pf, 0, &[(Rows, 2048)], &sm121_bf16).unwrap();
+    assert!(override_entry(&pf.steps[1].kernel.source()).contains("mxfp8_mx8"));
     let mut dbuf_keys = Vec::new();
     for (k, n, m, want) in [
         (768u64, 10240u64, 48u64, "tessera_mm_mxfp8_r64_dbuf"),

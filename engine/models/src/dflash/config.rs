@@ -296,6 +296,35 @@ impl Config {
             .or::<Option<bool>>(&["dflash_config.causal"], None)
             .or_else(|| k.or::<Option<bool>>(&["dflash_config.draft_block_causal"], None))
             .or_else(|| k.or::<Option<bool>>(&["is_causal"], None));
+        let layer_types: Option<Vec<String>> = k.or(&top.paths("layer_types"), None);
+        let mut sliding_causal = false;
+        if let Some(lt) = layer_types.as_deref() {
+            if lt.len() != layers as usize {
+                k.misfit(
+                    "layer_types",
+                    format!("expected {layers} layer_types entries, got {}", lt.len()),
+                );
+            }
+            let mut has_sliding = false;
+            let mut has_full = false;
+            for t in lt {
+                match t.as_str() {
+                    "sliding_attention" => has_sliding = true,
+                    "full_attention" => has_full = true,
+                    other => k.misfit(
+                        "layer_types",
+                        format!("unsupported draft layer_type `{other}`"),
+                    ),
+                }
+            }
+            if has_sliding && has_full && explicit_causal.is_none() {
+                k.misfit(
+                    "layer_types",
+                    "mixed sliding_attention and full_attention draft layers require explicit causal setting",
+                );
+            }
+            sliding_causal = has_sliding && !has_full;
+        }
         let conv = ConvConfig::read(k, hidden);
         let selector = SelectorConfig::read(k);
         let tiered_head = TieredHeadConfig::read(k);
@@ -330,7 +359,7 @@ impl Config {
         {
             k.misfit("projector_type", "domino projector is unsupported");
         }
-        let causal = explicit_causal.unwrap_or(bridge.is_some());
+        let causal = explicit_causal.unwrap_or(bridge.is_some() || sliding_causal);
         let output_multiplier = k.or(&["dflash_config.output_multiplier"], 1.0f32);
         let logit_softcap = k
             .or::<Option<f32>>(&["dflash_config.final_logit_softcapping"], None)
@@ -360,16 +389,22 @@ impl Config {
                 }
             });
         let embed_norm: bool = k.or(&["dflash_config.embed_norm"], false);
+        let default_quant = if markov.is_some() {
+            DraftQuant::Bf16
+        } else {
+            DraftQuant::MxFp8
+        };
         let quant = match k
             .or::<Option<String>>(&["dflash_config.quant"], None)
             .as_deref()
         {
-            None | Some("mxfp8") => DraftQuant::MxFp8,
+            None => default_quant,
+            Some("mxfp8") => DraftQuant::MxFp8,
             Some("bf16") => DraftQuant::Bf16,
             Some("mxfp8_all") => DraftQuant::MxFp8All,
             Some(other) => {
                 k.misfit("quant", format!("unknown draft quant `{other}`"));
-                DraftQuant::MxFp8
+                default_quant
             }
         };
         let sizes = [vocab, hidden, layers, heads, head_dim, ffn];

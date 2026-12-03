@@ -1858,6 +1858,7 @@ dependencies = [
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-frontend-settings",
  "tessera-testkit",
  "tessera-tokenize",
 ]
@@ -2003,6 +2004,7 @@ name = "tessera-cuda-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-device",
+ "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
@@ -2650,6 +2652,7 @@ dependencies = [
  "tessera-cuda-linear",
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",
+ "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",

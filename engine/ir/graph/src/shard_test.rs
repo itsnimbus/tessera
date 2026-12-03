@@ -379,7 +379,7 @@ fn routed_norm_shards() {
         Replicated,
         Placement::split(0),
         Placement::split(0),
-        Replicated,
+        Placement::split(0),
     ];
     let tp = [
         Replicated,

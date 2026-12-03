@@ -36,7 +36,8 @@ fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
 
 fn open(dir: &Path, manifest: Option<&str>, c: &Config) -> Result<Box<dyn Offer>> {
     let inner = crate::offer(dir, manifest)?;
-    Ok(Box::new(ErgoOffer::new(inner, c)))
+    let offer: Box<dyn Offer> = Box::new(ErgoOffer::new(inner, c));
+    crate::permute::wrap_from_env(offer, c.experts as usize, c.dense_layers as usize)
 }
 
 const EMBED_STEMS: [&str; 2] = ["tok_embeddings", "model.embed_tokens"];
@@ -364,15 +365,7 @@ fn swap_floats(raw: &[f32], outer: usize, rows: usize, cols: usize) -> Vec<f32> 
     out
 }
 
-fn check_range(name: &str, (first, count): (usize, usize), limit: usize) -> Read<(usize, usize)> {
-    let ok = first.checked_add(count).is_some_and(|end| end <= limit);
-    if !ok {
-        return Err(CpError::Format(format!(
-            "{name} range {first}..+{count} exceeds {limit}"
-        )));
-    }
-    Ok((first, count))
-}
+use crate::permute::check_range;
 
 /// Adapts Ergo checkpoints: splits `wqkv`, transposes `(in, out)` weights.
 pub(crate) struct ErgoOffer {

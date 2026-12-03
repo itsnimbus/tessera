@@ -666,6 +666,10 @@ impl Sum for SharedSum {
         self.0.borrow_mut().sum(from, to, len, wire)
     }
 
+    fn sum_bf16(&mut self, from: u64, to: u64, len: usize, wire: DType) -> Result<bool, RunError> {
+        self.0.borrow_mut().sum_bf16(from, to, len, wire)
+    }
+
     fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, RunError> {
         self.0.borrow_mut().sum_add_norm(args)
     }
@@ -682,43 +686,26 @@ impl Sum for SharedSum {
         self.0.borrow().shares_bus()
     }
 
-    fn gather(
+    fn gather(&mut self, f: u64, t: u64, p: usize, n: usize, r: usize) -> Result<bool, RunError> {
+        self.0.borrow_mut().gather(f, t, p, n, r)
+    }
+    fn gather_bf16(
         &mut self,
-        from: u64,
-        to: u64,
-        part: usize,
-        total: usize,
-        rows: usize,
+        f: u64,
+        t: u64,
+        p: usize,
+        n: usize,
+        r: usize,
     ) -> Result<bool, RunError> {
-        self.0.borrow_mut().gather(from, to, part, total, rows)
+        self.0.borrow_mut().gather_bf16(f, t, p, n, r)
     }
 
-    fn reduce_scatter(
-        &mut self,
-        from: u64,
-        to: u64,
-        start: usize,
-        len: usize,
-        total: usize,
-        wire: DType,
-    ) -> Result<bool, RunError> {
-        self.0
-            .borrow_mut()
-            .reduce_scatter(from, to, start, len, total, wire)
+    fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, RunError> {
+        self.0.borrow_mut().reduce_scatter(op)
     }
 
-    fn gather_rows(
-        &mut self,
-        from: u64,
-        to: u64,
-        start: usize,
-        part: usize,
-        total: usize,
-        wire: DType,
-    ) -> Result<bool, RunError> {
-        self.0
-            .borrow_mut()
-            .gather_rows(from, to, start, part, total, wire)
+    fn gather_rows(&mut self, op: tessera_run::SliceOp) -> Result<bool, RunError> {
+        self.0.borrow_mut().gather_rows(op)
     }
 
     fn capturable(&self) -> bool {

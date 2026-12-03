@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 /// Send buffer bytes per parity.
-pub const SEND_BYTES: usize = 32 << 20;
+pub const SEND_BYTES: usize = 64 << 20;
 /// Receive slot bytes per peer per parity.
 pub const SLOT_BYTES: usize = 16 << 20;
 /// Maximum ranks supported by arx.
@@ -33,9 +33,9 @@ const MODE_FULL_SINGLE: u64 = 5;
 /// Non-canonical NaN prefix tagging inline RDMA tail words.
 const TAIL_TAG: u64 = 0x7FF5_D1A9_0000_0000;
 
-/// Flag value encoding matching arx.cu (`seq * 16 + piece + 1`).
-const FLAG_STRIDE: u64 = 16;
-const PIECES: u64 = 8;
+/// Flag value encoding matching arx.cu (`seq * 32 + piece + 1`).
+const FLAG_STRIDE: u64 = 32;
+const PIECES: u64 = 16;
 
 /// Device addresses and topology exposed to GPU kernels.
 #[derive(Clone, Copy, Debug)]

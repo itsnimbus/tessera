@@ -127,6 +127,10 @@ struct Env {
     own_rows: Option<usize>,
     /// Sidecar vision checkpoint path override.
     vision_path: Option<PathBuf>,
+    /// Output JSON path for one-shot per-layer MoE routing counts.
+    dump_route_counts: Option<PathBuf>,
+    /// Load-time per-layer expert permutation spec or JSON path.
+    expert_perm: Option<String>,
 }
 
 /// A variable a request may set for one command.
@@ -232,6 +236,15 @@ pub fn current_reads() -> Reads {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map_or(Reads::Cached, |s| s.reads)
+}
+
+/// Active load-time expert permutation spec from loaded settings, if any.
+pub fn current_expert_perm() -> Option<String> {
+    CURRENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s.expert_perm.clone())
 }
 
 /// Sets knobs over the environment. `[]` clears all knobs.
@@ -340,6 +353,8 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         split_rows: env.split_rows.unwrap_or(4096),
         own_rows: env.own_rows.unwrap_or(64),
         vision_path: env.vision_path,
+        dump_route_counts: env.dump_route_counts,
+        expert_perm: env.expert_perm,
     };
     let backend = decide(chose, || automatic(&settings), tessera_engine::unbuilt);
     settings.backend = backend.unwrap_or_else(|e| panic!("{e}"));

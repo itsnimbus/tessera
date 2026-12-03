@@ -32,6 +32,7 @@ fn gather(
     rows: u32,
     width: u32,
     table_rows: u32,
+    first: u32,
     #[build] form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
     #[build] vector: u32,
@@ -43,9 +44,10 @@ fn gather(
         }
         let row = ids[(gid() / width4) as u64];
         let mut o = F32x4::zero();
-        if row < table_rows {
+        if row >= first && row - first < table_rows {
+            let local = row - first;
             let col = (gid() % width4) * 4;
-            let v = table.load4(row as u64 * width as u64 + col as u64);
+            let v = table.load4(local as u64 * width as u64 + col as u64);
             o.x = v.x;
             o.y = v.y;
             o.z = v.z;
@@ -61,8 +63,9 @@ fn gather(
         let row = ids[(gid() / groups) as u64];
         for i in (0..vector).unroll(vector) {
             let mut v = 0.0f32;
-            if row < table_rows {
-                v = table[row as u64 * width as u64 + (col + i) as u64];
+            if row >= first && row - first < table_rows {
+                let local = row - first;
+                v = table[local as u64 * width as u64 + (col + i) as u64];
             }
             out[gid() as u64 * vector as u64 + i as u64] = v;
         }
@@ -136,8 +139,9 @@ pub struct Gather {
     pub rows: usize,
     pub vector: u32,
     pub width: usize,
-    /// Ids from here on read zeros.
+    /// Ids outside `[first, first + table_rows)` read zeros.
     pub table_rows: usize,
+    pub first: usize,
     /// How the table is stored.
     pub form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
@@ -252,11 +256,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         return Some(vec![Draft::new(kernel, [table, ids], rows * width)]);
     }
+    let first = tree.share(table).and_then(|s| s.first_axis0()).unwrap_or(0);
     let gather = Gather {
         vector: vector_width(tree, rows, width),
         rows,
         width,
         table_rows,
+        first,
         form,
         out_form: writable(tree.node(at).form),
     };

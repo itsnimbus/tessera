@@ -9,6 +9,7 @@ description = "A Hugging Face model directory as graph, weights and tokenizer"
 [dependencies]
 tessera-engine = { workspace = true }
 tessera-checkpoint = { workspace = true }
+tessera-frontend-settings = { workspace = true }
 tessera-tokenize = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

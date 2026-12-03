@@ -39,6 +39,9 @@ fn sunk_entry(
         (true, 128, "f32", _, _, false, false) => Some("cuda_flash_sunk_128_f32"),
         (true, 128, "bf16", _, _, false, false) => Some("cuda_flash_sunk_128_bf16"),
         (true, 128, "fp8", _, _, false, false) => Some("cuda_flash_sunk_128_fp8"),
+        (true, 128, "fp8", _, _, true, false) => Some("cuda_flash_sunk_128_fp8_xbf16"),
+        (true, 128, "fp8", _, _, false, true) => Some("cuda_flash_sunk_128_fp8_ybf16"),
+        (true, 128, "fp8", _, _, true, true) => Some("cuda_flash_sunk_128_fp8_xbf16_ybf16"),
         (true, 256, "f32", _, _, false, false) => Some("cuda_flash_sunk_256_f32"),
         (true, 256, "bf16", _, _, false, false) => Some("cuda_flash_sunk_256_bf16"),
         (true, 256, "fp8", true, _, false, false) => Some("cuda_flash_sunk_256_fp8"),
@@ -247,8 +250,9 @@ fn check_sunk_for(
     at: T,
     cuda: bool,
     fp8_mma: bool,
+    allow_bf16: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged_io(tree, at, cuda && fp8_mma)? {
+    let (m, reads) = match parse_ragged_io(tree, at, allow_bf16)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -298,7 +302,7 @@ fn check_sunk_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         Err(e) => return Some(Err(e)),
     };
     let fp8_mma = m.width == 256 && m.kv_form.name() == "fp8";
-    check_sunk_for(tree, at, true, fp8_mma)
+    check_sunk_for(tree, at, true, fp8_mma, true)
 }
 
 fn check_sunk_cuda_fallback(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -309,11 +313,11 @@ fn check_sunk_cuda_fallback(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
     if m.width != 256 || m.kv_form.name() != "fp8" {
         return None;
     }
-    check_sunk_for(tree, at, true, false)
+    check_sunk_for(tree, at, true, false, false)
 }
 
 fn check_sunk_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_sunk_for(tree, at, false, false)
+    check_sunk_for(tree, at, false, false, false)
 }
 
 cuda_rule!("flash_sunk_cuda", check = check_sunk_cuda);

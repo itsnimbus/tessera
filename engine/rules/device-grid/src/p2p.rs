@@ -631,44 +631,36 @@ where
         Ok(true)
     }
 
-    fn reduce_scatter(
-        &mut self,
-        from: u64,
-        to: u64,
-        start: usize,
-        len: usize,
-        total: usize,
-        wire: DType,
-    ) -> Result<bool, tessera_run::Error> {
-        self.check_wire(wire)?;
-        if total == 0 {
+    fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
+        if op.bf16 {
+            return Ok(false);
+        }
+        self.check_wire(op.wire)?;
+        if op.total == 0 {
             return Ok(true);
         }
-        if start > total || len > total - start {
+        if op.start > op.total || op.len > op.total - op.start {
             return Ok(false);
         }
         let (Ok(start), Ok(len), Ok(total)) = (
-            u32::try_from(start),
-            u32::try_from(len),
-            u32::try_from(total),
+            u32::try_from(op.start),
+            u32::try_from(op.len),
+            u32::try_from(op.total),
         ) else {
             return Ok(false);
         };
-        self.launch_rs(from, to, start, len, total, wire)
+        self.launch_rs(op.from, op.to, start, len, total, op.wire)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
     }
 
-    fn gather_rows(
-        &mut self,
-        from: u64,
-        to: u64,
-        start: usize,
-        part: usize,
-        total: usize,
-        wire: DType,
-    ) -> Result<bool, tessera_run::Error> {
-        self.check_wire(wire)?;
+    fn gather_rows(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
+        if op.bf16 {
+            return Ok(false);
+        }
+        self.check_wire(op.wire)?;
+        let (from, to, start, part, total, wire) =
+            (op.from, op.to, op.start, op.len, op.total, op.wire);
         if total == 0 {
             return Ok(false);
         }
