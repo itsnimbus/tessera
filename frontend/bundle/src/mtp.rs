@@ -6,9 +6,12 @@ use crate::family::{qwen4_exp, qwen35};
 use crate::names::Rule;
 use crate::repack::{self, Repack, Streamed};
 use crate::{Bundle, Overrides, Weights, load_tapped, offer};
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
-use tessera_checkpoint::{Offer, Slice};
+use std::sync::Arc;
+use tessera_checkpoint::{Error as CkptError, Offer, Slice};
+use tessera_engine::Filed;
 use tessera_engine::mla::{Moe, RotatedMoe};
 use tessera_engine::{Graph, PathSeg, Pins, Steps, mtp_model};
 use tessera_engine::{qwen4_exp as qwen4_model, qwen35 as qwen35_model};
@@ -245,10 +248,141 @@ pub(crate) fn qwen4_mtp_pins(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]
     })
 }
 
+/// Overlays a Quant-wrapped standalone MTP safetensors file (which splits fused
+/// 3D gate_up_proj and aliases bare 3D down_proj) over a base Offer.
+struct MtpOverlay {
+    mtp: Box<dyn Offer>,
+    mtp_names: HashSet<String>,
+    base: Box<dyn Offer>,
+}
+
+impl MtpOverlay {
+    fn pick(&self, name: &str) -> &dyn Offer {
+        if self.mtp_names.contains(name) {
+            self.mtp.as_ref()
+        } else {
+            self.base.as_ref()
+        }
+    }
+}
+
+impl Offer for MtpOverlay {
+    fn slices(&self) -> Vec<Slice> {
+        let mut out = self.mtp.slices();
+        for s in self.base.slices() {
+            if self.mtp_names.contains(&s.name) {
+                continue;
+            }
+            if s.name.starts_with("mtp.")
+                && (s.name.ends_with(".gate_up_proj") || s.name.ends_with(".gate_up_proj.weight"))
+            {
+                continue;
+            }
+            out.push(s);
+        }
+        out
+    }
+
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        self.pick(name).mixed_widths(name)
+    }
+
+    fn floats(&self, name: &str) -> std::result::Result<Vec<f32>, CkptError> {
+        self.pick(name).floats(name)
+    }
+
+    fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, CkptError> {
+        self.pick(name).packed(name)
+    }
+
+    fn i64s(&self, name: &str) -> std::result::Result<Vec<i64>, CkptError> {
+        self.pick(name).i64s(name)
+    }
+
+    fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
+        self.pick(name).filed(name)
+    }
+
+    fn packed_rows(
+        &self,
+        name: &str,
+        rows: (usize, usize),
+    ) -> std::result::Result<Vec<u8>, CkptError> {
+        self.pick(name).packed_rows(name, rows)
+    }
+
+    fn packed_share(
+        &self,
+        name: &str,
+        rows: (usize, usize),
+    ) -> std::result::Result<Vec<u8>, CkptError> {
+        self.pick(name).packed_share(name, rows)
+    }
+
+    fn packed_axis(
+        &self,
+        name: &str,
+        axis: u32,
+        range: (usize, usize),
+    ) -> std::result::Result<Vec<u8>, CkptError> {
+        self.pick(name).packed_axis(name, axis, range)
+    }
+
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> std::result::Result<Vec<u8>, CkptError> {
+        self.pick(name).packed_axes(name, axis0, inner)
+    }
+
+    fn origin(&self) -> Option<String> {
+        self.base.origin()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut out = self.base.notes();
+        out.extend(self.mtp.notes());
+        out
+    }
+}
+
+/// Opens MTP weights, wrapping standalone exlr8-mtp.safetensors through Quant
+/// when base exposes unsplit fused mtp.*.gate_up_proj or bare 3D expert tensors.
+pub(crate) fn mtp_offer(dir: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>> {
+    let base = offer(dir, manifest)?;
+    let needs_quant_split = base.slices().iter().any(|s| {
+        s.name.starts_with("mtp.")
+            && (s.name.ends_with(".gate_up_proj")
+                || s.name.ends_with(".gate_up_proj.weight")
+                || (s.shape.len() == 3
+                    && !s.name.ends_with(".weight")
+                    && s.name.ends_with("_proj")))
+    });
+    if !needs_quant_split {
+        return Ok(base);
+    }
+    let mtp_path = ["dense/exlr8-mtp.safetensors", "exlr8-mtp.safetensors"]
+        .into_iter()
+        .map(|rel| dir.join(rel))
+        .find(|p| p.is_file());
+    let Some(mtp_path) = mtp_path else {
+        return Ok(base);
+    };
+    let mtp = tessera_checkpoint::open(&mtp_path, None)?;
+    let mtp_names = mtp.slices().into_iter().map(|s| s.name).collect();
+    Ok(Box::new(MtpOverlay {
+        mtp,
+        mtp_names,
+        base,
+    }))
+}
+
 fn load_qwen4(args: &LoadArgs<'_>, json: &str) -> Result<Mtp> {
     let cfg = qwen4_exp::parse_config(json, args.shape)?;
     let layer = cfg.stack.layers;
-    let off = offer(args.dir, args.manifest)?;
+    let off = mtp_offer(args.dir, args.manifest)?;
     let slices = off.slices();
     let has = |n: &str| slices.iter().any(|s| s.name == n);
     if !has("mtp.fc_hidden.weight") {

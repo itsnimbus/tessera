@@ -291,4 +291,109 @@ fn check_qwen4_mtp() {
     let dr = crate::family::qwen4_exp::mtp_rules(&dense_cfg, false, "model", false);
     let ds = mock_slices(&dg, &dr, Stored::BF16, Stored::BF16);
     assert_eq!(resolve(&dg, &ds, &[&dr]).unwrap().len(), dg.weights.len());
+    check_qwen4_mtp_exlr8_fused_3d();
+}
+
+fn write_st_bytes(path: &std::path::Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
+    let mut header = serde_json::Map::new();
+    let mut off = 0usize;
+    let mut body = Vec::new();
+    for &(name, dtype, shape, bytes) in tensors {
+        let end = off + bytes.len();
+        header.insert(
+            name.into(),
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [off, end]}),
+        );
+        body.extend_from_slice(bytes);
+        off = end;
+    }
+    let hb = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut out = Vec::with_capacity(8 + hb.len() + body.len());
+    out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hb);
+    out.extend_from_slice(&body);
+    std::fs::write(path, out).unwrap();
+}
+
+fn check_qwen4_mtp_exlr8_fused_3d() {
+    use tessera_engine::Bf16;
+    use tessera_engine::qwen4_exp as q4;
+
+    let mut cfg = q4::mtp_config(&q4::Config::moe_tiny());
+    (cfg.stack.hidden, cfg.stack.ffn, cfg.shared_ffn) = (64, 32, 32);
+    let g = q4::mtp_stepper::<q4::Moe>(&cfg);
+    let r = crate::family::qwen4_exp::mtp_rules(&cfg, false, "model.language_model", false);
+    let dir = tessera_testkit::scratch(&format!("{}-qwen4-mtp-fused", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("dense")).unwrap();
+
+    let bf = |v: f32, n: usize| -> Vec<u8> {
+        let bits = Bf16::from(v).0.to_le_bytes();
+        let mut out = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            out.extend_from_slice(&bits);
+        }
+        out
+    };
+
+    let mut vocab = Vec::new();
+    let mut mtp = Vec::new();
+    for s in mock_slices(&g, &r, Stored::BF16, Stored::BF16) {
+        if s.name.ends_with(".embed_tokens.weight") {
+            let bytes = bf(0.25, s.elements());
+            vocab.push((s.name, s.shape, bytes));
+        } else if s.name.starts_with("mtp.layers.0.mlp.experts.") {
+            continue;
+        } else {
+            let bytes = bf(0.5, s.elements());
+            mtp.push((s.name, s.shape, bytes));
+        }
+    }
+    let (e, i, h) = (
+        cfg.experts as usize,
+        cfg.stack.ffn as usize,
+        cfg.stack.hidden as usize,
+    );
+    let down_shape = vec![e, h, i];
+    let mut gu = Vec::with_capacity(e * 2 * i * h * 2);
+    for _ in 0..e {
+        gu.extend_from_slice(&bf(1.0, i * h));
+        gu.extend_from_slice(&bf(2.0, i * h));
+    }
+    mtp.push((
+        "mtp.layers.0.mlp.experts.gate_up_proj".into(),
+        vec![e, 2 * i, h],
+        gu,
+    ));
+    mtp.push((
+        "mtp.layers.0.mlp.experts.down_proj".into(),
+        down_shape.clone(),
+        bf(3.0, down_shape.iter().product()),
+    ));
+
+    let vref: Vec<(&str, &str, &[usize], &[u8])> = vocab
+        .iter()
+        .map(|(n, sh, b)| (n.as_str(), "BF16", sh.as_slice(), b.as_slice()))
+        .collect();
+    write_st_bytes(&dir.join("dense/exlr8-vocab.safetensors"), &vref);
+    let mref: Vec<(&str, &str, &[usize], &[u8])> = mtp
+        .iter()
+        .map(|(n, sh, b)| (n.as_str(), "BF16", sh.as_slice(), b.as_slice()))
+        .collect();
+    write_st_bytes(&dir.join("dense/exlr8-mtp.safetensors"), &mref);
+
+    let off = crate::mtp::mtp_offer(&dir, None).unwrap();
+    let slices = off.slices();
+    assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
+    let g_vals = off
+        .floats("mtp.layers.0.mlp.experts.gate_proj.weight")
+        .unwrap();
+    let u_vals = off
+        .floats("mtp.layers.0.mlp.experts.up_proj.weight")
+        .unwrap();
+    assert_eq!(g_vals.len(), e * i * h);
+    assert_eq!(u_vals.len(), e * i * h);
+    assert!(g_vals.iter().all(|&x| (x - 1.0).abs() < 1e-3));
+    assert!(u_vals.iter().all(|&x| (x - 2.0).abs() < 1e-3));
+    let _ = std::fs::remove_dir_all(&dir);
 }
