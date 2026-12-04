@@ -47,7 +47,7 @@ fn dec_mr(rows: usize, down_bf16: bool) -> Option<usize> {
     source = hc_up_mix_source(self),
     launches = hc_up_mix_launches,
     load = hc_up_mix_load,
-    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.tune)),
+    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.w_mxfp8, self.tune)),
 )]
 struct HcUpMix {
     rows: usize,
@@ -55,6 +55,7 @@ struct HcUpMix {
     k: usize,
     /// Bitmask: bit0=down_bf16, bit1=hn_bf16, bit2=out_bf16.
     flags: u8,
+    w_mxfp8: bool,
     tune: base::Tune,
 }
 
@@ -69,14 +70,21 @@ fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
 
 fn hc_up_mix_source(k: &HcUpMix) -> Source {
     let down_bf16 = flag_bf16(k.flags, 0);
-    let sym = match (dec_mr(k.rows, down_bf16), down_bf16) {
-        (Some(1), true) => "cuda_hc_up_mix_dec_bf16_m1",
-        (Some(8), true) => "cuda_hc_up_mix_dec_bf16_m8",
-        (Some(_), true) => "cuda_hc_up_mix_dec_bf16_m16",
-        (Some(1), false) => "cuda_hc_up_mix_dec_f32_m1",
-        (Some(_), false) => "cuda_hc_up_mix_dec_f32_m8",
-        (None, true) => "cuda_hc_up_mix_bf16",
-        (None, false) => "cuda_hc_up_mix_f32",
+    let sym = match (k.w_mxfp8, dec_mr(k.rows, down_bf16), down_bf16) {
+        (false, Some(1), true) => "cuda_hc_up_mix_dec_bf16_m1",
+        (false, Some(8), true) => "cuda_hc_up_mix_dec_bf16_m8",
+        (false, Some(_), true) => "cuda_hc_up_mix_dec_bf16_m16",
+        (false, Some(1), false) => "cuda_hc_up_mix_dec_f32_m1",
+        (false, Some(_), false) => "cuda_hc_up_mix_dec_f32_m8",
+        (false, None, true) => "cuda_hc_up_mix_bf16",
+        (false, None, false) => "cuda_hc_up_mix_f32",
+        (true, Some(1), true) => "cuda_hc_up_mix_mx8_dec_bf16_m1",
+        (true, Some(8), true) => "cuda_hc_up_mix_mx8_dec_bf16_m8",
+        (true, Some(_), true) => "cuda_hc_up_mix_mx8_dec_bf16_m16",
+        (true, Some(1), false) => "cuda_hc_up_mix_mx8_dec_f32_m1",
+        (true, Some(_), false) => "cuda_hc_up_mix_mx8_dec_f32_m8",
+        (true, None, true) => "cuda_hc_up_mix_mx8_bf16",
+        (true, None, false) => "cuda_hc_up_mix_mx8_f32",
     };
     PORT.source(k.tune, sym)
 }
@@ -84,7 +92,7 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
 fn hc_up_mix_accepts(k: &HcUpMix, i: usize, f: &dyn Stored) -> bool {
     match i {
         0 => form_bf16(f) == Some(flag_bf16(k.flags, 0)),
-        1 => f.name() == BF16_FORM.name(),
+        1 => f.name() == if k.w_mxfp8 { "mxfp8" } else { BF16_FORM.name() },
         2 => form_bf16(f) == Some(flag_bf16(k.flags, 1)),
         _ => false,
     }
@@ -119,10 +127,14 @@ fn hc_up_mix_launches(k: &HcUpMix, step: &Step) -> Vec<Launch> {
 }
 
 fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
-    let w_elems = HC_STREAMS * k.hidden * k.k;
+    let w_bytes = if k.w_mxfp8 {
+        (HC_STREAMS * k.hidden * (k.k / 32) * 33) as f64
+    } else {
+        (2 * HC_STREAMS * k.hidden * k.k) as f64
+    };
     let reads = vec![
         flag_bytes(k.flags, 0, k.rows * k.k),
-        (2 * w_elems) as f64,
+        w_bytes,
         flag_bytes(k.flags, 1, k.rows * HC_STREAMS * k.hidden),
     ];
     let written = flag_bytes(k.flags, 2, k.rows * k.hidden);
@@ -228,13 +240,19 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             continue;
         }
         let (down_id, w_id) = (mat.args[0], mat.args[1]);
-        if !tree.leaf(w_id) || tree.node(w_id).form.name() != BF16_FORM.name() {
+        if !tree.leaf(w_id) {
             continue;
         }
+        let w_mxfp8 = match tree.node(w_id).form.name() {
+            "mxfp8" => true,
+            n if n == BF16_FORM.name() => false,
+            _ => continue,
+        };
         let [n, k] = tree.node(w_id).shape[..] else {
             continue;
         };
-        if n != hc * hidden || k == 0 || k > MAX_DIM || !k.is_multiple_of(16) {
+        let k_align = if w_mxfp8 { 32 } else { 16 };
+        if n != hc * hidden || k == 0 || k > MAX_DIM || !k.is_multiple_of(k_align) {
             continue;
         }
         if tree.node(down_id).shape.last() != Some(&k)
@@ -250,7 +268,11 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ) else {
             continue;
         };
-        if dec_mr(rows, d_bf16).is_none() && !d_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
+        if dec_mr(rows, d_bf16).is_none()
+            && !d_bf16
+            && !w_mxfp8
+            && tree.compute_at(mat_id) != Compute::Bf16
+        {
             continue;
         }
         let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
@@ -263,6 +285,7 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             hidden,
             k,
             flags,
+            w_mxfp8,
             tune: PORT.tune(&tree.knobs, &target),
         };
         return Some(Ok(vec![Draft::new(

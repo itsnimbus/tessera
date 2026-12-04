@@ -13,7 +13,9 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::{
-    Compute, Device, Limits, Pins, Recipe, Scoped, Settings, form::BF16_FORM, lower,
+    Compute, Device, Limits, Pins, Recipe, Scoped, Settings, Weight as LowerWeight,
+    form::{BF16_FORM, named},
+    lower,
 };
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -279,6 +281,13 @@ fn hc_mix_select() {
         "cuda_hc_up_mix_dec_bf16_m1",
         "cuda_hc_up_mix_dec_bf16_m8",
         "cuda_hc_up_mix_dec_bf16_m16",
+        "cuda_hc_up_mix_mx8_f32",
+        "cuda_hc_up_mix_mx8_bf16",
+        "cuda_hc_up_mix_mx8_dec_f32_m1",
+        "cuda_hc_up_mix_mx8_dec_f32_m8",
+        "cuda_hc_up_mix_mx8_dec_bf16_m1",
+        "cuda_hc_up_mix_mx8_dec_bf16_m8",
+        "cuda_hc_up_mix_mx8_dec_bf16_m16",
     ] {
         assert!(src.contains(sym), "missing {sym}");
     }
@@ -692,5 +701,189 @@ fn hc_mix_parity() {
             );
             assert!(d_fp <= 2.5e-2 && c_fp >= 0.9995 && d_par <= 2.5e-2 && c_par >= 0.9995);
         }
+    }
+}
+
+#[test]
+fn hc_up_mx8_select() {
+    let mxfp8 = named("mxfp8").expect("mxfp8 form registered");
+    let s = Settings::default();
+    let dev_exact = Device::guess(&s)
+        .on(gb10_platform())
+        .pinned(Pins::all(mxfp8));
+    let dev_bf16 = dev_exact.clone().with_compute(Compute::Bf16);
+    let mut pins_bf = Pins::all(mxfp8);
+    pins_bf.activations = BF16_FORM;
+    pins_bf.outputs = BF16_FORM;
+    let dev_exact_bf = Device::guess(&s).on(gb10_platform()).pinned(pins_bf);
+
+    let g_f32 = hc_up_mix_graph(2048, 256, DType::F32, DType::F32, DType::F32);
+    let g_bf = hc_up_mix_graph(2048, 256, DType::Bf16, DType::Bf16, DType::F32);
+    for rows in [1u64, 4, 8, 16, 31, 32, 130, 2048] {
+        for (graph, dev) in [
+            (&g_f32, &dev_exact),
+            (&g_f32, &dev_bf16),
+            (&g_bf, &dev_exact_bf),
+        ] {
+            let plan = lower(graph, 0, &[(Rows, rows)], dev).unwrap();
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].rule, "cuda_hc_up_mix");
+            assert!(
+                plan.steps[0]
+                    .kernel
+                    .entry()
+                    .starts_with("cuda_hc_up_mix_mx8_")
+            );
+        }
+    }
+    let g_odd = hc_up_mix_graph(96, 48, DType::Bf16, DType::Bf16, DType::F32);
+    for rows in [1u64, 8, 64] {
+        assert!(lower(&g_odd, 0, &[(Rows, rows)], &dev_exact_bf).is_err());
+    }
+}
+
+#[test]
+fn hc_up_mx8_parity() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let mxfp8 = named("mxfp8").expect("mxfp8 form registered");
+    let probe = lower(
+        &hc_up_mix_graph(64, 64, DType::F32, DType::F32, DType::Bf16),
+        0,
+        &[(Rows, 64)],
+        &Device::guess(&settings)
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::all(BF16_FORM)),
+    )
+    .unwrap();
+    let Ok(exe) = open(probe, &settings) else {
+        return;
+    };
+    if exe.platform().bf16_tile().is_none() {
+        return;
+    }
+    let platform = exe.platform();
+    let mut rng = Noise(9198);
+    struct Mx8Case {
+        rows: usize,
+        hidden: usize,
+        rank: usize,
+        dt_down: DType,
+        dt_hn: DType,
+        bf16_out: bool,
+        compute: Compute,
+    }
+    let mk = |rows, hidden, rank, dt_down, dt_hn, bf16_out, compute| Mx8Case {
+        rows,
+        hidden,
+        rank,
+        dt_down,
+        dt_hn,
+        bf16_out,
+        compute,
+    };
+    let cases = [
+        mk(1, 2048, 256, DType::F32, DType::F32, false, Compute::Exact),
+        mk(1, 2048, 256, DType::Bf16, DType::Bf16, true, Compute::Exact),
+        mk(4, 2048, 256, DType::F32, DType::F32, false, Compute::Exact),
+        mk(8, 2048, 256, DType::F32, DType::F32, false, Compute::Exact),
+        mk(8, 2048, 256, DType::Bf16, DType::Bf16, true, Compute::Exact),
+        mk(16, 128, 256, DType::F32, DType::F32, true, Compute::Bf16),
+        mk(
+            16,
+            2048,
+            256,
+            DType::Bf16,
+            DType::Bf16,
+            true,
+            Compute::Exact,
+        ),
+        mk(31, 96, 64, DType::F32, DType::Bf16, false, Compute::Bf16),
+        mk(31, 128, 256, DType::Bf16, DType::Bf16, true, Compute::Exact),
+        mk(33, 96, 64, DType::F32, DType::F32, false, Compute::Bf16),
+        mk(130, 128, 256, DType::F32, DType::F32, false, Compute::Bf16),
+        mk(
+            130,
+            128,
+            256,
+            DType::Bf16,
+            DType::F32,
+            false,
+            Compute::Exact,
+        ),
+        mk(
+            130,
+            2048,
+            256,
+            DType::Bf16,
+            DType::Bf16,
+            true,
+            Compute::Exact,
+        ),
+    ];
+    for c in cases {
+        let (rows, hidden, rank, dt_down, dt_hn, bf16_out, compute) = (
+            c.rows, c.hidden, c.rank, c.dt_down, c.dt_hn, c.bf16_out, c.compute,
+        );
+        let g = hc_up_mix_graph(hidden as u64, rank as u64, dt_down, dt_hn, DType::F32);
+        let mut pins = Pins::all(mxfp8);
+        if bf16_out {
+            pins.outputs = BF16_FORM;
+        }
+        let dev = Device::guess(&settings)
+            .with_compute(compute)
+            .pinned(pins)
+            .on(platform.clone());
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert!(
+            plan.steps[0]
+                .kernel
+                .entry()
+                .starts_with("cuda_hc_up_mix_mx8_")
+        );
+
+        let down_in = make_tensor(vec![rows, rank], dt_down, &mut rng, 0.25);
+        let hn_in = make_tensor(vec![rows, 4 * hidden], dt_hn, &mut rng, 0.5);
+        let w_vals: Vec<f32> = (0..4 * hidden * rank).map(|_| rng.draw() * 0.2).collect();
+        let w_raw = mxfp8.pack(&w_vals);
+        let w_ref = Tensor::f32(vec![4 * hidden, rank], mxfp8.unpack_all(&w_raw));
+
+        let g_ref = hc_up_mix_graph(
+            hidden as u64,
+            rank as u64,
+            DType::F32,
+            DType::F32,
+            DType::F32,
+        );
+        let want = run(
+            &g_ref,
+            &[w_ref],
+            0,
+            &[
+                Tensor::f32(vec![rows, rank], to_f32(&down_in)),
+                Tensor::f32(vec![rows, 4 * hidden], to_f32(&hn_in)),
+            ],
+        )
+        .unwrap();
+        let mut rt = open(plan, &settings).unwrap();
+        rt.load_weight(0, &LowerWeight::Packed(mxfp8, w_raw))
+            .unwrap();
+        let got = rt
+            .run(&[down_in.view(), hn_in.view()])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let (d_fp, c_fp) = (
+            max_abs_diff(&to_f32(&got), want[0].floats().unwrap()),
+            cosine_f32(&to_f32(&got), want[0].floats().unwrap()),
+        );
+        assert!(
+            d_fp <= 2.5e-2 && c_fp >= 0.9995,
+            "rows={rows} max_abs={d_fp:.6e} cos={c_fp:.7}"
+        );
     }
 }
