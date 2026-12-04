@@ -9,11 +9,15 @@ use tessera_lower::{
 };
 
 const THREADS: usize = 256;
-const NORM_THREADS: usize = 320;
+pub(super) const NORM_THREADS: usize = 320;
 const NORM_SMEM: usize = 40;
+pub(super) const NORM_INJ_SMEM: usize = 160;
 const MAX_HC: usize = 16;
+pub(super) const MAX_INJ: usize = 16;
 
-mod base {
+mod inject;
+
+pub(super) mod base {
     use super::{Draft, T, Tree, check_hc_post};
 
     tessera_lower::kernel_base! {
@@ -21,11 +25,12 @@ mod base {
         concrete {
             hcp_threads: HCP_THREADS = 256;
             hcp_norm_threads: HCP_NORM_THREADS = 320;
+            hcp_norm_min_blocks: HCP_NORM_MIN_BLOCKS = 3;
         }
     }
 
     const fn required(_: &Port) -> &'static [&'static str] {
-        &["hcp_threads", "hcp_norm_threads"]
+        &["hcp_threads", "hcp_norm_threads", "hcp_norm_min_blocks"]
     }
 
     pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
@@ -49,6 +54,10 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
 
 fn flag_bf16(flags: u8, bit: u8) -> bool {
     (flags & (1 << bit)) != 0
+}
+
+fn flag_form(flags: u8, bit: u8, f: &dyn Stored) -> bool {
+    form_bf16(f) == Some(flag_bf16(flags, bit))
 }
 
 fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
@@ -105,17 +114,15 @@ fn entry_name(norm: bool, gated: bool, flags: u8) -> &'static str {
 }
 
 fn hc_post_accepts(k: &HcPost, i: usize, f: &dyn Stored) -> bool {
-    let bit = match i {
-        0..=2 => i as u8,
-        3 if k.gated => 4,
-        4 if k.gated => 5,
-        _ => return false,
-    };
-    form_bf16(f) == Some(flag_bf16(k.flags, bit))
+    match i {
+        0..=2 => flag_form(k.flags, i as u8, f),
+        3 | 4 if k.gated => flag_form(k.flags, i as u8 + 1, f),
+        _ => false,
+    }
 }
 
 fn hc_post_emits(k: &HcPost, f: &dyn Stored) -> bool {
-    form_bf16(f) == Some(flag_bf16(k.flags, 3))
+    flag_form(k.flags, 3, f)
 }
 
 fn hc_post_launches(k: &HcPost, step: &Step) -> Vec<Launch> {
@@ -124,11 +131,9 @@ fn hc_post_launches(k: &HcPost, step: &Step) -> Vec<Launch> {
         down: 1,
         threads: THREADS,
     };
-    let mut args = vec![step.read(0), step.read(1), step.read(2)];
-    if k.gated {
-        args.push(step.read(3));
-        args.push(step.read(4));
-    }
+    let mut args: Vec<Arg> = (0..if k.gated { 5 } else { 3 })
+        .map(|i| step.read(i))
+        .collect();
     args.extend([
         step.out(),
         Arg::count(k.rows),
@@ -210,41 +215,34 @@ fn peel_gated_add(
     rows: usize,
     hidden: usize,
 ) -> Option<(T, T, T, bool, bool, bool)> {
-    if tree.root(y) {
-        return None;
-    }
-    let yn = tree.node(y);
+    let yn = (!tree.root(y)).then(|| tree.node(y))?;
     if yn.term != Term::Stage(Stage::Add) || yn.args.len() != 2 || yn.shape.is_empty() {
         return None;
     }
     let last = (yn.shape.len() - 1) as u32;
     let [a, b] = [yn.args[0], yn.args[1]];
     for (y_main, mul_t) in [(a, b), (b, a)] {
-        if tree.root(mul_t) {
-            continue;
-        }
         let mn = tree.node(mul_t);
-        if mn.term != Term::Stage(Stage::Mul) || mn.args.len() != 2 || mn.shape != yn.shape {
+        if tree.root(mul_t)
+            || mn.term != Term::Stage(Stage::Mul)
+            || mn.args.len() != 2
+            || mn.shape != yn.shape
+        {
             continue;
         }
         let [ma, mb] = [mn.args[0], mn.args[1]];
         for (y2, exp_t) in [(ma, mb), (mb, ma)] {
-            if tree.root(exp_t) {
-                continue;
-            }
             let en = tree.node(exp_t);
             let Term::Op(Op::View(View::Expand { axis, .. })) = en.term else {
                 continue;
             };
-            if axis != last || en.shape != yn.shape || en.args.len() != 1 {
+            if tree.root(exp_t) || axis != last || en.shape != yn.shape || en.args.len() != 1 {
                 continue;
             }
             let sig_t = en.args[0];
-            if tree.root(sig_t) {
-                continue;
-            }
             let sn = tree.node(sig_t);
-            if sn.term != Term::Stage(Stage::Act(Act::Sigmoid))
+            if tree.root(sig_t)
+                || sn.term != Term::Stage(Stage::Act(Act::Sigmoid))
                 || sn.args.len() != 1
                 || sn.shape.len() != yn.shape.len()
                 || sn.shape[last as usize] != 1
@@ -260,14 +258,13 @@ fn peel_gated_add(
             {
                 continue;
             }
-            let (Some(yb), Some(y2b), Some(gb)) = (
+            if let (Some(yb), Some(y2b), Some(gb)) = (
                 form_bf16(tree.node(y_main).form),
                 form_bf16(tree.node(y2).form),
                 form_bf16(tree.node(gate).form),
-            ) else {
-                continue;
-            };
-            return Some((y_main, y2, gate, yb, y2b, gb));
+            ) {
+                return Some((y_main, y2, gate, yb, y2b, gb));
+            }
         }
     }
     None
@@ -425,25 +422,21 @@ struct HcPostNorm {
 }
 
 fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
-    let bit = match i {
-        0..=3 => i as u8,
-        4 if k.gated => 6,
-        5 if k.gated => 7,
-        _ => return false,
-    };
-    form_bf16(f) == Some(flag_bf16(k.flags, bit))
+    match i {
+        0..=3 => flag_form(k.flags, i as u8, f),
+        4 | 5 if k.gated => flag_form(k.flags, i as u8 + 2, f),
+        _ => false,
+    }
 }
 
 fn hc_pn_emits(k: &HcPostNorm, f: &dyn Stored) -> bool {
-    form_bf16(f) == Some(flag_bf16(k.flags, 4))
+    flag_form(k.flags, 4, f)
 }
 
 fn hc_pn_emits_at(k: &HcPostNorm, output: usize, f: &dyn Stored) -> bool {
-    match output {
-        0 => form_bf16(f) == Some(flag_bf16(k.flags, 4)),
-        1 => form_bf16(f) == Some(flag_bf16(k.flags, 5)),
-        _ => false,
-    }
+    [4u8, 5u8]
+        .get(output)
+        .is_some_and(|&b| flag_form(k.flags, b, f))
 }
 
 fn hc_pn_launches(k: &HcPostNorm, step: &Step) -> Vec<Launch> {
@@ -452,11 +445,9 @@ fn hc_pn_launches(k: &HcPostNorm, step: &Step) -> Vec<Launch> {
         down: 1,
         threads: NORM_THREADS,
     };
-    let mut args = vec![step.read(0), step.read(1), step.read(2), step.read(3)];
-    if k.gated {
-        args.push(step.read(4));
-        args.push(step.read(5));
-    }
+    let mut args: Vec<Arg> = (0..if k.gated { 6 } else { 4 })
+        .map(|i| step.read(i))
+        .collect();
     args.extend([
         step.out_at(0),
         step.out_at(1),
@@ -505,29 +496,33 @@ fn valid_gain_shape(shape: &[usize], hc: usize, hidden: usize) -> bool {
     trimmed == [hc * hidden] || trimmed == [hc, hidden]
 }
 
-fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+struct PostNormMatch {
+    pm: PostMatch,
+    post_id: T,
+    rms_id: T,
+    gain_id: T,
+    eps: f32,
+    flags: u8,
+    gated: bool,
+}
+
+fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
     let add = tree.node(at);
     if add.term != Term::Stage(Stage::Add) {
         return None;
     }
     let hn_bf16 = form_bf16(add.form)?;
-    let [a, b] = add.args[..] else {
-        return None;
-    };
+    let [a, b] = add.args[..] else { return None };
     for (r_id, m_id) in [(a, b), (b, a)] {
-        if tree.root(m_id) {
-            continue;
-        }
         let mn = tree.node(m_id);
-        if mn.term != Term::Stage(Stage::Mul)
+        if tree.root(m_id)
+            || mn.term != Term::Stage(Stage::Mul)
             || mn.shape != add.shape
             || tree.node(r_id).shape != add.shape
         {
             continue;
         }
-        let [ma, mb] = mn.args[..] else {
-            continue;
-        };
+        let [ma, mb] = mn.args[..] else { continue };
         let gain_id = if ma == r_id {
             mb
         } else if mb == r_id {
@@ -539,13 +534,10 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
             continue;
         };
         let rms_id = peel_reshape_local(tree, r_id);
-        if tree.root(rms_id) {
-            continue;
-        }
         let Term::Stage(Stage::Rms { eps }) = tree.node(rms_id).term else {
             continue;
         };
-        if !eps.is_finite() || eps < 0.0 {
+        if tree.root(rms_id) || !eps.is_finite() || eps < 0.0 {
             continue;
         }
         let post_id = tree.node(rms_id).args[0];
@@ -564,13 +556,9 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
                 .checked_mul(pm.hc)
                 .and_then(|g| i32::try_from(g).ok())
                 .is_none()
-        {
-            continue;
-        }
-        // Bail when an intermediate node reads `post_id`.
-        if ((post_id.0 + 1)..at.0)
-            .map(T)
-            .any(|u| u != rms_id && tree.node(u).args.contains(&post_id))
+            || ((post_id.0 + 1)..at.0)
+                .map(T)
+                .any(|u| u != rms_id && tree.node(u).args.contains(&post_id))
         {
             continue;
         }
@@ -578,31 +566,47 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
             | (u8::from(gain_bf16) << 3)
             | (u8::from(hn_bf16) << 4)
             | (((pm.flags >> 3) & 1) << 5);
-        let (flags, gated, reads) = match pm.gated {
-            Some((y2, gate, y2b, gb)) => (
+        let (flags, gated) = match pm.gated {
+            Some((_, _, y2b, gb)) => (
                 base_flags | (u8::from(y2b) << 6) | (u8::from(gb) << 7),
                 true,
-                vec![pm.hyper, pm.y, pm.inj, gain_id, y2, gate],
             ),
-            None => (base_flags, false, vec![pm.hyper, pm.y, pm.inj, gain_id]),
+            None => (base_flags, false),
         };
-        let target = Target {
-            rows: pm.rows as u64,
-            chip: &tree.chip,
-        };
-        let kernel = HcPostNorm {
-            rows: pm.rows,
-            hc: pm.hc,
-            hidden: pm.hidden,
+        return Some(PostNormMatch {
+            pm,
+            post_id,
+            rms_id,
+            gain_id,
             eps,
             flags,
             gated,
-            tune: PORT.tune(&tree.knobs, &target),
-        };
-        let draft = Draft::new(kernel, reads, pm.total).also(post_id, pm.total);
-        return Some(Ok(vec![draft]));
+        });
     }
     None
+}
+
+fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let m = match_hc_post_norm(tree, at)?;
+    let reads = match m.pm.gated {
+        Some((y2, gate, _, _)) => vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id, y2, gate],
+        None => vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id],
+    };
+    let target = Target {
+        rows: m.pm.rows as u64,
+        chip: &tree.chip,
+    };
+    let kernel = HcPostNorm {
+        rows: m.pm.rows,
+        hc: m.pm.hc,
+        hidden: m.pm.hidden,
+        eps: m.eps,
+        flags: m.flags,
+        gated: m.gated,
+        tune: PORT.tune(&tree.knobs, &target),
+    };
+    let draft = Draft::new(kernel, reads, m.pm.total).also(m.post_id, m.pm.total);
+    Some(Ok(vec![draft]))
 }
 
 cuda_rule!("cuda_hc_post_norm", check = check_hc_post_norm);
