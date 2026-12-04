@@ -388,6 +388,7 @@ static __device__ __forceinline__ void gqa256_f32_body(
         prim::block_sync();
         float my_sc_a = attn_neg_inf(), my_sc_b = attn_neg_inf();
         if (has_a) {
+#pragma unroll 1
             for (u32 t = 0u; t < TK; t++) {
                 if (((vmask >> t) & 1u) == 0u) continue;
                 float4 k0, k1;
@@ -430,6 +431,7 @@ static __device__ __forceinline__ void gqa256_f32_body(
         if (has_a) {
             gqa_f32_rescale8<KV_FMT>(oa, scaled_a, old_sa);
             if (has_b) gqa_f32_rescale8<KV_FMT>(ob, scaled_b, old_sb);
+#pragma unroll 1
             for (u32 t = 0u; t < TK; t++) {
                 if (((vmask >> t) & 1u) == 0u) continue;
                 float wa = __shfl_sync(0xFFFFFFFFu, my_wa, t);
