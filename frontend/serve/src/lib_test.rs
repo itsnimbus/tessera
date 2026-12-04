@@ -228,7 +228,7 @@ fn spec_load(
     let settings = host_settings();
     let mut engine = open_engine(&g, &weights(&g, &mut Noise(3)), 32, &recipe, &settings);
     let mut options = Options::default();
-    options.given.insert("--tune", String::new());
+    options.given.insert("--tune", vec![String::new()]);
     if let Some(peers) = peers {
         options.ranks.flag("--peers", peers).unwrap();
     }

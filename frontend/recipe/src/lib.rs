@@ -224,6 +224,15 @@ impl Recipe {
                 toml::Value::Boolean(false) => {}
                 toml::Value::Boolean(true) => flags.push((flag, None)),
                 toml::Value::String(s) => flags.push((flag, Some(s.clone()))),
+                toml::Value::Array(items) => {
+                    for item in items {
+                        let text = match item {
+                            toml::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        flags.push((flag.clone(), Some(text)));
+                    }
+                }
                 other => flags.push((flag, Some(other.to_string()))),
             }
         }

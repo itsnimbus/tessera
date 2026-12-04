@@ -43,6 +43,7 @@ pub(super) const SPEC_LEN: Flag = Flag {
     name: "--spec-len",
     value: "<k>",
     check: |v| v.parse::<usize>().is_ok_and(|k| k > 0),
+    repeat: false,
 };
 
 /// Default adaptive spec length for multi-slot sparse MoE.

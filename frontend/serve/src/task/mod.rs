@@ -49,6 +49,8 @@ pub struct Flag {
     pub value: &'static str,
     /// Whether a value is good.
     pub check: fn(&str) -> bool,
+    /// Whether repeating the flag appends values.
+    pub repeat: bool,
 }
 
 impl Flag {
@@ -60,20 +62,45 @@ impl Flag {
     /// A flag with any text as its value.
     pub const fn text(name: &'static str, value: &'static str) -> Flag {
         let check = |_: &str| true;
-        Flag { name, value, check }
+        Flag {
+            name,
+            value,
+            check,
+            repeat: false,
+        }
+    }
+
+    /// A repeatable flag validated by `check`.
+    pub const fn many(name: &'static str, value: &'static str, check: fn(&str) -> bool) -> Flag {
+        Flag {
+            name,
+            value,
+            check,
+            repeat: true,
+        }
     }
 
     /// A flag whose value is a count.
     pub const fn count(name: &'static str, value: &'static str) -> Flag {
         let check = |v: &str| v.parse::<usize>().is_ok();
-        Flag { name, value, check }
+        Flag {
+            name,
+            value,
+            check,
+            repeat: false,
+        }
     }
 
     /// The usage text for this flag.
     pub fn usage(&self) -> String {
-        match self.value {
+        let base = match self.value {
             "" => format!("[{}]", self.name),
             value => format!("[{} {value}]", self.name),
+        };
+        if self.repeat {
+            format!("{base}...")
+        } else {
+            base
         }
     }
 }
@@ -157,7 +184,16 @@ impl<'a> Load<'a> {
 
     /// The value of a flag an entry owns.
     pub fn given(&self, flag: &str) -> Option<&str> {
-        self.options.given.get(flag).map(String::as_str)
+        self.options
+            .given
+            .get(flag)
+            .and_then(|v| v.last())
+            .map(String::as_str)
+    }
+
+    /// All values of a repeatable flag an entry owns.
+    pub fn all(&self, flag: &str) -> &[String] {
+        self.options.given.get(flag).map_or(&[], Vec::as_slice)
     }
 
     /// Whether a switch is given.

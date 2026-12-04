@@ -29,6 +29,7 @@ super::entry!(Entry {
             name: "--mtp",
             value: "<k>",
             check: |v| v.parse::<usize>().is_ok_and(|depth| depth > 0),
+            repeat: false,
         },
         ADAPTIVE,
         SPEC_LEN,

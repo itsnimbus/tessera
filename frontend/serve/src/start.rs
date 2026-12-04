@@ -64,7 +64,7 @@ pub struct Options {
     /// The `--task` value, one the registry lists.
     pub(crate) task: &'static str,
     /// Values of the flags task entries own. Switches hold "".
-    pub(crate) given: BTreeMap<&'static str, String>,
+    pub(crate) given: BTreeMap<&'static str, Vec<String>>,
     /// Unknown request fields refuse the request.
     pub strict: bool,
     /// Fail lowering unless the favored rule covers a step.
@@ -170,7 +170,10 @@ impl Options {
 
     /// Optional `--manifest` value from recipe or flags.
     pub fn manifest(&self) -> Option<&str> {
-        self.given.get("--manifest").map(String::as_str)
+        self.given
+            .get("--manifest")
+            .and_then(|v| v.last())
+            .map(String::as_str)
     }
 
     /// Takes a flag with no value. `false` if unknown.
@@ -186,7 +189,7 @@ impl Options {
             "--attic" => self.attic = true,
             _ => match task::owned(flag) {
                 Some(owned) if owned.value.is_empty() => {
-                    self.given.insert(owned.name, String::new());
+                    self.given.insert(owned.name, vec![String::new()]);
                 }
                 _ => return false,
             },
@@ -279,7 +282,11 @@ impl Options {
             "--task" => self.task = task::names().into_iter().find(|t| *t == value)?,
             _ => match task::owned(flag) {
                 Some(owned) if !owned.value.is_empty() && (owned.check)(&value) => {
-                    self.given.insert(owned.name, value);
+                    if owned.repeat {
+                        self.given.entry(owned.name).or_default().push(value);
+                    } else {
+                        self.given.insert(owned.name, vec![value]);
+                    }
                 }
                 Some(_) => return None,
                 None => return self.ranks.flag(flag, &value),

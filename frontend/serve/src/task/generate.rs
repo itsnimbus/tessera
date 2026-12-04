@@ -758,6 +758,7 @@ pub(crate) fn config_with_vision(o: &Options, settings: &Settings) -> tessera_bu
     if let Some(path) = o
         .given
         .get("--vision-path")
+        .and_then(|v| v.last())
         .map(std::path::PathBuf::from)
         .or_else(|| settings.vision_path.clone())
     {
