@@ -903,11 +903,8 @@ impl Engine {
                     Tensor::u32(vec![wanted, k], ids)
                 }
                 role @ Role::Ple => {
-                    let Some(ple) = &mut self.ple else {
+                    if self.ple.is_none() {
                         return Err(Error::Port { entry, role });
-                    };
-                    if !ple.is_busy() {
-                        ple.warm_cache(rows.to_vec());
                     }
                     ple_feeds.push(feeds.len());
                     Tensor::f32(vec![], Vec::new())
@@ -922,6 +919,13 @@ impl Engine {
         }
         if masks.is_some() || edits.is_some() {
             return Err(Error::Mask);
+        }
+        if !ple_feeds.is_empty()
+            && (rows.len() > 16 || self.plans.len() == 0)
+            && let Some(ple) = &mut self.ple
+            && !ple.is_busy()
+        {
+            ple.warm_cache(rows.to_vec());
         }
         let start = Instant::now();
         let (plan, bound) = self.plans.wanting(

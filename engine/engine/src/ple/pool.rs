@@ -9,16 +9,16 @@ use std::sync::{Arc, Condvar, Mutex};
 /// Persistent reader workers (plus caller) saturating NVMe queue depth.
 const READ_WORKERS: usize = 31;
 
-/// Hints random-access I/O so Linux skips sequential readahead.
+/// Below this span count Linux `WILLNEED` beats waking worker threads.
+const WILLNEED_MAX_SPANS: usize = 256;
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
-pub(super) fn advise_random(file: &File) {
+fn fadvise(file: &File, offset: i64, len: i64, advice: std::ffi::c_int) {
     use std::ffi::c_int;
     use std::os::fd::AsRawFd;
-
-    const POSIX_FADV_RANDOM: c_int = 1;
 
     unsafe extern "C" {
         fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
@@ -26,8 +26,17 @@ pub(super) fn advise_random(file: &File) {
 
     // SAFETY: `file` owns the descriptor during the call.
     unsafe {
-        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+        let _ = posix_fadvise(file.as_raw_fd(), offset, len, advice);
     }
+}
+
+/// Hints random-access I/O so Linux skips sequential readahead.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(super) fn advise_random(file: &File) {
+    fadvise(file, 0, 0, 1);
 }
 
 #[cfg(not(all(
@@ -35,6 +44,17 @@ pub(super) fn advise_random(file: &File) {
     any(target_arch = "aarch64", target_arch = "x86_64")
 )))]
 pub(super) fn advise_random(_file: &File) {}
+
+/// Queues async page-cache readahead for a small span batch.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+fn advise_willneed(file: &File, at: u64, bytes: usize) {
+    if let (Ok(off), Ok(len)) = (i64::try_from(at), i64::try_from(bytes)) {
+        fadvise(file, off, len, 3);
+    }
+}
 
 pub(crate) struct Span {
     pub(crate) at: u64,
@@ -307,6 +327,23 @@ pub(super) fn read_multi(pool: &mut Option<ReadPool>, spans: &[MultiSpan]) -> io
     if spans.len() <= 1 {
         for m in spans {
             // SAFETY: Single-span fallback reads directly into owned slice.
+            let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
+            // SAFETY: Caller keeps all files alive across `read_multi`.
+            unsafe { &*m.file }.read_exact_at(dst, m.at)?;
+        }
+        return Ok(());
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if spans.len() <= WILLNEED_MAX_SPANS {
+        for m in spans {
+            // SAFETY: Caller keeps all files alive across `read_multi`.
+            advise_willneed(unsafe { &*m.file }, m.at, m.bytes);
+        }
+        for m in spans {
+            // SAFETY: Each entry owns a disjoint buffer slice.
             let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
             // SAFETY: Caller keeps all files alive across `read_multi`.
             unsafe { &*m.file }.read_exact_at(dst, m.at)?;

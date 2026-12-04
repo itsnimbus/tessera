@@ -1,4 +1,4 @@
-use super::pool::{ReadPool, ReadTask, Span, drain_spans};
+use super::pool::{MultiSpan, ReadPool, ReadTask, Span, drain_spans, read_multi};
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -116,4 +116,30 @@ fn warm_cache_hits() {
     assert_eq!(got.floats().unwrap(), want.floats().unwrap());
     // All `actual` rows were warmed, so `fill` reads nothing.
     assert_eq!(warmed.table_stats(0).1, 0);
+}
+
+#[test]
+fn ple_read_multi_threshold() {
+    let dir = tessera_testkit::scratch(&format!("{}-ple-multi", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("multi.bin");
+    let raw: Vec<u8> = (0..300 * 16).map(|i| (i * 37 % 251) as u8).collect();
+    std::fs::write(&path, &raw).unwrap();
+    let file = File::open(&path).unwrap();
+    let mut pool = None;
+    for count in [1usize, 16, 256, 300] {
+        let mut buf = vec![0u8; count * 16];
+        let spans: Vec<MultiSpan> = (0..count)
+            .map(|i| MultiSpan {
+                file: &file,
+                at: (i * 16) as u64,
+                bytes: 16,
+                // SAFETY: Each span covers a disjoint 16-byte slice of `buf`.
+                dst: unsafe { buf.as_mut_ptr().add(i * 16) },
+            })
+            .collect();
+        read_multi(&mut pool, &spans).unwrap();
+        assert_eq!(buf, raw[..count * 16]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
