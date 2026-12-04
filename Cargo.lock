@@ -2314,6 +2314,7 @@ name = "tessera-cuda-rocm-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-cuda-attention",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",

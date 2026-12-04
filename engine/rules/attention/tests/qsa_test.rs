@@ -28,6 +28,7 @@ fn qsa_cfg(compress: u32, budget: u32, mrope: Option<QsaMrope>) -> Qsa {
         eps: 1e-6,
         ragged: false,
         mrope,
+        block_cache: None,
     }
 }
 
@@ -449,6 +450,152 @@ fn qsa_ragged_matches_whole() {
                     let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
                     let got = runner.run(&views).unwrap();
                     check_chunk(&got, &want, ctx, picks, chunk, 1e-4, &tag);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn qsa_cached_matches_interp() {
+    use tessera_graph::DimName::{HeadDim, KvHeads};
+    const IBD: DimName = DimName::named("IndexBlockDim");
+    let mk_graph = |seqs: u64, ctx: u64, cfg: Qsa, cached: bool| -> Graph {
+        let mut dims = vec![
+            Dim::fixed(Seqs, seqs),
+            Dim::bounded(Context, ctx),
+            Dim::fixed(Heads, 4),
+            Dim::fixed(KvHeads, 2),
+            Dim::fixed(HeadDim, 8),
+            Dim::fixed(INDEX_HEADS, 2),
+            Dim::fixed(INDEX_DIM, 8),
+            Dim::fixed(IBD, 4),
+            Dim::bounded(Rows, seqs * ctx),
+        ];
+        if cfg.mrope.is_some() {
+            dims.push(Dim::fixed(INDEX_ROPE, u64::from(cfg.rotary)));
+        }
+        let m = Model::new(dims);
+        let mk = |role, ty| Port { role, ty };
+        let mut ports = vec![
+            mk(
+                Role::Tokens,
+                TensorType::new([Rows, Heads, HeadDim], DType::F32),
+            ),
+            mk(
+                Role::Tokens,
+                TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
+            ),
+            mk(
+                Role::Tokens,
+                TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
+            ),
+            mk(
+                Role::Tokens,
+                TensorType::new([Rows, INDEX_HEADS, INDEX_DIM], DType::F32),
+            ),
+            mk(Role::Tokens, TensorType::new([Rows, INDEX_DIM], DType::F32)),
+            mk(Role::Slots, TensorType::new([Rows], DType::U32)),
+            mk(Role::Positions, TensorType::new([Rows], DType::U32)),
+        ];
+        if cfg.mrope.is_some() {
+            ports.push(Port {
+                role: Role::Positions,
+                ty: TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
+            });
+        }
+        let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+        let (q, k, v) = (
+            ins.next().unwrap(),
+            ins.next().unwrap(),
+            ins.next().unwrap(),
+        );
+        let (qi, kr) = (ins.next().unwrap(), ins.next().unwrap());
+        let (slots, pos) = (ins.next().unwrap(), ins.next().unwrap());
+        let mr = ins.next();
+        let kn = m.weight(
+            &[PathSeg::Field("k_norm".into())],
+            TensorType::new([INDEX_DIM], DType::F32),
+        );
+        let kk = m.kept(TensorType::new(
+            [Seqs, Context, KvHeads, HeadDim],
+            DType::F32,
+        ));
+        let kv = m.kept(TensorType::new(
+            [Seqs, Context, KvHeads, HeadDim],
+            DType::F32,
+        ));
+        let ki = m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32));
+        let bk = m.kept(TensorType::new([Seqs, Context, IBD], DType::F32));
+        let by = [&slots, &pos];
+        let k_all = k.append(&kk, by);
+        let v_all = v.append(&kv, by);
+        let kr_all = kr.append(&ki, by);
+        let mr_all = mr.as_ref().map(|mr_in| {
+            let km = m.kept(TensorType::new(
+                vec![Seqs.into(), Context.into(), 3u64.into()],
+                DType::U32,
+            ));
+            mr_in.append(&km, by)
+        });
+        let picked = if cached {
+            m.qsa_rows_mrope_cached(cfg, [&qi, &kr_all, &kn], by, mr_all.as_ref(), &bk)
+        } else {
+            m.qsa_rows_mrope(cfg, [&qi, &kr_all, &kn], by, mr_all.as_ref())
+        };
+        let out = m.attend_rows(Mask::Causal, 0.25, [&q, &k_all, &v_all], by, Some(&picked));
+        m.finish([(Role::Logits, &out), (Role::Keys, &picked)])
+    };
+    let inter = Some(QsaMrope {
+        sections: [2, 1, 1],
+        interleaved: true,
+    });
+    for mrope in [None, inter] {
+        let cfg = qsa_cfg(2, 4, mrope);
+        let g = mk_graph(2, 10, cfg, true);
+        let sizes = [(Seqs, 2), (Context, 10), (Rows, 2)];
+        let mut rng = Noise(77 + u64::from(mrope.is_some()));
+        let w: Vec<Tensor> = g
+            .weights
+            .iter()
+            .map(|w| fill(&g, &w.ty, &sizes, &mut rng).unwrap())
+            .collect();
+        let mut store = Store::default();
+        let mut chunks = Vec::new();
+        for step in 0..5usize {
+            let p0 = (step * 2) as u32;
+            let p1 = p0 + 1;
+            let mut feeds = Vec::new();
+            for p in &g.entries[0].inputs[..5] {
+                feeds.push(fill(&g, &p.ty, &sizes, &mut rng).unwrap());
+            }
+            feeds.push(Tensor::u32(vec![2], vec![0, 0]));
+            feeds.push(Tensor::u32(vec![2], vec![p0, p1]));
+            if mrope.is_some() {
+                feeds.push(Tensor::u32(
+                    vec![2, 3],
+                    vec![p0, p0 + 1, p0 + 2, p1, p1 + 2, p1 + 4],
+                ));
+            }
+            let want = run_kept(&g, &w, &mut store, 0, &feeds).unwrap();
+            chunks.push((feeds, want));
+        }
+        for settings in runs() {
+            for paged in [false, true] {
+                let mut dev = Device::guess(&settings);
+                dev.kept = if paged { &kept::PAGED16 } else { kept::DENSE };
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                let mut rt = open(plan, &settings).unwrap();
+                rt.load(0, w[0].view()).unwrap();
+                for (ci, (feeds, want)) in chunks.iter().enumerate() {
+                    let vs: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                    let got = rt.run(&vs).unwrap();
+                    assert_eq!(
+                        got[1].indices().unwrap(),
+                        want[1].indices().unwrap(),
+                        "mrope={} paged={paged} chunk={ci}",
+                        mrope.is_some()
+                    );
                 }
             }
         }

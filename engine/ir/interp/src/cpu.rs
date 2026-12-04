@@ -886,3 +886,103 @@ pub(crate) fn gather(table: &Tensor, ids: &Tensor, first: usize) -> Result<Tenso
     shape.extend_from_slice(&table.shape[1..]);
     Ok(Tensor::from_bytes(shape, table.dtype(), &out))
 }
+
+/// Each row's largest finite entries, best first.
+pub(crate) fn top_k(x: &Tensor, k: usize, first: usize, whole: usize) -> Result<Tensor, Error> {
+    let (_, width) = x.rows();
+    let mut ids = Vec::with_capacity(x.len() / width.max(1) * k);
+    for row in x.floats()?.chunks(width.max(1)) {
+        let mut order: Vec<usize> = (0..width).filter(|i| row[*i] > f32::NEG_INFINITY).collect();
+        // A stable sort keeps the lower index. 0.0 ties -0.0.
+        order.sort_by(|a, b| {
+            row[*b]
+                .partial_cmp(&row[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut picks: Vec<u32> = order
+            .into_iter()
+            .take(k)
+            .map(|i| (first + i) as u32)
+            .collect();
+        // Spare slots hold the whole row width.
+        picks.resize(k, whole as u32);
+        ids.extend(picks);
+    }
+    let mut shape = x.shape.clone();
+    *shape.last_mut().expect("verified rank") = k;
+    Ok(Tensor::u32(shape, ids))
+}
+
+/// Scores over `[.., queries, keys]` a query cannot see become -inf.
+pub(crate) fn masked(mask: Mask, x: &Tensor) -> Result<Tensor, Error> {
+    let rank = x.shape.len();
+    let (queries, keys) = (x.shape[rank - 2], x.shape[rank - 1]);
+    let past = keys.saturating_sub(queries);
+    let mut out = x.floats()?.to_vec();
+    for (r, row) in out.chunks_mut(keys).enumerate() {
+        let (from, to) = seen(mask, past + r % queries, keys);
+        for (j, v) in row.iter_mut().enumerate() {
+            if !(from..to).contains(&j) {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+    }
+    Ok(Tensor::f32(x.shape.clone(), out))
+}
+
+/// Elements `start..start + len` along axis `a`.
+pub(crate) fn slice(x: &Tensor, a: usize, start: usize, len: usize) -> Tensor {
+    let outer: usize = x.shape[..a].iter().product();
+    let inner: usize = x.shape[a + 1..].iter().product();
+    let n = x.shape[a];
+    let at = (0..outer).flat_map(move |o| {
+        (start..start + len).flat_map(move |j| (0..inner).map(move |i| (o * n + j) * inner + i))
+    });
+    let mut shape = x.shape.clone();
+    shape[a] = len;
+    x.pick(shape, at)
+}
+
+/// Size-one axis `a` repeated `to` times.
+pub(crate) fn expand(x: &Tensor, a: usize, to: usize) -> Tensor {
+    let inner: usize = x.shape[a + 1..].iter().product();
+    let outer: usize = x.shape[..a].iter().product();
+    let at = (0..outer).flat_map(move |o| (0..to).flat_map(move |_| o * inner..(o + 1) * inner));
+    let mut shape = x.shape.clone();
+    shape[a] = to;
+    x.pick(shape, at)
+}
+
+/// Each row of `a`, then the row of `b`.
+pub(crate) fn concat(a: &Tensor, b: &Tensor) -> Result<Tensor, Error> {
+    let (rows, n) = a.rows();
+    let m = b.rows().1;
+    let (xs, ys) = (a.floats()?, b.floats()?);
+    let mut out = Vec::with_capacity(rows * (n + m));
+    for r in 0..rows {
+        out.extend_from_slice(&xs[r * n..(r + 1) * n]);
+        out.extend_from_slice(&ys[r * m..(r + 1) * m]);
+    }
+    let mut shape = a.shape.clone();
+    *shape.last_mut().expect("verified rank") = n + m;
+    Ok(Tensor::f32(shape, out))
+}
+
+pub(crate) fn permute(x: &Tensor, order: &[u32]) -> Tensor {
+    let rank = x.shape.len();
+    let mut strides = vec![1; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1] * x.shape[d + 1];
+    }
+    let shape: Vec<usize> = order.iter().map(|&d| x.shape[d as usize]).collect();
+    let total: usize = shape.iter().product();
+    let at = (0..total).map(|mut flat| {
+        let mut offset = 0;
+        for d in (0..rank).rev() {
+            offset += (flat % shape[d]) * strides[order[d] as usize];
+            flat /= shape[d];
+        }
+        offset
+    });
+    x.pick(shape.clone(), at)
+}

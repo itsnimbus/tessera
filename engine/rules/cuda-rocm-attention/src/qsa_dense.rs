@@ -469,7 +469,7 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         kv_form,
         entry,
     };
-    // Absorb private QSA while keeping index cache appends live.
+    // Absorb private uncached QSA while keeping appends live.
     let mut reads = vec![
         Read::Node(q),
         Read::Node(k),
@@ -478,7 +478,11 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         Read::Node(positions),
         Read::Node(sinks),
     ];
-    if !tree.root(ids) && tree.leaf(qsa_node.args[2]) && qsa_op.mrope.is_none() {
+    if qsa_op.block_cache.is_none()
+        && !tree.root(ids)
+        && tree.leaf(qsa_node.args[2])
+        && qsa_op.mrope.is_none()
+    {
         reads.push(Read::Node(qsa_node.args[0]));
         reads.push(Read::Node(qsa_node.args[1]));
     } else {

@@ -14,6 +14,7 @@ tessera-lower = { workspace = true }
 [dev-dependencies]
 tessera-run-device = { workspace = true }
 tessera-attention = { workspace = true }
+tessera-cuda-attention = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-run = { workspace = true }

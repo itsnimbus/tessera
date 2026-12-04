@@ -305,6 +305,7 @@ impl Model {
         mrope: Option<&Tensor>,
     ) -> Tensor {
         qsa.ragged = false;
+        qsa.block_cache = None;
         let args: Vec<&Tensor> = [q, k, k_norm].into_iter().chain(mrope).collect();
         push(&self.g, Op::Qsa(qsa), &args)
     }
@@ -323,6 +324,36 @@ impl Model {
         mrope: Option<&Tensor>,
     ) -> Tensor {
         qsa.ragged = true;
+        qsa.block_cache = None;
+        let args: Vec<&Tensor> = [q, k, k_norm, slots, positions]
+            .into_iter()
+            .chain(mrope)
+            .collect();
+        push(&self.g, Op::Qsa(qsa), &args)
+    }
+
+    /// Ragged QSA indexer updating a persistent block-key cache.
+    pub fn qsa_rows_cached(
+        &self,
+        qsa: Qsa,
+        qkn: [&Tensor; 3],
+        by: [&Tensor; 2],
+        block_cache: &Kept,
+    ) -> Tensor {
+        self.qsa_rows_mrope_cached(qsa, qkn, by, None, block_cache)
+    }
+
+    /// Ragged QSA indexer with optional M-RoPE and persistent block-key cache.
+    pub fn qsa_rows_mrope_cached(
+        &self,
+        mut qsa: Qsa,
+        [q, k, k_norm]: [&Tensor; 3],
+        [slots, positions]: [&Tensor; 2],
+        mrope: Option<&Tensor>,
+        block_cache: &Kept,
+    ) -> Tensor {
+        qsa.ragged = true;
+        qsa.block_cache = Some(block_cache.0);
         let args: Vec<&Tensor> = [q, k, k_norm, slots, positions]
             .into_iter()
             .chain(mrope)

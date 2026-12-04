@@ -266,6 +266,9 @@ pub struct Qsa {
     /// Multi-axis rotary configuration for block keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mrope: Option<QsaMrope>,
+    /// Kept compressed block key cache `[Seqs, Context, D / compress]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_cache: Option<u32>,
 }
 
 impl Qsa {

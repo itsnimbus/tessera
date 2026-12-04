@@ -1,6 +1,7 @@
 //! Tests for `fast_qsa_dense_attend` selection, absorption, and CUDA parity.
 
 use tessera_attention as _;
+use tessera_cuda_attention as _;
 use tessera_cuda_rocm_attention::cuda_qsa_dense_source;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
@@ -17,6 +18,7 @@ use tessera_trace::Model;
 
 const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 const INDEX_DIM: DimName = DimName::named("IndexDim");
+const INDEX_BLOCK_DIM: DimName = DimName::named("IndexBlockDim");
 
 fn cuda_platform_arch(arch: &str) -> Platform {
     let mut limits = Limits::assumed();
@@ -68,6 +70,7 @@ fn qsa_cfg(compress: u32, budget: u32) -> Qsa {
         eps: 1e-6,
         ragged: false,
         mrope: None,
+        block_cache: None,
     }
 }
 
@@ -90,6 +93,8 @@ struct RaggedSpec {
     cfg: Qsa,
     sink_mode: u8,
     emit_picked: bool,
+    block_cache: bool,
+    idx_dim: u64,
 }
 
 impl Default for RaggedSpec {
@@ -106,12 +111,14 @@ impl Default for RaggedSpec {
             cfg: qsa_cfg(4, 2048),
             sink_mode: 0,
             emit_picked: false,
+            block_cache: false,
+            idx_dim: 16,
         }
     }
 }
 
 fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
-    let dims = vec![
+    let mut dims = vec![
         Dim::bounded(Seqs, s.seqs),
         Dim::bounded(Context, s.ctx),
         Dim::bounded(Rows, s.rows),
@@ -119,8 +126,14 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
         Dim::fixed(KvHeads, s.kv_heads),
         Dim::fixed(HeadDim, s.dim),
         Dim::fixed(INDEX_HEADS, 2),
-        Dim::fixed(INDEX_DIM, 16),
+        Dim::fixed(INDEX_DIM, s.idx_dim),
     ];
+    if s.block_cache {
+        dims.push(Dim::fixed(
+            INDEX_BLOCK_DIM,
+            s.idx_dim / u64::from(s.cfg.compress),
+        ));
+    }
     let m = Model::new(dims);
     let kn = m.weight(
         &[PathSeg::Field("k_norm".into())],
@@ -141,6 +154,12 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
         [Seqs, Context, KvHeads, HeadDim],
         DType::F32,
     ));
+    let bk_kept = s.block_cache.then(|| {
+        m.kept(TensorType::new(
+            [Seqs, Context, INDEX_BLOCK_DIM],
+            DType::F32,
+        ))
+    });
 
     let (out, picked) = if s.sink_mode > 0 {
         let sink_p = if s.sink_mode == 1 {
@@ -156,7 +175,10 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
         let kr_all = kr.append(&kr_kept, by);
         let k_all = k.append(&k_kept, by);
         let v_all = v.append(&v_kept, by);
-        let picked = m.qsa_rows(s.cfg, [&qi, &kr_all, &kn], by);
+        let picked = match &bk_kept {
+            Some(bk) => m.qsa_rows_cached(s.cfg, [&qi, &kr_all, &kn], by, bk),
+            None => m.qsa_rows(s.cfg, [&qi, &kr_all, &kn], by),
+        };
         let out = m.attend_rows_sinks(
             s.mask,
             s.scale,
@@ -175,7 +197,10 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
         let kr_all = kr.append(&kr_kept, by);
         let k_all = k.append(&k_kept, by);
         let v_all = v.append(&v_kept, by);
-        let picked = m.qsa_rows(s.cfg, [&qi, &kr_all, &kn], by);
+        let picked = match &bk_kept {
+            Some(bk) => m.qsa_rows_cached(s.cfg, [&qi, &kr_all, &kn], by, bk),
+            None => m.qsa_rows(s.cfg, [&qi, &kr_all, &kn], by),
+        };
         let out = m.attend_rows(s.mask, s.scale, [&q, &k_all, &v_all], by, Some(&picked));
         (out, picked)
     };
@@ -426,6 +451,32 @@ fn qsa_dense_absorption() {
             .any(|s| s.kernel.name().contains("qsa") && s.kernel.name() != "fast_qsa_dense_attend"),
         "expected Op::Qsa preserved when picked is an output"
     );
+
+    // Keep cached block_cache live across short/long and wide dims.
+    let kept_sig = |p: &tessera_lower::Plan| {
+        let mut s: Vec<_> = p
+            .kept
+            .iter()
+            .zip(&p.kept_info)
+            .map(|((id, sl), i)| (*id, sl.form.name(), i.width, i.page_rows, i.sparse))
+            .collect();
+        s.sort_by_key(|x| x.0);
+        s
+    };
+    for (idx_dim, want_k) in [(16, "fast_qsa_keys_inc"), (516, "qsa_keys")] {
+        let gc = ragged_qsa_graph(RaggedSpec {
+            ctx: 4096,
+            rows: 2048,
+            block_cache: true,
+            idx_dim,
+            ..Default::default()
+        });
+        let ps = lower(&gc, 0, &[(Seqs, 1), (Context, 2048), (Rows, 2048)], &dev).unwrap();
+        let pl = lower(&gc, 0, &[(Seqs, 1), (Context, 4096), (Rows, 1)], &dev).unwrap();
+        assert!(has_step(&ps, "fast_qsa_dense_attend") && has_step(&ps, want_k));
+        assert!(has_step(&pl, want_k) && kept_sig(&ps).len() == 4);
+        assert_eq!(kept_sig(&ps), kept_sig(&pl));
+    }
 }
 
 #[test]

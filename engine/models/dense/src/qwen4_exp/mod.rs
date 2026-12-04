@@ -8,8 +8,8 @@ use crate::qwen35::{
     DeltaNet, Full, KEY_DIM, KEY_HEADS, L2_EPS, Mixing, VALUE_DIM, VALUE_HEADS, norm, rotate_head,
 };
 use config::{
-    GDN_HIST, HC, HC_RANK, INDEX_DIM, INDEX_HEADS, INDEX_NOPE, PLE_DIM, PLE_HIST, PLE_LAYERS,
-    PLE_WINDOW, SHARED_FFN,
+    GDN_HIST, HC, HC_RANK, INDEX_BLOCK_DIM, INDEX_DIM, INDEX_HEADS, INDEX_NOPE, PLE_DIM, PLE_HIST,
+    PLE_LAYERS, PLE_WINDOW, SHARED_FFN,
 };
 use tessera_models_core::shared::{
     Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, Steps, Swiglu, TapSink,
@@ -167,7 +167,12 @@ impl Pass<'_> {
             .map(|(r, _)| (r, self.c.mrope_section, self.c.mrope_interleaved));
         rotate_head(t, self.pos, mr, self.c.rope_theta, nope)
     }
-    fn pick_qsa(&self, ix: &QsaIndexer, h: &Tensor, step: Option<(&Kept, &Tensor)>) -> Tensor {
+    fn pick_qsa(
+        &self,
+        ix: &QsaIndexer,
+        h: &Tensor,
+        step: Option<(&Kept, Option<&Kept>, &Tensor)>,
+    ) -> Tensor {
         let (c, cfg) = (self.c, self.c.qsa.expect("qsa configured"));
         let axis = self.lead.len() as u32;
         let q_width = INDEX_HEADS * INDEX_DIM;
@@ -193,28 +198,35 @@ impl Pass<'_> {
                 sections: c.mrope_section,
                 interleaved: c.mrope_interleaved,
             }),
+            block_cache: None,
         };
         let kn = ix.k_norm.stored();
-        let Some((idx_kept, slots)) = step else {
+        let Some((idx_kept, blk_kept, slots)) = step else {
             return self.m.qsa_mrope(op, [&q_idx, &k_raw, kn], mr_keys);
         };
         let by = [slots, self.pos];
-        self.m
-            .qsa_rows_mrope(op, [&q_idx, &k_raw.append(idx_kept, by), kn], by, mr_keys)
+        let k_app = k_raw.append(idx_kept, by);
+        match blk_kept {
+            Some(bk) => self
+                .m
+                .qsa_rows_mrope_cached(op, [&q_idx, &k_app, kn], by, mr_keys, bk),
+            None => self.m.qsa_rows_mrope(op, [&q_idx, &k_app, kn], by, mr_keys),
+        }
     }
 
+    #[allow(clippy::type_complexity)]
     fn full(
         &self,
         a: &FullAttn,
         h: &Tensor,
-        step: Option<(&Kept, &Kept, Option<&Kept>, &Tensor)>,
+        step: Option<(&Kept, &Kept, Option<&Kept>, Option<&Kept>, &Tensor)>,
     ) -> Tensor {
         let (f, c) = (&a.full, self.c);
         let picked = a.indexer.as_ref().map(|ix| {
             self.pick_qsa(
                 ix,
                 h,
-                step.map(|(_, _, ik, sl)| (ik.expect("qsa index"), sl)),
+                step.map(|(_, _, ik, bk, sl)| (ik.expect("qsa index"), bk, sl)),
             )
         });
         let heads = Attend::new(
@@ -236,7 +248,7 @@ impl Pass<'_> {
         let (q, k) = (self.rot(q, nope), self.rot(k, nope));
         let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
         let out = match step {
-            Some((k_kept, v_kept, _, slots)) => {
+            Some((k_kept, v_kept, _, _, slots)) => {
                 let by = [slots, self.pos];
                 let (k, v) = (k.append(k_kept, by), v.append(v_kept, by));
                 self.m
@@ -462,6 +474,7 @@ enum LayerCache {
         k: Kept,
         v: Kept,
         index: Option<Kept>,
+        blocks: Option<Kept>,
     },
 }
 
@@ -531,9 +544,22 @@ fn run<R: Routed>(
                             pass.gdn(net, &mixed, Some((st, sl)))
                         }
                         (Mixer::Linear(net), None) => pass.gdn(net, &mixed, None),
-                        (Mixer::Full(attn), Some((LayerCache::Full { k, v, index }, sl))) => {
-                            pass.full(attn, &mixed, Some((k, v, index.as_ref(), sl)))
-                        }
+                        (
+                            Mixer::Full(attn),
+                            Some((
+                                LayerCache::Full {
+                                    k,
+                                    v,
+                                    index,
+                                    blocks,
+                                },
+                                sl,
+                            )),
+                        ) => pass.full(
+                            attn,
+                            &mixed,
+                            Some((k, v, index.as_ref(), blocks.as_ref(), sl)),
+                        ),
                         (Mixer::Full(attn), None) => pass.full(attn, &mixed, None),
                         _ => unreachable!("layer cache matches mixer"),
                     };
@@ -660,6 +686,10 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
                 k: kept(kv_shape.clone()),
                 v: kept(kv_shape.clone()),
                 index: c.qsa.map(|_| kept(rows([INDEX_DIM.into()]))),
+                blocks: c
+                    .qsa
+                    .filter(|q| q.head_dim.is_multiple_of(q.compress))
+                    .map(|_| kept(rows([INDEX_BLOCK_DIM.into()]))),
             },
         });
     }
@@ -775,6 +805,10 @@ fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let kv_shape = rows([KvHeads.into(), HeadDim.into()]);
     let (k_kept, v_kept) = (kept(kv_shape.clone()), kept(kv_shape));
     let idx_kept = c.qsa.map(|_| kept(rows([INDEX_DIM.into()])));
+    let blk_kept = c
+        .qsa
+        .filter(|q| q.head_dim.is_multiple_of(q.compress))
+        .map(|_| kept(rows([INDEX_BLOCK_DIM.into()])));
     let lead = [Rows.into()];
     let pass = Pass {
         m: &m,
@@ -798,7 +832,13 @@ fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         let [out] = m.composite(Composite::Layer, || {
             let [mixed, inj] = w.attn_hc.pre(&hyper, &lead, c.hc_count, c.eps);
             let [attn_out] = m.composite(Composite::Attention, || {
-                let step = (&k_kept, &v_kept, idx_kept.as_ref(), &slots);
+                let step = (
+                    &k_kept,
+                    &v_kept,
+                    idx_kept.as_ref(),
+                    blk_kept.as_ref(),
+                    &slots,
+                );
                 [pass.full(&w.attn, &mixed, Some(step))]
             });
             let mid = hc_post(&hyper, &attn_out, &inj, &lead, HC);

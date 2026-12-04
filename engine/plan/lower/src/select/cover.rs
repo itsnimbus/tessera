@@ -694,7 +694,9 @@ impl<'a> Cover<'a> {
                         Some((t, _))
                             if !matches!(
                                 self.tree.node(t).term,
-                                Term::Op(tessera_graph::Op::GroupIndex(_))
+                                Term::Op(
+                                    tessera_graph::Op::GroupIndex(_) | tessera_graph::Op::Qsa(_)
+                                )
                             ) =>
                         {
                             (t, false)

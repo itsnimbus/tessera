@@ -167,6 +167,18 @@ fn check_kept(g: &Graph, owners: &[Option<u32>]) -> Result<(), TypeError> {
                     *own,
                 );
             }
+        } else if let Op::Qsa(qsa) = n.op {
+            if let Some(idx) = qsa.block_cache
+                && let Some(u) = uses.get_mut(idx as usize)
+            {
+                let key = (*own, n.args.get(3).copied(), n.args.get(4).copied());
+                record_key(
+                    &mut u.first_append,
+                    &mut u.more_appends,
+                    &mut u.dup_append,
+                    key,
+                );
+            }
         } else if let Some(idx) = n.op.facts().state
             && let Some(u) = uses.get_mut(idx as usize)
         {

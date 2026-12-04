@@ -1,13 +1,12 @@
 //! Walks the graph in order, binding dimensions from the inputs.
 
-use crate::cpu;
+use crate::cpu::{self, concat, expand, permute, slice};
 use crate::qsa;
 use crate::tensor::Error;
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use tessera_graph::{
-    DType, DimExpr, DimName, Graph, Lower, Mask, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg,
+    DType, DimExpr, DimName, Graph, Lower, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg,
     Placement, Row, Select, Shape, Size, Stage, View,
 };
 use tessera_mem::Tensor;
@@ -181,6 +180,21 @@ impl Held {
         Ok(Tensor::from_bytes(shape, dtype, &seen))
     }
 
+    /// Reads and updates a kept row buffer growing along `Context`.
+    fn state_rows<R>(
+        &mut self,
+        i: usize,
+        [seqs, ctx, width]: [usize; 3],
+        f: impl FnOnce(usize, &mut [f32]) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        self.kept.resize(self.kept.len().max(i + 1), None);
+        let len = self.kept[i].as_ref().map_or(0, |t| t.shape[1]).max(ctx);
+        let mut buf = grow_rows(self.kept[i].as_ref(), seqs, len, width)?;
+        let out = f(len, &mut buf)?;
+        self.kept[i] = Some(Tensor::f32(vec![seqs, len, width], buf));
+        Ok(out)
+    }
+
     /// Reads and updates a fixed per-slot state tensor.
     fn state<R>(
         &mut self,
@@ -189,11 +203,7 @@ impl Held {
         f: impl FnOnce(&mut [f32]) -> Result<R, Error>,
     ) -> Result<R, Error> {
         self.kept.resize(self.kept.len().max(i + 1), None);
-        let len: usize = shape.iter().product();
-        let mut buf = match self.kept[i].as_ref() {
-            Some(old) if old.shape == shape => old.floats()?.to_vec(),
-            _ => vec![0.0f32; len],
-        };
+        let mut buf = load_fixed(&self.kept[i], &shape)?;
         let out = f(&mut buf)?;
         self.kept[i] = Some(Tensor::f32(shape, buf));
         Ok(out)
@@ -209,20 +219,36 @@ impl Held {
         f: impl FnOnce(&mut [f32], &mut [f32]) -> Result<R, Error>,
     ) -> Result<R, Error> {
         self.kept.resize(self.kept.len().max(i0.max(i1) + 1), None);
-        let load = |slot: &Option<Tensor>, sh: &[usize]| -> Result<Vec<f32>, Error> {
-            let len: usize = sh.iter().product();
-            match slot.as_ref() {
-                Some(old) if old.shape == sh => Ok(old.floats()?.to_vec()),
-                _ => Ok(vec![0.0f32; len]),
-            }
-        };
-        let mut b0 = load(&self.kept[i0], &shape0)?;
-        let mut b1 = load(&self.kept[i1], &shape1)?;
+        let mut b0 = load_fixed(&self.kept[i0], &shape0)?;
+        let mut b1 = load_fixed(&self.kept[i1], &shape1)?;
         let out = f(&mut b0, &mut b1)?;
         self.kept[i0] = Some(Tensor::f32(shape0, b0));
         self.kept[i1] = Some(Tensor::f32(shape1, b1));
         Ok(out)
     }
+}
+
+fn load_fixed(slot: &Option<Tensor>, sh: &[usize]) -> Result<Vec<f32>, Error> {
+    match slot.as_ref() {
+        Some(old) if old.shape == sh => Ok(old.floats()?.to_vec()),
+        _ => Ok(vec![0.0f32; sh.iter().product()]),
+    }
+}
+
+fn grow_rows(
+    old: Option<&Tensor>,
+    seqs: usize,
+    len: usize,
+    width: usize,
+) -> Result<Vec<f32>, Error> {
+    let mut buf = vec![0.0f32; seqs * len * width];
+    if let Some(old) = old {
+        let had = old.shape[1];
+        for (s, from) in old.floats()?.chunks(had * width).enumerate() {
+            buf[s * len * width..][..from.len()].copy_from_slice(from);
+        }
+    }
+    Ok(buf)
 }
 
 /// Runs `entry` with nothing kept from earlier launches.
@@ -267,6 +293,21 @@ pub fn run_parts(
 ) -> Result<Vec<Tensor>, Error> {
     let mut store = Store::default();
     run_on(g, weights, &mut store, entry, inputs, parts)
+}
+
+/// Rank `r`'s shape of kept tensor `idx`.
+fn kept_split(
+    g: &Graph,
+    idx: usize,
+    sizes: &Sizes,
+    parts: &Parts,
+    r: usize,
+) -> Result<Vec<usize>, Error> {
+    let mut shape = sizes.shape(&g.kept[idx].shape)?;
+    if let Placement::Split { axis, groups } = g.kept[idx].placement {
+        shape[axis as usize] = part(parts, axis, groups, shape[axis as usize], r)?.1;
+    }
+    Ok(shape)
 }
 
 /// Rank `r`'s part of a `whole` axis.
@@ -557,11 +598,7 @@ fn run_on(
                         outs[0].clone()
                     } else {
                         let idx = c.state.expect("checked") as usize;
-                        let mut shape = sizes.shape(&g.kept[idx].shape)?;
-                        if let Placement::Split { axis, groups } = g.kept[idx].placement {
-                            shape[axis as usize] =
-                                part(parts, axis, groups, shape[axis as usize], r)?.1;
-                        }
+                        let shape = kept_split(g, idx, &sizes, parts, r)?;
                         let seqs = shape[0];
                         let a = [args[0], args[1], args[2], args[3]];
                         store.rank(r).state(idx, shape, |s| {
@@ -574,11 +611,7 @@ fn run_on(
                         outs[0].clone()
                     } else {
                         let idx = d.state.expect("checked") as usize;
-                        let mut shape = sizes.shape(&g.kept[idx].shape)?;
-                        if let Placement::Split { axis, groups } = g.kept[idx].placement {
-                            shape[axis as usize] =
-                                part(parts, axis, groups, shape[axis as usize], r)?.1;
-                        }
+                        let shape = kept_split(g, idx, &sizes, parts, r)?;
                         let seqs = shape[0];
                         let a = [
                             args[0], args[1], args[2], args[3], args[4], args[5], args[6],
@@ -592,24 +625,73 @@ fn run_on(
                     if r > 0 && n.ty.placement == Placement::Replicated {
                         outs[0].clone()
                     } else {
-                        let r_idx = gi.raw_state.expect("checked") as usize;
-                        let g_idx = gi.group_cache.expect("checked") as usize;
-                        let r_shape = sizes.shape(&g.kept[r_idx].shape)?;
-                        let g_shape = sizes.shape(&g.kept[g_idx].shape)?;
-                        let (seqs, ctx) = (g_shape[0], g_shape[1]);
+                        let (ri, gi_idx) = (
+                            gi.raw_state.expect("checked") as usize,
+                            gi.group_cache.expect("checked") as usize,
+                        );
+                        let (rs, gs) = (
+                            sizes.shape(&g.kept[ri].shape)?,
+                            sizes.shape(&g.kept[gi_idx].shape)?,
+                        );
+                        let (seqs, ctx) = (gs[0], gs[1]);
                         let a = [
                             args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
                         ];
-                        store
+                        store.rank(r).state_pair(ri, rs, gi_idx, gs, |r_s, g_c| {
+                            crate::group_index::group_index_rows(*gi, a, seqs, ctx, r_s, g_c)
+                        })?
+                    }
+                }
+                Op::Qsa(q) if q.block_cache.is_some() => {
+                    if r > 0 && n.ty.placement == Placement::Replicated {
+                        outs[0].clone()
+                    } else if let Op::Append(ki) = g.node(n.args[1]).op
+                        && g.node(n.args[1]).args[1..3] == n.args[3..5]
+                        && matches!(g.node(n.args[2]).op, Op::Weight(_))
+                        && let Some(k_arg) = store
                             .rank(r)
-                            .state_pair(r_idx, r_shape, g_idx, g_shape, |rs, gc| {
-                                crate::group_index::group_index_rows(*gi, a, seqs, ctx, rs, gc)
+                            .kept
+                            .get(ki as usize)
+                            .and_then(Option::as_ref)
+                            .cloned()
+                    {
+                        let mr_full = match q.mrope_arg() {
+                            Some(mi_arg) => match g.node(n.args[mi_arg]).op {
+                                Op::Append(mi)
+                                    if g.node(n.args[mi_arg]).args[1..3] == n.args[3..5] =>
+                                {
+                                    store
+                                        .rank(r)
+                                        .kept
+                                        .get(mi as usize)
+                                        .and_then(Option::as_ref)
+                                        .cloned()
+                                }
+                                _ => Some(args[mi_arg].clone()),
+                            },
+                            None => None,
+                        };
+                        let mr_ok = mr_full
+                            .as_ref()
+                            .is_none_or(|m| m.shape[1] == k_arg.shape[1]);
+                        if mr_ok {
+                            let idx = q.block_cache.expect("checked") as usize;
+                            let s = sizes.shape(&g.kept[idx].shape)?;
+                            let (a, ids) = ([args[0], &k_arg, args[2]], [args[3], args[4]]);
+                            let cap = s[1].max(k_arg.shape[1]);
+                            store.rank(r).state_rows(idx, [s[0], cap, s[2]], |c, bk| {
+                                qsa::qsa_rows_cached(q, a, ids, mr_full.as_ref(), c, bk)
                             })?
+                        } else {
+                            ctx(r, first).eval(&num, &n.op, &args)?
+                        }
+                    } else {
+                        ctx(r, first).eval(&num, &n.op, &args)?
                     }
                 }
                 Op::Select(Select::TopK { .. }) => {
                     let k = *wants[r].last().expect("verified rank");
-                    top_k(args[0], k, first, whole_col)?
+                    cpu::top_k(args[0], k, first, whole_col)?
                 }
                 Op::Row(row) if joins(row).is_some() => {
                     let at = joins(row).expect("found");
@@ -845,13 +927,13 @@ impl Context<'_> {
                 let mrope = q.mrope_arg().map(|i| args[i]);
                 qsa::qsa(q, [args[0], args[1], args[2]], mrope)
             }
-            Op::Mask(mask) => masked(*mask, args[0]),
+            Op::Mask(mask) => cpu::masked(*mask, args[0]),
             Op::Row(row) => self.stages(num, &row.0, args),
             Op::Select(Select::Gather) => cpu::gather(args[0], args[1], self.first),
             Op::Select(Select::Take) => cpu::take(args[0], args[1], self.first),
             Op::Select(Select::TopK { k }) => {
                 let width = args[0].rows().1;
-                top_k(args[0], self.sizes.expr(k)?, 0, width)
+                cpu::top_k(args[0], self.sizes.expr(k)?, 0, width)
             }
             Op::Append(_) => lacks("kept rows outside a launch"),
             Op::View(View::Concat) => concat(args[0], args[1]),
@@ -887,103 +969,7 @@ impl Context<'_> {
     }
 }
 
-/// Each row's largest finite entries, best first.
-fn top_k(x: &Tensor, k: usize, first: usize, whole: usize) -> Result<Tensor, Error> {
-    let (_, width) = x.rows();
-    let mut ids = Vec::with_capacity(x.len() / width.max(1) * k);
-    for row in x.floats()?.chunks(width.max(1)) {
-        let mut order: Vec<usize> = (0..width).filter(|i| row[*i] > f32::NEG_INFINITY).collect();
-        // A stable sort keeps the lower index. 0.0 ties -0.0.
-        order.sort_by(|a, b| row[*b].partial_cmp(&row[*a]).unwrap_or(Ordering::Equal));
-        let mut picks: Vec<u32> = order
-            .into_iter()
-            .take(k)
-            .map(|i| (first + i) as u32)
-            .collect();
-        // Spare slots hold the whole row width.
-        picks.resize(k, whole as u32);
-        ids.extend(picks);
-    }
-    let mut shape = x.shape.clone();
-    *shape.last_mut().expect("verified rank") = k;
-    Ok(Tensor::u32(shape, ids))
-}
-
 /// Ops that trace and verify but do not run yet.
 fn lacks(what: &str) -> Result<Tensor, Error> {
     Err(Error::Unsupported(what.into()))
-}
-
-/// Elements `start..start + len` along axis `a`.
-fn slice(x: &Tensor, a: usize, start: usize, len: usize) -> Tensor {
-    let outer: usize = x.shape[..a].iter().product();
-    let inner: usize = x.shape[a + 1..].iter().product();
-    let n = x.shape[a];
-    let at = (0..outer).flat_map(move |o| {
-        (start..start + len).flat_map(move |j| (0..inner).map(move |i| (o * n + j) * inner + i))
-    });
-    let mut shape = x.shape.clone();
-    shape[a] = len;
-    x.pick(shape, at)
-}
-
-/// Size-one axis `a` repeated `to` times.
-fn expand(x: &Tensor, a: usize, to: usize) -> Tensor {
-    let inner: usize = x.shape[a + 1..].iter().product();
-    let outer: usize = x.shape[..a].iter().product();
-    let at = (0..outer).flat_map(move |o| (0..to).flat_map(move |_| o * inner..(o + 1) * inner));
-    let mut shape = x.shape.clone();
-    shape[a] = to;
-    x.pick(shape, at)
-}
-
-/// Scores over `[.., queries, keys]` a query cannot see become -inf.
-fn masked(mask: Mask, x: &Tensor) -> Result<Tensor, Error> {
-    let rank = x.shape.len();
-    let (queries, keys) = (x.shape[rank - 2], x.shape[rank - 1]);
-    let past = keys.saturating_sub(queries);
-    let mut out = x.floats()?.to_vec();
-    for (r, row) in out.chunks_mut(keys).enumerate() {
-        let (from, to) = cpu::seen(mask, past + r % queries, keys);
-        for (j, v) in row.iter_mut().enumerate() {
-            if !(from..to).contains(&j) {
-                *v = f32::NEG_INFINITY;
-            }
-        }
-    }
-    Ok(Tensor::f32(x.shape.clone(), out))
-}
-
-/// Each row of `a`, then the row of `b`.
-fn concat(a: &Tensor, b: &Tensor) -> Result<Tensor, Error> {
-    let (rows, n) = a.rows();
-    let m = b.rows().1;
-    let (xs, ys) = (a.floats()?, b.floats()?);
-    let mut out = Vec::with_capacity(rows * (n + m));
-    for r in 0..rows {
-        out.extend_from_slice(&xs[r * n..(r + 1) * n]);
-        out.extend_from_slice(&ys[r * m..(r + 1) * m]);
-    }
-    let mut shape = a.shape.clone();
-    *shape.last_mut().expect("verified rank") = n + m;
-    Ok(Tensor::f32(shape, out))
-}
-
-fn permute(x: &Tensor, order: &[u32]) -> Tensor {
-    let rank = x.shape.len();
-    let mut strides = vec![1; rank];
-    for d in (0..rank.saturating_sub(1)).rev() {
-        strides[d] = strides[d + 1] * x.shape[d + 1];
-    }
-    let shape: Vec<usize> = order.iter().map(|&d| x.shape[d as usize]).collect();
-    let total: usize = shape.iter().product();
-    let at = (0..total).map(|mut flat| {
-        let mut offset = 0;
-        for d in (0..rank).rev() {
-            offset += (flat % shape[d]) * strides[order[d] as usize];
-            flat /= shape[d];
-        }
-        offset
-    });
-    x.pick(shape.clone(), at)
 }
