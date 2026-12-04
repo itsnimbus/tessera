@@ -45,13 +45,14 @@ const FLAG_ALOG_BF16: u32 = 8;
     launches = gab_launches,
     shape = gab_shape(self),
     load = gab_load,
-    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.flags, self.warps, self.min_blocks)),
+    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks)),
 )]
 struct GdnAb {
     rows: usize,
     n: usize,
     k: usize,
     x_bf16: bool,
+    w_mxfp8: bool,
     flags: u32,
     decay_scale: f32,
     warps: usize,
@@ -69,7 +70,7 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 fn gab_accepts(k: &GdnAb, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => plain_bf16(form) == Some(k.x_bf16),
-        1 | 2 => form.name() == BF16_FORM.name(),
+        1 | 2 => form.name() == if k.w_mxfp8 { "mxfp8" } else { BF16_FORM.name() },
         3 => plain_bf16(form) == Some((k.flags & FLAG_BIAS_BF16) != 0),
         4 => plain_bf16(form) == Some((k.flags & FLAG_ALOG_BF16) != 0),
         _ => false,
@@ -89,10 +90,11 @@ fn gab_emits_at(k: &GdnAb, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn gab_source(k: &GdnAb) -> Source {
-    let entry = if k.x_bf16 {
-        "cuda_gdn_ab_bf16"
-    } else {
-        "cuda_gdn_ab_f32"
+    let entry = match (k.w_mxfp8, k.x_bf16) {
+        (true, true) => "cuda_gdn_ab_mxfp8_bf16",
+        (true, false) => "cuda_gdn_ab_mxfp8_f32",
+        (false, true) => "cuda_gdn_ab_bf16",
+        (false, false) => "cuda_gdn_ab_f32",
     };
     if k.rows == 1 {
         gdn_ab_source_with(entry, [("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)])
@@ -159,7 +161,11 @@ fn gab_load(k: &GdnAb, _: usize) -> Option<Load> {
     } else {
         4
     };
-    let w_bytes = (2 * k.n * k.k) as f64;
+    let w_bytes = if k.w_mxfp8 {
+        (k.n * (k.k / 32) * 33) as f64
+    } else {
+        (2 * k.n * k.k) as f64
+    };
     let r = k.rows as f64;
     Some(Load {
         threads: k.n * 2 * threads,
@@ -217,6 +223,7 @@ fn match_decay(
     rows: usize,
     n: usize,
     k: usize,
+    w_form: &str,
 ) -> Option<DecayMatch> {
     let Term::Stage(Stage::Scale(scale)) = tree.node(at).term else {
         return None;
@@ -266,7 +273,7 @@ fn match_decay(
     let [mx, wa] = tree.node(mat).args[..] else {
         return None;
     };
-    if mx != want_x || !tree.leaf(wa) || tree.node(wa).form.name() != BF16_FORM.name() {
+    if mx != want_x || !tree.leaf(wa) || tree.node(wa).form.name() != w_form {
         return None;
     }
     let [wn, wk] = tree.node(wa).shape[..] else {
@@ -302,18 +309,25 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let [x, wb] = tree.node(mat_b).args[..] else {
         return None;
     };
-    if !tree.leaf(wb) || tree.node(wb).form.name() != BF16_FORM.name() {
+    if !tree.leaf(wb) {
         return None;
     }
+    let w_form = tree.node(wb).form.name();
+    let w_mxfp8 = match w_form {
+        "mxfp8" => true,
+        n if n == BF16_FORM.name() => false,
+        _ => return None,
+    };
     let x_bf16 = plain_bf16(tree.node(x).form)?;
     let [n, k] = tree.node(wb).shape[..] else {
         return None;
     };
+    let k_align = if w_mxfp8 { 32 } else { 8 };
     let rows = tree.elements(x).checked_div(k)?;
     if n == 0
         || n > MAX_N
         || k == 0
-        || !k.is_multiple_of(8)
+        || !k.is_multiple_of(k_align)
         || rows == 0
         || rows > MAX_ROWS
         || tree.elements(x) != rows * k
@@ -324,7 +338,7 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let want_c = tree.compute_at(mat_b);
     let floor = (x.0 + 1).max(at.0.saturating_sub(256));
     let decay = (floor..at.0).rev().map(T).find_map(|t| {
-        let d = match_decay(tree, t, x, rows, n, k)?;
+        let d = match_decay(tree, t, x, rows, n, k, w_form)?;
         if tree.compute_at(d.mat) != want_c
             || tree.outputs.iter().any(|(o, _)| *o == t)
             || ((t.0 + 1)..at.0)
@@ -358,6 +372,7 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         n,
         k,
         x_bf16,
+        w_mxfp8,
         flags,
         decay_scale: decay.scale,
         warps: tune.warps(),
