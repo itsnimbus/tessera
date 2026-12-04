@@ -75,7 +75,7 @@ fn run_on(ctx: &GpuCtx, c: PfCase<'_>, mut dev: Device, rule: &str) -> (Vec<f32>
     let mut rng = Noise(seed);
     let g = moe_graph(spec, None);
     let form = named(fname).unwrap();
-    for ks in knob_specs {
+    for ks in knob_specs.iter().copied().chain(["f16=1"]) {
         dev.knobs
             .parse(&format!("picked_trellis_moe_prefill:{ks}"))
             .unwrap();
@@ -285,7 +285,12 @@ fn pf_select_rules() {
             "pf_dn2_k2",
         ),
     ] {
-        let d = pf_device(&plat, fname, true, Compute::Bf16);
+        let mut d = pf_device(&plat, fname, true, Compute::Bf16);
+        if fc1 == "pf_fc1_k2" {
+            let plan = lower(&g, 0, &[(Rows, 128)], &d).unwrap();
+            assert!(!entries(&plan, |_| true).contains(&fc1), "{fname}");
+            d.knobs.parse("picked_trellis_moe_prefill:f16=1").unwrap();
+        }
         assert_entries(
             fname,
             &lower(&g, 0, &[(Rows, 128)], &d).unwrap(),

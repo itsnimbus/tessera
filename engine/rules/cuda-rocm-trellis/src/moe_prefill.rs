@@ -43,6 +43,7 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "picked_trellis_moe_prefill" as PrefillMoeTune;
     dual_ob = 1, knob 0..=1;
+    f16 = 0, knob 0..=1;
     prep_min_blocks, knob 1..=16, unset;
     fc1_min_blocks, knob 1..=8, unset;
     down_min_blocks, knob 1..=8, unset;
@@ -569,6 +570,10 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fp8_cost = sm120(&tree.chip);
     let mx8 = fp8_cost && mx8_codes(&[(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)]);
     let tune = PrefillMoeTune::of(&tree.knobs);
+    // Fused f16 loses to picked_trellis_prefill on sm_120.
+    if fp8_cost && !mx8 && tune.f16() == 0 {
+        return None;
+    }
 
     let mut prep_flags = if m.x_bf16 { PF_X_BF16 } else { 0 };
     let mut prep_reads = vec![
