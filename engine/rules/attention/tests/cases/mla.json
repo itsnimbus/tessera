@@ -7,6 +7,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "live": true,
     "layout": "dense",
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
@@ -22,6 +23,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "live": true,
     "layout": "dense",
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
@@ -37,6 +39,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "live": true,
     "layout": "paged16",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
@@ -57,6 +60,7 @@
     "compute": "exact",
     "knobs": [],
     "bar": ["mla_kv_scatter"],
+    "live": true,
     "layout": "paged16",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},

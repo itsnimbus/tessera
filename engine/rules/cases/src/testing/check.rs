@@ -11,6 +11,9 @@ use tessera_testkit::{Noise, Placed, fill_port, max_abs_diff, weights_with, x_pa
 
 /// Lowers on the case's mock. Returns the rules that won.
 pub fn pick(case: &Case, g: &Graph) -> Result<Vec<&'static str>, String> {
+    if case.live && case.backend() != "host" {
+        return Err("live needs a host platform".into());
+    }
     bars_bite(case, g)?;
     let lowered = lower(g, 0, &case.dims()?, &case.mock()?);
     match (&case.want, lowered) {
@@ -74,6 +77,8 @@ fn holds(want: &Want, plan: &Plan) -> Result<Vec<&'static str>, String> {
 pub struct Parity {
     /// Runs that matched the reference.
     pub ran: usize,
+    /// Of those, runs on a GPU.
+    pub gpu_ran: usize,
     /// Other chips whose plan lacks the wanted step.
     pub foreign: Vec<String>,
     /// Live device architecture that ran parity.
@@ -96,7 +101,8 @@ pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<Parity, Strin
     let tol = case.tol.ok_or("a pick needs a tol")?;
     let mut feeds: Option<Feeds> = None;
     for settings in runs {
-        if settings.backend.name() != case.backend() {
+        let live_gpu = case.live && settings.gpu().is_some();
+        if settings.backend.name() != case.backend() && !live_gpu {
             continue;
         }
         let dev = case.tune(Device::guess(settings))?;
@@ -139,6 +145,7 @@ pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<Parity, Strin
         }
         done.live_arch.clone_from(&dev.platform.arch);
         done.ran += 1;
+        done.gpu_ran += usize::from(settings.gpu().is_some());
     }
     Ok(done)
 }

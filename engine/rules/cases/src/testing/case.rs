@@ -35,6 +35,9 @@ pub struct Case {
     /// Kernel names never to choose.
     #[serde(default)]
     pub bar: Vec<String>,
+    /// A host case also runs on each live GPU.
+    #[serde(default)]
+    pub live: bool,
     /// Where kept rows lie, a `kept` layout name.
     pub layout: String,
     /// Calls in order over shared kept rows. None runs once.
