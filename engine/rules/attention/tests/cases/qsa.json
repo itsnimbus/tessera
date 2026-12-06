@@ -1,0 +1,17 @@
+[
+  {
+    "name": "qsa_whole_mrope_inter",
+    "graph": {"qsa_attend": {"seqs": 2, "context": 10, "max_rows": null, "compress": 2, "budget": 4, "mrope": {"sections": [2, 1, 1], "interleaved": true}, "block_cache": false}},
+    "sizes": {"Seqs": 2, "Context": 10},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "qsa_score"},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  }
+]

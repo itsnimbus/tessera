@@ -1,0 +1,17 @@
+[
+  {
+    "name": "delta_vector_whole_2x24",
+    "graph": {"delta_rule": {"seqs": 2, "context": 32, "max_rows": null, "heads": 4, "kv_heads": 2, "dk": 16, "dv": 8, "decay": "vector", "taps": 0}},
+    "sizes": {"Seqs": 2, "Context": 24},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [["input:0", 0.0, 0.25], ["input:1", 0.0, 0.25], ["input:3", -0.5, 0.45], ["input:4", 0.5, 0.5]],
+    "want": {"kernel": "delta"},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  }
+]

@@ -74,7 +74,14 @@ pub fn fill_port(
     }
     let size = |name| sizes.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
     let dim = |name| Some(DimExpr::Dim(name).poly(&g.dims).ok()?.eval(&size)? as usize);
-    let (seqs, context) = (dim(DimName::Seqs)?, dim(DimName::Context)?);
+    // Whole forwards and unslotted rows number positions per last axis.
+    let unslotted = t.shape.len() > 1 || dim(DimName::Seqs).is_none();
+    if port.role == Role::Positions && placed.is_none() && unslotted {
+        let last = *t.shape.last()?;
+        let out = (0..t.len()).map(|i| (i % last) as u32).collect();
+        return Some(Tensor::u32(t.shape.to_vec(), out));
+    }
+    let (seqs, context) = (dim(DimName::Seqs)?, dim(DimName::Context));
     // A `[seqs, n, picks]` id port is a whole forward.
     let per_seq = port.role == Role::Keys && t.shape.len() == 3;
     let (rows, width) = match per_seq {
@@ -92,7 +99,7 @@ pub fn fill_port(
             Role::Slots => out.extend(std::iter::repeat_n(slot, width)),
             Role::Positions => out.extend(std::iter::repeat_n(pos, width)),
             _ => {
-                let avail = (pos as usize + 1).min(context);
+                let avail = (pos as usize + 1).min(context?);
                 for i in 0..width {
                     let id = match (i < avail, avail <= width) {
                         (false, _) => u32::MAX,

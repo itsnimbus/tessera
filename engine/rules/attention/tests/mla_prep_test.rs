@@ -7,25 +7,16 @@ use tessera_attention as _;
 use tessera_kernels as _;
 
 use common::run_step_w;
-use tessera_graph::DimName::{self, Context, Heads, Hidden, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
+use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Device, Pins, Settings, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Mask, Model, Norm, Pairs, Port, Role, Weights, declare};
-
-const LATENT: DimName = DimName::named("Latent");
-const ROPE: DimName = DimName::named("Rope");
-
-#[derive(Weights)]
-struct KvNorm {
-    #[shape(LATENT)]
-    norm: Norm,
-}
+use tessera_testkit::{Noise, graphs, max_abs_diff};
+use tessera_trace::Pairs;
 
 fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
     let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
@@ -43,50 +34,16 @@ fn make_rows(runs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
 
 /// Single MLA KV-prep + scatter followed by ragged attention readback.
 fn kv_graph(latent: u64, rope: u64, pairs: Pairs) -> Graph {
-    let dims = vec![
-        Dim::bounded(Seqs, 4),
-        Dim::bounded(Rows, 64),
-        Dim::bounded(Context, 64),
-        Dim::fixed(Heads, 2),
-        Dim::fixed(LATENT, latent),
-        Dim::fixed(ROPE, rope),
-    ];
-    let m = Model::new(dims);
-    let w: KvNorm = declare(&m);
-    let port = |role, ty| Port { role, ty };
-    let ids = TensorType::new([Rows], DType::U32);
-    let [q, kv, slots, positions] = m.entry(
-        EntryKind::Step,
-        [
-            port(
-                Role::Tokens,
-                TensorType::new(vec![Rows.into(), Heads.into(), LATENT + ROPE], DType::F32),
-            ),
-            port(
-                Role::Tokens,
-                TensorType::new(vec![Rows.into(), LATENT + ROPE], DType::F32),
-            ),
-            port(Role::Slots, ids.clone()),
-            port(Role::Positions, ids),
-        ],
-    );
-    let kept = m.kept(TensorType::new(
-        vec![
-            Seqs.into(),
-            Context.into(),
-            DimExpr::Const(1),
-            LATENT + ROPE,
-        ],
-        DType::F32,
-    ));
-    let lat = kv.slice(1, 0u64, latent).rms_norm(&w.norm, 1e-5);
-    let shared = kv.slice(1, latent, rope).rope(&positions, 1e4, pairs);
-    let row = lat
-        .concat(&shared)
-        .reshape(vec![Rows.into(), DimExpr::Const(1), LATENT + ROPE]);
-    let k = row.append(&kept, [&slots, &positions]);
-    let out = m.attend_rows(Mask::Causal, 0.25, [&q, &k, &k], [&slots, &positions], None);
-    m.finish([(Role::Logits, &out)])
+    let (seqs, max_rows, context, heads) = (4, 64, 64, 2);
+    graphs::mla_kv(&graphs::MlaKv {
+        seqs,
+        max_rows,
+        context,
+        heads,
+        latent,
+        rope,
+        pairs,
+    })
 }
 
 /// Runs one step, initializing a reversed page table when paged.
@@ -192,73 +149,29 @@ fn kv_scatter_matches() {
 
 /// Absorbed MLA Q-prep: permuted latent joined with sliced rotary part.
 fn absorbed_q(heads: u64, latent: u64, nope: u64, rope: u64, pairs: Pairs) -> Graph {
-    let dims = vec![
-        Dim::bounded(Rows, 32),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(LATENT, latent),
-        Dim::fixed(Hidden, nope),
-        Dim::fixed(ROPE, rope),
-    ];
-    let m = Model::new(dims);
-    let port = |ty| Port {
-        role: Role::Tokens,
-        ty,
-    };
-    let [q_lat, q_raw, pos] = m.entry(
-        EntryKind::Forward,
-        [
-            port(TensorType::new([Heads, Rows, LATENT], DType::F32)),
-            port(TensorType::new(
-                vec![Rows.into(), Heads.into(), Hidden + ROPE],
-                DType::F32,
-            )),
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-        ],
-    );
-    let q_p = q_lat.permute(&[1, 0, 2]);
-    let q_r = q_raw.slice(2, nope, rope).rope(&pos, 1e4, pairs);
-    m.finish([(Role::Logits, &q_p.concat(&q_r))])
+    let max_rows = 32;
+    graphs::absorbed_q(&graphs::AbsorbedQ {
+        max_rows,
+        heads,
+        latent,
+        nope,
+        rope,
+        pairs,
+    })
 }
 
 /// Whole-sequence partial RoPE, either trailing or leading rotary slice.
 fn partial_q(heads: u64, nope: u64, rope: u64, rope_first: bool, pairs: Pairs) -> Graph {
-    let dims = vec![
-        Dim::bounded(Seqs, 4),
-        Dim::bounded(Context, 32),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(Hidden, nope),
-        Dim::fixed(ROPE, rope),
-    ];
-    let m = Model::new(dims);
-    let [x, pos] = m.entry(
-        EntryKind::Forward,
-        [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(
-                    vec![Seqs.into(), Context.into(), Heads.into(), Hidden + ROPE],
-                    DType::F32,
-                ),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Seqs, Context], DType::U32),
-            },
-        ],
-    );
-    let out = if rope_first {
-        let front = x.slice(3, 0u64, rope).rope(&pos, 1e6, pairs);
-        let back = x.slice(3, rope, nope);
-        front.concat(&back)
-    } else {
-        let front = x.slice(3, 0u64, nope);
-        let back = x.slice(3, nope, rope).rope(&pos, 1e4, pairs);
-        front.concat(&back)
-    };
-    m.finish([(Role::Logits, &out)])
+    let (seqs, context) = (4, 32);
+    graphs::partial_q(&graphs::PartialQ {
+        seqs,
+        context,
+        heads,
+        nope,
+        rope,
+        rope_first,
+        pairs,
+    })
 }
 
 #[test]

@@ -1,24 +1,17 @@
 //! QSA block indexer parity across interpreter, CPU and GPU backends.
 
 use tessera_attention as _;
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{
-    DType, Dim, DimName, EntryKind, Graph, Mask, Pairs, PathSeg, Port, Qsa, Role, TensorType,
-};
+use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::{DType, DimName, Graph, Qsa, Role};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Pins, kept, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, fill, max_abs_diff};
-use tessera_trace::{Model, QsaMrope};
+use tessera_testkit::{Noise, fill, graphs, max_abs_diff};
+use tessera_trace::QsaMrope;
 
-const INDEX_HEADS: DimName = DimName::named("IndexHeads");
-const INDEX_DIM: DimName = DimName::named("IndexDim");
-const INDEX_ROPE: DimName = DimName::named("IndexRope");
-const INDEX_NOPE: DimName = DimName::named("IndexNope");
-const INDEX_BLOCK_DIM: DimName = DimName::named("IndexBlockDim");
 const INTER: Option<QsaMrope> = Some(QsaMrope {
     sections: [2, 1, 1],
     interleaved: true,
@@ -41,140 +34,64 @@ fn qsa_cfg(compress: u32, budget: u32, mrope: Option<QsaMrope>) -> Qsa {
     }
 }
 
-fn rotate_q(
-    qi: tessera_trace::Tensor,
+fn whole_graph(seqs: u64, context: u64, cfg: Qsa) -> Graph {
+    attend_graph(seqs, context, None, cfg, false)
+}
+
+fn ragged_graph(seqs: u64, context: u64, cfg: Qsa, block_cache: bool) -> Graph {
+    attend_graph(seqs, context, Some(context), cfg, block_cache)
+}
+
+fn attend_graph(
+    seqs: u64,
+    context: u64,
+    max_rows: Option<u64>,
     cfg: Qsa,
-    mrope: Option<&tessera_trace::Tensor>,
-) -> tessera_trace::Tensor {
-    let Some((mr, mc)) = mrope.zip(cfg.mrope) else {
-        return qi;
-    };
-    let last = qi.ty().rank() as u32 - 1;
-    let front = qi.slice(last, 0u64, INDEX_ROPE).mrope_pairs(
-        mr,
-        cfg.theta,
-        mc.sections,
-        mc.interleaved,
-        Pairs::Halves,
-    );
-    front.concat(&qi.slice(last, INDEX_ROPE, INDEX_NOPE))
+    block_cache: bool,
+) -> Graph {
+    let Qsa {
+        compress,
+        budget,
+        mrope,
+        ..
+    } = cfg;
+    graphs::qsa_attend(&graphs::QsaAttend {
+        seqs,
+        context,
+        max_rows,
+        compress,
+        budget,
+        mrope,
+        block_cache,
+    })
 }
 
-fn base_dims(seqs: u64, ctx: u64, rows: Option<u64>, rotary: u32) -> Vec<Dim> {
-    let mut dims = vec![
-        Dim::bounded(Seqs, seqs),
-        Dim::bounded(Context, ctx),
-        Dim::fixed(Heads, 4),
-        Dim::fixed(KvHeads, 2),
-        Dim::fixed(HeadDim, 8),
-        Dim::fixed(INDEX_HEADS, 2),
-        Dim::fixed(INDEX_DIM, 16),
-        Dim::fixed(INDEX_ROPE, u64::from(rotary)),
-        Dim::fixed(INDEX_NOPE, 16 - u64::from(rotary)),
-    ];
-    if let Some(r) = rows {
-        dims.push(Dim::bounded(Rows, r));
-    }
-    dims.push(Dim::fixed(INDEX_BLOCK_DIM, 8));
-    dims
-}
-
-fn qsa_ports(lead: &[DimName], ragged: bool, mrope: bool) -> Vec<Port> {
-    let tok = |tail: &[DimName]| {
-        let d: Vec<tessera_graph::DimExpr> =
-            lead.iter().chain(tail).copied().map(Into::into).collect();
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new(d, DType::F32),
-        }
-    };
-    let mut ports = vec![
-        tok(&[INDEX_HEADS, INDEX_DIM]),
-        tok(&[INDEX_DIM]),
-        tok(&[Heads, HeadDim]),
-        tok(&[KvHeads, HeadDim]),
-        tok(&[KvHeads, HeadDim]),
-    ];
-    if ragged {
-        ports.push(Port {
-            role: Role::Slots,
-            ty: TensorType::new([Rows], DType::U32),
-        });
-        ports.push(Port {
-            role: Role::Positions,
-            ty: TensorType::new([Rows], DType::U32),
-        });
-    }
-    if mrope {
-        let mut d: Vec<tessera_graph::DimExpr> = lead.iter().copied().map(Into::into).collect();
-        d.push(3u64.into());
-        ports.push(Port {
-            role: Role::Mrope,
-            ty: TensorType::new(d, DType::U32),
-        });
-    }
-    ports
-}
-
-fn whole_graph(seqs: u64, ctx: u64, cfg: Qsa, turn_q: bool) -> Graph {
-    let m = Model::new(base_dims(seqs, ctx, None, cfg.rotary));
-    let kn = m.weight(
-        &[PathSeg::Field("k_norm".into())],
-        TensorType::new([INDEX_DIM], DType::F32),
-    );
-    let ports = qsa_ports(&[Seqs, Context], false, cfg.mrope.is_some());
-    let mut ins = m.entry_many(EntryKind::Forward, &ports).into_iter();
-    let [qi, kr, q, k, v] = [(); 5].map(|_| ins.next().unwrap());
-    let mr = ins.next();
-    let qi = if turn_q {
-        rotate_q(qi, cfg, mr.as_ref())
-    } else {
-        qi
-    };
-    let picked = m.qsa_mrope(cfg, [&qi, &kr, &kn], mr.as_ref());
-    let out = m.attend(Mask::Causal, 0.25, [&q, &k, &v], Some(&picked));
-    m.finish([(Role::Logits, &out), (Role::Keys, &picked)])
-}
-
-fn ragged_graph(seqs: u64, ctx: u64, cfg: Qsa, cached: bool) -> Graph {
-    let m = Model::new(base_dims(seqs, ctx, Some(ctx), cfg.rotary));
-    let kn = m.weight(
-        &[PathSeg::Field("k_norm".into())],
-        TensorType::new([INDEX_DIM], DType::F32),
-    );
-    let ports = qsa_ports(&[Rows], true, cfg.mrope.is_some());
-    let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
-    let [qi, kr, q, k, v, slots, pos] = [(); 7].map(|_| ins.next().unwrap());
-    let mr = ins.next();
-    let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (kr_kept, k_kept, v_kept) = (
-        m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32)),
-        m.kept(kv_ty.clone()),
-        m.kept(kv_ty),
-    );
-    let by = [&slots, &pos];
-    let kr_all = kr.append(&kr_kept, by);
-    let k_all = k.append(&k_kept, by);
-    let v_all = v.append(&v_kept, by);
-    let mr_all = mr.as_ref().map(|mr_in| {
-        let kept_mr = m.kept(TensorType::new(
-            vec![Seqs.into(), Context.into(), 3u64.into()],
-            DType::U32,
-        ));
-        mr_in.append(&kept_mr, by)
-    });
-    let qi = rotate_q(qi, cfg, mr.as_ref());
-    let picked = if cached {
-        let bk = m.kept(TensorType::new(
-            [Seqs, Context, INDEX_BLOCK_DIM],
-            DType::F32,
-        ));
-        m.qsa_rows_mrope_cached(cfg, [&qi, &kr_all, &kn], by, mr_all.as_ref(), &bk)
-    } else {
-        m.qsa_rows_mrope(cfg, [&qi, &kr_all, &kn], by, mr_all.as_ref())
-    };
-    let out = m.attend_rows(Mask::Causal, 0.25, [&q, &k_all, &v_all], by, Some(&picked));
-    m.finish([(Role::Logits, &out), (Role::Keys, &picked)])
+/// Picked keys alone, without a turned query.
+fn index_graph(seqs: u64, context: u64, cfg: Qsa) -> Graph {
+    let Qsa {
+        compress,
+        budget,
+        rotary,
+        theta,
+        eps,
+        mrope,
+        ..
+    } = cfg;
+    graphs::qsa_index(&graphs::QsaIndex {
+        seqs,
+        context,
+        max_rows: None,
+        row_scale: 1,
+        heads: 2,
+        dim: 16,
+        compress,
+        budget,
+        rotary,
+        theta,
+        eps,
+        mrope,
+        block_cache: false,
+    })
 }
 
 fn mrope_coords(seqs: usize, ctx: usize, diagonal: bool) -> Tensor {
@@ -289,7 +206,7 @@ fn qsa_whole_matches_interp() {
         (10, 4, INTER, true),
     ];
     for (idx, (ctx, budget, mrope, bf16)) in cases.into_iter().enumerate() {
-        let g = whole_graph(2, ctx, qsa_cfg(2, budget, mrope), true);
+        let g = whole_graph(2, ctx, qsa_cfg(2, budget, mrope));
         let sizes = [(Seqs, 2), (Context, ctx)];
         let (w, ins) = sample_inputs(&g, &sizes, 13 + ctx + idx as u64);
         let want = run(&g, &w, 0, &ins).unwrap();
@@ -318,8 +235,8 @@ fn qsa_whole_matches_interp() {
     }
     // Diagonal interleaved M-RoPE matches 1D QSA. Distinct coords differ.
     let sizes = [(Seqs, 2), (Context, 10)];
-    let g_1d = whole_graph(2, 10, qsa_cfg(2, 4, None), false);
-    let g_3d = whole_graph(2, 10, qsa_cfg(2, 4, INTER), false);
+    let g_1d = index_graph(2, 10, qsa_cfg(2, 4, None));
+    let g_3d = index_graph(2, 10, qsa_cfg(2, 4, INTER));
     let (w, base_ins) = sample_inputs(&g_1d, &sizes, 97);
     let out_1d = run(&g_1d, &w, 0, &base_ins).unwrap();
     let mut diag_ins = base_ins.clone();
@@ -328,10 +245,10 @@ fn qsa_whole_matches_interp() {
     dist_ins.push(mrope_coords(2, 10, false));
     let out_diag = run(&g_3d, &w, 0, &diag_ins).unwrap();
     let out_dist = run(&g_3d, &w, 0, &dist_ins).unwrap();
-    assert_eq!(out_diag[1].indices().unwrap(), out_1d[1].indices().unwrap());
+    assert_eq!(out_diag[0].indices().unwrap(), out_1d[0].indices().unwrap());
     assert_ne!(
-        out_diag[1].indices().unwrap(),
-        out_dist[1].indices().unwrap()
+        out_diag[0].indices().unwrap(),
+        out_dist[0].indices().unwrap()
     );
 }
 
@@ -350,7 +267,7 @@ fn qsa_ragged_matches_whole() {
     ];
     for (idx, &(mrope, layouts)) in cases.iter().enumerate() {
         let cfg = qsa_cfg(2, 4, mrope);
-        let fwd = whole_graph(seqs as u64, ctx as u64, cfg, true);
+        let fwd = whole_graph(seqs as u64, ctx as u64, cfg);
         let step = ragged_graph(seqs as u64, 16, cfg, false);
         let sizes = [(Seqs, seqs as u64), (Context, ctx as u64)];
         let (w, ins) = sample_inputs(&fwd, &sizes, 29 + idx as u64);

@@ -8,7 +8,7 @@ use tessera_kernels as _;
 
 use common::{noise, ragged_kept, run_step as step_plan};
 
-use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, KvHeads, Rows, Segments, Seqs};
+use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
@@ -17,28 +17,21 @@ use tessera_lower::{Cache, Device, Pick, Pins, Settings, View, lower, rules};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, fill, graphs, max_abs_diff};
-use tessera_trace::{Act, EntryKind, Mask, Model, PathSeg, Port, Role, Taps, Weights};
+use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 
 /// Attention under `mask` over `heads` query heads of `width`.
 fn attention(mask: Mask, heads: u64, width: u64) -> Graph {
-    let dim = |name, size| Dim { name, size };
-    let bounded = [(Seqs, 4), (Rows, 128), (Context, 256)];
-    let mut dims: Vec<Dim> = bounded.map(|(n, max)| dim(n, Size::Bounded(max))).into();
-    dims.extend([
-        dim(Heads, Size::Fixed(heads)),
-        dim(HeadDim, Size::Fixed(width)),
-    ]);
-    let m = Model::new(dims);
-    let port = |rows| Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Seqs, rows, Heads, HeadDim], DType::F32),
-    };
-    let [q, k, v] = m.entry(
-        EntryKind::Forward,
-        [port(Rows), port(Context), port(Context)],
-    );
-    let out = m.attend(mask, 0.125, [&q, &k, &v], None);
-    m.finish([(Role::Logits, &out)])
+    let (seqs, max_rows, context, scale) = (4, 128, 256, 0.125);
+    let head_dim = width;
+    graphs::attend(&graphs::Attend {
+        seqs,
+        max_rows,
+        context,
+        heads,
+        head_dim,
+        mask,
+        scale,
+    })
 }
 
 #[test]
@@ -241,35 +234,17 @@ fn gpu_rules_match() {
 /// Filtered values, then six value heads over two key heads.
 #[test]
 fn delta_matches_interp() {
-    let dim = |name, size| Dim { name, size };
-    let m = Model::new(vec![
-        dim(Seqs, Size::Bounded(2)),
-        dim(Context, Size::Bounded(64)),
-        dim(KvHeads, Size::Fixed(2)),
-        dim(Heads, Size::Fixed(6)),
-        dim(HeadDim, Size::Fixed(16)),
-        dim(Hidden, Size::Fixed(8)),
-    ]);
-    let port = |shape: tessera_graph::Shape| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(shape, DType::F32),
-    };
-    let (keys, rows) = ([Seqs, Context, KvHeads, HeadDim], [Seqs, Context, Heads]);
-    let channels = vec![Seqs.into(), Context.into(), 48u64.into()];
-    let ports = [
-        keys.into(),
-        keys.into(),
-        channels.into(),
-        rows.into(),
-        rows.into(),
-    ]
-    .map(port);
-    let [q, k, x, decay, rate] = m.entry(EntryKind::Forward, ports);
-    let mut path = vec![PathSeg::Field("taps".into())];
-    let taps = Taps::declare(&m, &mut path, &[48u64.into(), 4u64.into()]);
-    let v = x.conv(&taps).reshape([Seqs, Context, Heads, Hidden]);
-    let out = m.delta(0.25, [&q, &k, &v], [&decay, &rate]);
-    let g = m.finish([(Role::Logits, &out)]);
+    let g = graphs::delta_rule(&graphs::DeltaRule {
+        seqs: 2,
+        context: 64,
+        max_rows: None,
+        heads: 6,
+        kv_heads: 2,
+        dk: 16,
+        dv: 8,
+        decay: graphs::Decay::Scalar,
+        taps: 4,
+    });
     let mut draws = Noise(7);
     let taps = noise(vec![48, 4], &mut draws);
     let native = Settings {
@@ -438,77 +413,33 @@ fn narrow_kept_matches() {
     }
 }
 
+/// Lightning Indexer scores over `max_rows` ragged rows or whole sequences.
+fn indexer(heads: u64, dim: u64, context: u64, max_rows: Option<u64>, mask: Option<Mask>) -> Graph {
+    let seqs = 4;
+    graphs::lightning(&graphs::Lightning {
+        seqs,
+        context,
+        max_rows,
+        heads,
+        dim,
+        mask,
+    })
+}
+
 /// Ragged Lightning Indexer over kept keys, causal or unmasked.
 fn indexer_ragged(heads: u64, dim: u64, max_ctx: u64, causal: bool) -> Graph {
-    let dim_of = |name, size| Dim { name, size };
-    let mut dims = vec![
-        dim_of(Seqs, Size::Bounded(4)),
-        dim_of(Rows, Size::Bounded(64)),
-        dim_of(Context, Size::Bounded(max_ctx)),
-        dim_of(Heads, Size::Fixed(heads)),
-        dim_of(HeadDim, Size::Fixed(dim)),
-    ];
-    dims.push(dim_of(Hidden, Size::Fixed(1)));
-    let m = Model::new(dims);
-    let port = |role, ty| Port { role, ty };
-    let ids = TensorType::new([Rows], DType::U32);
-    let [q, k, w, slots, positions] = m.entry(
-        EntryKind::Step,
-        [
-            port(
-                Role::Tokens,
-                TensorType::new([Rows, Heads, HeadDim], DType::F32),
-            ),
-            port(Role::Tokens, TensorType::new([Rows, HeadDim], DType::F32)),
-            port(
-                Role::Tokens,
-                TensorType::new([Rows, Hidden, Heads], DType::F32),
-            ),
-            port(Role::Slots, ids.clone()),
-            port(Role::Positions, ids),
-        ],
-    );
-    let kept = m.kept(TensorType::new([Seqs, Context, HeadDim], DType::F32));
-    let k = k.append(&kept, [&slots, &positions]).gather(&slots);
-    let hits = q.matmul_rows(&k).act(Act::Relu);
-    let scores = hits.permute(&[0, 2, 1]).matmul_rows(&w);
-    let out = match causal {
-        true => scores.reshape([Rows, Context]).causal(&positions),
-        false => scores,
-    };
-    m.finish([(Role::Logits, &out)])
+    indexer(
+        heads,
+        dim,
+        max_ctx,
+        Some(64),
+        causal.then_some(Mask::Causal),
+    )
 }
 
 /// Whole-sequence Lightning Indexer, with optional mask.
 fn indexer_whole(heads: u64, dim: u64, mask: Option<Mask>) -> Graph {
-    let dim_of = |name, size| Dim { name, size };
-    let dims = vec![
-        dim_of(Seqs, Size::Bounded(4)),
-        dim_of(Context, Size::Bounded(64)),
-        dim_of(Heads, Size::Fixed(heads)),
-        dim_of(HeadDim, Size::Fixed(dim)),
-        dim_of(Hidden, Size::Fixed(1)),
-    ];
-    let m = Model::new(dims);
-    let port = |ty| Port {
-        role: Role::Tokens,
-        ty,
-    };
-    let [q, k, w] = m.entry(
-        EntryKind::Forward,
-        [
-            port(TensorType::new([Seqs, Context, Heads, HeadDim], DType::F32)),
-            port(TensorType::new([Seqs, Context, HeadDim], DType::F32)),
-            port(TensorType::new([Seqs, Context, Hidden, Heads], DType::F32)),
-        ],
-    );
-    let hits = q.matmul_rows(&k).act(Act::Relu);
-    let scores = hits.permute(&[0, 1, 3, 2]).matmul_rows(&w);
-    let out = match mask {
-        Some(kind) => scores.reshape([Seqs, Context, Context]).mask(kind),
-        None => scores,
-    };
-    m.finish([(Role::Logits, &out)])
+    indexer(heads, dim, 64, None, mask)
 }
 
 /// Checks score parity, requiring exact -inf on masked entries.
@@ -853,41 +784,23 @@ fn attend_flash_knobs() {
 /// Each row's own taps, over whole sequences and ragged rows.
 #[test]
 fn dynamic_conv_matches() {
-    let dims = || {
-        vec![
-            Dim::bounded(Seqs, 4),
-            Dim::bounded(Rows, 16),
-            Dim::bounded(Context, 16),
-            Dim::fixed(Hidden, 6),
-        ]
-    };
-    let port = |role, shape: tessera_graph::Shape, dtype| Port {
-        role,
-        ty: TensorType::new(shape, dtype),
-    };
-    let floats = |shape: Vec<tessera_graph::DimExpr>| port(Role::Tokens, shape.into(), DType::F32);
-    let (m, mut draws) = (Model::new(dims()), Noise(11));
-    let taps = vec![Seqs.into(), Context.into(), Hidden.into(), 3u64.into()];
-    let [x, w] = m.entry(
-        EntryKind::Forward,
-        [
-            floats(vec![Seqs.into(), Context.into(), Hidden.into()]),
-            floats(taps),
-        ],
-    );
-    let whole = m.finish([(Role::Logits, &x.conv_dynamic(&w, 2))]);
-    let m = Model::new(dims());
-    let ids = |role| port(role, [Rows].into(), DType::U32);
-    let ports = [
-        floats(vec![Rows.into(), Hidden.into()]),
-        floats(vec![Rows.into(), Hidden.into(), 3u64.into()]),
-        ids(Role::Slots),
-        ids(Role::Positions),
-    ];
-    let [x, w, slots, positions] = m.entry(EntryKind::Step, ports);
-    let state = TensorType::new(vec![Seqs.into(), 4u64.into(), Hidden.into()], DType::F32);
-    let out = x.conv_rows_dynamic(&w, 2, &m.kept(state), [&slots, &positions]);
-    let ragged = m.finish([(Role::Logits, &out)]);
+    let mut draws = Noise(11);
+    let whole = graphs::conv_whole(&graphs::ConvWhole {
+        seqs: 4,
+        context: 16,
+        width: 6,
+        taps: 3,
+        dilation: 2,
+    });
+    let ragged = graphs::conv_rows(&graphs::ConvRows {
+        max_rows: 16,
+        width: 6,
+        taps: 3,
+        dilation: 2,
+        dynamic: true,
+        weight: false,
+        post: graphs::ConvPost::Plain,
+    });
     let launches: [&[(u32, u32, u32)]; 2] =
         [&[(0, 0, 7), (1, 0, 3)], &[(0, 7, 2), (1, 3, 1), (2, 0, 4)]];
     for settings in runs() {

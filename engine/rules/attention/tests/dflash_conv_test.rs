@@ -7,99 +7,34 @@ use tessera_attention as _;
 use tessera_kernels as _;
 
 use common::{dev, noise};
-use tessera_graph::DimName::{Hidden, Picks, Rows};
-use tessera_graph::{DType, Dim, DimExpr, TensorType};
+use tessera_graph::DimName::{Picks, Rows};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{Act, EntryKind, Model, Port, Role, Tensor as TraceTensor};
-
-fn shift_causal(
-    x3: &TraceTensor,
-    xg: &TraceTensor,
-    tap: u64,
-    blk: u64,
-    shape: &[DimExpr],
-) -> TraceTensor {
-    if tap == 0 {
-        return xg.clone();
-    }
-    if tap >= blk {
-        return xg.scale(0.0);
-    }
-    let swap = [0, 2, 1];
-    let z = x3.slice(1, 0u64, tap).scale(0.0).permute(&swap);
-    let p = x3.slice(1, 0u64, blk - tap).permute(&swap);
-    z.concat(&p).permute(&swap).reshape(shape.to_vec())
-}
+use tessera_testkit::{Noise, graphs, max_abs_diff};
 
 fn conv_graph(
-    blk: u64,
-    grps: u64,
-    gs: u64,
+    block: u64,
+    groups: u64,
+    group_size: u64,
     taps: u64,
     side: u64,
-    bf16: bool,
+    silu: bool,
     with_rows: bool,
 ) -> tessera_graph::Graph {
-    let hid = grps * gs;
-    let mut dims = vec![Dim::bounded(Picks, 4), Dim::fixed(Hidden, hid)];
-    if with_rows {
-        dims.push(Dim::bounded(Rows, 128));
-    }
-    let m = Model::new(dims);
-    let pb: DimExpr = Picks * blk;
-    let [x0, base, coeff] = m.entry(
-        EntryKind::Forward,
-        [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(vec![Picks.into(), blk.into(), Hidden.into()], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(vec![2u64.into(), taps.into(), Hidden.into()], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(
-                    vec![pb.clone(), 2u64.into(), taps.into(), grps.into()],
-                    DType::F32,
-                ),
-            },
-        ],
-    );
-    let x = x0.reshape(vec![pb.clone(), Hidden.into()]);
-    let x = if bf16 { x.act(Act::Silu) } else { x };
-    let delta = coeff
-        .slice(1, side, 1u64)
-        .reshape(vec![pb.clone(), taps.into(), grps.into()]);
-    let x3 = x.reshape(vec![Picks.into(), blk.into(), Hidden.into()]);
-    let g4 = [Picks.into(), blk.into(), grps.into(), gs.into()];
-    let xg = x.reshape(g4.to_vec());
-    let base_s = base.scale(1.0);
-    let mut sum: Option<TraceTensor> = None;
-    for k in 0..taps {
-        let bk = base_s.slice(0, side, 1u64).slice(1, k, 1u64);
-        let bk = bk
-            .reshape(vec![1u64.into(), 1u64.into(), grps.into(), gs.into()])
-            .expand(0, Picks)
-            .expand(1, blk);
-        let dk = delta
-            .slice(1, k, 1u64)
-            .reshape(vec![Picks.into(), blk.into(), grps.into(), 1u64.into()])
-            .expand(3, gs);
-        let prod = bk.add(&dk).mul(&shift_causal(&x3, &xg, k, blk, &g4));
-        sum = Some(match sum {
-            Some(prev) => prev.add(&prod),
-            None => prod,
-        });
-    }
-    let y = sum.unwrap().reshape(vec![pb, Hidden.into()]);
-    m.finish([(Role::Logits, &y)])
+    let (max_picks, max_rows) = (4, with_rows.then_some(128));
+    graphs::dflash_conv(&graphs::DflashConv {
+        max_picks,
+        block,
+        groups,
+        group_size,
+        taps,
+        side,
+        silu,
+        max_rows,
+    })
 }
 
 #[test]

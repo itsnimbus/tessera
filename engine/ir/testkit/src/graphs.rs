@@ -1,6 +1,9 @@
 //! Small graphs that reach every rule, for tests and calibrate.
 
-pub use crate::attend::{Listed, QsaIndex, SplitMla, listed, qsa_index, split_mla};
+pub use crate::attend::{
+    AbsorbedQ, Attend, Lightning, Listed, MlaKv, PartialQ, QsaAttend, QsaIndex, SplitMla,
+    absorbed_q, attend, lightning, listed, mla_kv, partial_q, qsa_attend, qsa_index, split_mla,
+};
 pub use crate::attn_res::{AttnRes, attn_res};
 pub use crate::epi::with_epi;
 pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
@@ -12,6 +15,10 @@ pub use crate::hyper::{Hyper, hyper};
 pub use crate::matmul::{Matmul, Routed, matmul, routed_spec};
 pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
+pub use crate::mixers::{
+    ConvPost, ConvRows, ConvWhole, Decay, DeltaRule, DflashConv, conv_rows, conv_whole, delta_rule,
+    dflash_conv,
+};
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};
 pub use crate::norm_gate::{NormGate, norm_gate};
 pub use crate::picked::{PickedRows, picked_ffn, picked_rows};

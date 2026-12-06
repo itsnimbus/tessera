@@ -1,13 +1,14 @@
 //! Shared helpers for attention rule tests.
 
 use tessera_gpukit::backend::Backend;
-use tessera_graph::DimName::{self, Context, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
+use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Limits, Plan, Platform, Settings};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::{self, ConvPost};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 
 pub fn dev(be: &str, arch: &str, units: usize, bw: f64) -> Device {
@@ -129,56 +130,21 @@ pub fn conv_graph(
     dilation: u32,
     dynamic: bool,
     post: u8,
-    weight_w: bool,
+    weight: bool,
 ) -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Seqs, 4),
-        Dim::bounded(Rows, max_rows),
-        Dim::fixed(Hidden, width),
-    ]);
-    let rows: DimExpr = Rows.into();
-    let mut w_shape = vec![Hidden.into(), taps.into()];
-    if dynamic {
-        w_shape.insert(0, rows.clone());
-    }
-    let xp = port(Role::Tokens, vec![rows.clone(), Hidden.into()], DType::F32);
-    let sp = port(Role::Slots, vec![rows.clone()], DType::U32);
-    let pp = port(Role::Positions, vec![rows.clone()], DType::U32);
-    let rp = port(Role::Tokens, vec![rows, Hidden.into()], DType::F32);
-    let (x, w, slots, positions, res) = if weight_w {
-        let w = m.weight(
-            &[PathSeg::Field("w".into())],
-            TensorType::new(w_shape, DType::F32),
-        );
-        if post == 2 {
-            let [x, s, p, r] = m.entry(EntryKind::Step, [xp, sp, pp, rp]);
-            (x, w, s, p, Some(r))
-        } else {
-            let [x, s, p] = m.entry(EntryKind::Step, [xp, sp, pp]);
-            (x, w, s, p, None)
-        }
-    } else {
-        let wp = port(Role::Tokens, w_shape, DType::F32);
-        if post == 2 {
-            let [x, w, s, p, r] = m.entry(EntryKind::Step, [xp, wp, sp, pp, rp]);
-            (x, w, s, p, Some(r))
-        } else {
-            let [x, w, s, p] = m.entry(EntryKind::Step, [xp, wp, sp, pp]);
-            (x, w, s, p, None)
-        }
-    };
-    let hist = (taps - 1) * dilation as u64;
-    let state = TensorType::new(vec![Seqs.into(), hist.into(), Hidden.into()], DType::F32);
-    let y = x.conv_rows_dynamic(&w, dilation, &m.kept(state), [&slots, &positions]);
-    let out = if post == 0 {
-        y
-    } else {
-        let scaled = x.add(&y).scale(5f32.sqrt().recip());
-        match post {
-            1 => scaled,
-            2 => res.unwrap().add(&scaled),
-            _ => y.add(&scaled),
-        }
-    };
-    m.finish([(Role::Logits, &out)])
+    let post = [
+        ConvPost::Plain,
+        ConvPost::Skip,
+        ConvPost::Residual,
+        ConvPost::Again,
+    ][post as usize];
+    graphs::conv_rows(&graphs::ConvRows {
+        max_rows,
+        width,
+        taps,
+        dilation,
+        dynamic,
+        weight,
+        post,
+    })
 }

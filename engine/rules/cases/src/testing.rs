@@ -15,6 +15,18 @@ use tessera_gpukit::testing::gpu_required;
 use tessera_lower::{Backend, rules};
 use tessera_run_device::testing::runs;
 
+/// Tests `tests/cases`. Each named rule must win a case.
+#[macro_export]
+macro_rules! cases_test {
+    ($name:ident, [$($rule:literal),+ $(,)?]) => {
+        #[test]
+        fn $name() {
+            let dir = $crate::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
+            $crate::testing::check_dir(&dir, &[$($rule),+]);
+        }
+    };
+}
+
 /// One case's outcome for `TESSERA_CASES_REPORT`.
 #[derive(Serialize)]
 struct Record {

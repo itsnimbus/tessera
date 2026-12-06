@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Runs `program` in `dir`: whether it succeeded, and its output.
@@ -28,4 +28,16 @@ pub fn toolkit(backend: &str) -> bool {
         println!("{backend}: no toolkit here, skipped");
     }
     found
+}
+
+/// The directory that holds every model's reference files.
+#[allow(clippy::disallowed_methods, reason = "the cache lies under home")]
+pub fn references() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join(".cache/tessera/references"))
+}
+
+/// `model`'s reference files, when this host keeps them.
+pub fn reference(model: &str) -> Option<PathBuf> {
+    let dir = references()?.join(model);
+    dir.is_dir().then_some(dir)
 }

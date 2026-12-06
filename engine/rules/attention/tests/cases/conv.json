@@ -1,0 +1,50 @@
+[
+  {
+    "name": "conv_dynamic_whole_2x9",
+    "graph": {"conv_whole": {"seqs": 4, "context": 16, "width": 6, "taps": 3, "dilation": 2}},
+    "sizes": {"Seqs": 2, "Context": 9},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "conv_dynamic"},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "conv_rows_dynamic_two_calls",
+    "graph": {"conv_rows": {"max_rows": 16, "width": 6, "taps": 3, "dilation": 2, "dynamic": true, "weight": false, "post": "plain"}},
+    "sizes": {"Seqs": 4, "Rows": 1},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 1, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 0, 1, 2]},
+      {"slots": [0, 0, 1, 2, 2, 2, 2], "positions": [7, 8, 3, 0, 1, 2, 3]}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "conv_rows"},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "dflash_conv_p2_b8",
+    "graph": {"dflash_conv": {"max_picks": 4, "block": 8, "groups": 6, "group_size": 4, "taps": 2, "side": 0, "silu": false, "max_rows": null}},
+    "sizes": {"Picks": 2},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "dflash_conv"},
+    "tol": {"abs": 0.0001, "peak": 0.0}
+  }
+]

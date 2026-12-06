@@ -3,14 +3,12 @@
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, Size, TensorType};
+use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::{Device, Pick, Settings, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use tessera_trace::{EntryKind, Model, Port, Role};
+use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
 
 fn check_parity(got: &[f32], want: &[f32], label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
@@ -63,30 +61,17 @@ fn batch_ids(spans: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
 /// Whole and ragged KDA vector decay match the interpreter.
 #[test]
 fn delta_kda_matches_interp() {
-    let dim = |name, size| Dim { name, size };
-    let port = |ty| Port {
-        role: Role::Tokens,
-        ty,
-    };
-    let m = Model::new(vec![
-        dim(Seqs, Size::Bounded(2)),
-        dim(Context, Size::Bounded(32)),
-        dim(KvHeads, Size::Fixed(2)),
-        dim(Heads, Size::Fixed(4)),
-        dim(HeadDim, Size::Fixed(16)),
-        dim(Hidden, Size::Fixed(8)),
-    ]);
-    let ports = [
-        TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-        TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-        TensorType::new([Seqs, Context, Heads, Hidden], DType::F32),
-        TensorType::new([Seqs, Context, Heads, HeadDim], DType::F32),
-        TensorType::new([Seqs, Context, Heads], DType::F32),
-    ]
-    .map(port);
-    let [q, k, v, decay, rate] = m.entry(EntryKind::Forward, ports);
-    let out = m.delta(0.25, [&q, &k, &v], [&decay, &rate]);
-    let g = m.finish([(Role::Logits, &out)]);
+    let g = graphs::delta_rule(&graphs::DeltaRule {
+        seqs: 2,
+        context: 32,
+        max_rows: None,
+        heads: 4,
+        kv_heads: 2,
+        dk: 16,
+        dv: 8,
+        decay: graphs::Decay::Vector,
+        taps: 0,
+    });
     let mut draws = Noise(17);
     let inputs = [
         unit(vec![2, 24, 2, 16], &mut draws),
@@ -124,42 +109,17 @@ fn delta_kda_matches_interp() {
     }
 
     // Ragged kept state across prefill and decode batches.
-    let rm = Model::new(vec![
-        dim(Seqs, Size::Bounded(2)),
-        dim(Rows, Size::Bounded(32)),
-        dim(KvHeads, Size::Fixed(2)),
-        dim(Heads, Size::Fixed(4)),
-        dim(HeadDim, Size::Fixed(16)),
-        dim(Hidden, Size::Fixed(8)),
-    ]);
-    let ids = TensorType::new([Rows], DType::U32);
-    let [rq, rk, rv, rdec, rrate, rslots, rpos] = rm.entry(
-        EntryKind::Step,
-        [
-            port(TensorType::new([Rows, KvHeads, HeadDim], DType::F32)),
-            port(TensorType::new([Rows, KvHeads, HeadDim], DType::F32)),
-            port(TensorType::new([Rows, Heads, Hidden], DType::F32)),
-            port(TensorType::new([Rows, Heads, HeadDim], DType::F32)),
-            port(TensorType::new([Rows, Heads], DType::F32)),
-            Port {
-                role: Role::Slots,
-                ty: ids.clone(),
-            },
-            Port {
-                role: Role::Positions,
-                ty: ids,
-            },
-        ],
-    );
-    let kept = rm.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
-    let rout = rm.delta_rows(
-        0.25,
-        &kept,
-        [&rq, &rk, &rv],
-        [&rdec, &rrate],
-        [&rslots, &rpos],
-    );
-    let rg = rm.finish([(Role::Logits, &rout)]);
+    let rg = graphs::delta_rule(&graphs::DeltaRule {
+        seqs: 2,
+        context: 32,
+        max_rows: Some(32),
+        heads: 4,
+        kv_heads: 2,
+        dk: 16,
+        dv: 8,
+        decay: graphs::Decay::Vector,
+        taps: 0,
+    });
     let launches: [&[(u32, u32, u32)]; 2] = [&[(0, 0, 12), (1, 0, 7)], &[(0, 12, 1), (1, 7, 2)]];
     for settings in runs().into_iter().chain([native]) {
         let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
