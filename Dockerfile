@@ -176,8 +176,8 @@ COPY . .
 RUN mkdir -p /out \
     && cp --parents .cargo/config.toml .config/nextest.toml tools/scripts/test-runner.sh /out \
     && chmod 755 /out/tools/scripts/test-runner.sh \
-    && find . -name Cargo.toml -exec cp --parents {} /out + \
-    && find engine/rules -path '*/tests/cases/*' -type f -exec cp --parents {} /out +
+    && find . -name Cargo.toml -exec cp --parents -t /out {} + \
+    && find engine/rules -path '*/tests/cases/*' -type f -exec cp --parents -t /out {} +
 
 # Prebuilt hardware test runner images. Built via --target hwtest-<backend>
 # with --build-context bin=<dir> and --build-context archive=<dir>.
