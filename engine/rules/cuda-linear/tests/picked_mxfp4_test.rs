@@ -74,26 +74,43 @@ impl PickSpec {
             ep_split: false,
         }
     }
-    const fn slice(mut self, stride: u64, offset: u64) -> Self {
+    const fn sl(mut self, stride: u64, offset: u64) -> Self {
         (self.stride, self.offset) = (stride, offset);
         self
     }
-    const fn repeat(mut self, v: bool) -> Self {
-        self.repeat = v;
+    const fn fl(mut self, mask: u8) -> Self {
+        (self.bf16, self.relu2, self.ep_split, self.repeat) =
+            (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 == 0);
         self
     }
-    const fn bf16(mut self, v: bool) -> Self {
-        self.bf16 = v;
-        self
-    }
-    const fn relu2(mut self, v: bool) -> Self {
-        self.relu2 = v;
-        self
-    }
-    const fn ep(mut self, v: bool) -> Self {
-        self.ep_split = v;
-        self
-    }
+}
+
+fn gather_mm(
+    g: &mut Graph,
+    x: NodeId,
+    w: NodeId,
+    ids: NodeId,
+    (row, tk, n, k): (DimExpr, DimExpr, DimExpr, DimExpr),
+    dt: DType,
+) -> NodeId {
+    let pick_ty = TensorType::new(vec![row.clone(), tk.clone(), n.clone(), k], dt);
+    let w_pick = push_node(g, Op::Select(Select::Gather), vec![w, ids], pick_ty);
+    push_node(
+        g,
+        Op::Matmul,
+        vec![x, w_pick],
+        TensorType::new(vec![row, tk, n], dt),
+    )
+}
+
+fn push_relu2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
+    let r = push_node(
+        g,
+        Op::Row(Row(vec![Stage::Act(tessera_graph::Act::Relu)])),
+        vec![x],
+        ty.clone(),
+    );
+    push_node(g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty)
 }
 
 fn add_weight(g: &mut Graph, name: &str, shape: Vec<DimExpr>, dt: DType, ep: bool) -> NodeId {
@@ -132,9 +149,19 @@ fn push_entry(g: &mut Graph, x_ty: TensorType, ids_ty: TensorType, out: NodeId) 
 }
 
 fn picked_graph(s: PickSpec) -> Graph {
+    picked_graph_rows(s, None)
+}
+
+fn picked_graph_rows(s: PickSpec, fixed_rows: Option<u64>) -> Graph {
     let dt = if s.bf16 { DType::Bf16 } else { DType::F32 };
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 4096)]);
-    let (row, tk) = (DimExpr::from(Rows), DimExpr::Const(s.top_k));
+    let dims = fixed_rows
+        .is_none()
+        .then(|| Dim::bounded(Rows, 4096))
+        .into_iter()
+        .collect();
+    let mut g = Graph::new(dims);
+    let row = fixed_rows.map_or_else(|| DimExpr::from(Rows), DimExpr::Const);
+    let tk = DimExpr::Const(s.top_k);
     let (k_d, n_d) = (DimExpr::Const(s.k), DimExpr::Const(s.n));
     let x_shape = if s.repeat {
         vec![row.clone(), k_d.clone()]
@@ -166,23 +193,16 @@ fn picked_graph(s: PickSpec) -> Graph {
     } else {
         w
     };
-    let pick_ty = TensorType::new(vec![row.clone(), tk.clone(), n_d.clone(), k_d], dt);
-    let w_pick = push_node(
+    let mm = gather_mm(
         &mut g,
-        Op::Select(Select::Gather),
-        vec![w_src, ids_in],
-        pick_ty,
+        x_in,
+        w_src,
+        ids_in,
+        (row.clone(), tk.clone(), n_d.clone(), k_d),
+        dt,
     );
-    let out_ty = TensorType::new(vec![row, tk, n_d], dt);
-    let mm = push_node(&mut g, Op::Matmul, vec![x_in, w_pick], out_ty.clone());
     let out = if s.relu2 {
-        let r = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Act(tessera_graph::Act::Relu)])),
-            vec![mm],
-            out_ty.clone(),
-        );
-        push_node(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], out_ty)
+        push_relu2(&mut g, mm, TensorType::new(vec![row, tk, n_d], dt))
     } else {
         mm
     };
@@ -202,7 +222,6 @@ fn ergo_moe_graph(experts: u64, top_k: u64, hidden: u64, ffn: u64, bf16: bool, e
     let x_ty = TensorType::new(vec![row.clone(), h_d.clone()], dt);
     let ids_ty = TensorType::new(vec![row.clone(), tk.clone()], DType::U32);
     let (x_in, ids_in) = push_inputs(&mut g, &x_ty, &ids_ty);
-
     let w_up = add_weight(
         &mut g,
         "up",
@@ -211,36 +230,20 @@ fn ergo_moe_graph(experts: u64, top_k: u64, hidden: u64, ffn: u64, bf16: bool, e
         ep,
     );
     let w_down = add_weight(&mut g, "down", vec![ex, h_d.clone(), f_d.clone()], dt, ep);
-    let up_ty = TensorType::new(vec![row.clone(), tk.clone(), f_d.clone(), h_d.clone()], dt);
-    let up_pick = push_node(
+    let up_mm = gather_mm(
         &mut g,
-        Op::Select(Select::Gather),
-        vec![w_up, ids_in],
-        up_ty,
+        x_in,
+        w_up,
+        ids_in,
+        (row.clone(), tk.clone(), f_d.clone(), h_d.clone()),
+        dt,
     );
-    let mid_ty = TensorType::new(vec![row.clone(), tk.clone(), f_d.clone()], dt);
-    let up_mm = push_node(&mut g, Op::Matmul, vec![x_in, up_pick], mid_ty.clone());
-    let up_r = push_node(
+    let up_sq = push_relu2(
         &mut g,
-        Op::Row(Row(vec![Stage::Act(tessera_graph::Act::Relu)])),
-        vec![up_mm],
-        mid_ty.clone(),
+        up_mm,
+        TensorType::new(vec![row.clone(), tk.clone(), f_d.clone()], dt),
     );
-    let up_sq = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Mul])),
-        vec![up_r, up_r],
-        mid_ty,
-    );
-    let dn_ty = TensorType::new(vec![row.clone(), tk.clone(), h_d.clone(), f_d], dt);
-    let dn_pick = push_node(
-        &mut g,
-        Op::Select(Select::Gather),
-        vec![w_down, ids_in],
-        dn_ty,
-    );
-    let out_ty = TensorType::new(vec![row, tk, h_d], dt);
-    let dn_mm = push_node(&mut g, Op::Matmul, vec![up_sq, dn_pick], out_ty);
+    let dn_mm = gather_mm(&mut g, up_sq, w_down, ids_in, (row, tk, h_d, f_d), dt);
     push_entry(&mut g, x_ty, ids_ty, dn_mm);
     g
 }
@@ -259,38 +262,29 @@ fn picked_mxfp4_lowers() {
                 let dev = mxfp4_dev(plat, bf16, compute);
 
                 // C=1 Ergo decode: wide direct kernel.
-                for (n, k, repeat) in [(4096u64, 8192u64, true), (8192, 4096, false)] {
-                    let g = picked_graph(PickSpec::new(256, 8, n, k).repeat(repeat).bf16(bf16));
+                for (n, k, rep) in [(4096u64, 8192u64, true), (8192, 4096, false)] {
+                    let m = u8::from(bf16) | if rep { 0 } else { 8 };
+                    let g = picked_graph(PickSpec::new(256, 8, n, k).fl(m));
                     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lowers");
                     assert_eq!(plan.steps.len(), 1);
                     assert_eq!(plan.steps[0].rule, "cuda_picked_mxfp4");
-                    assert_eq!(step_entry(&plan.steps[0]), "cuda_picked_mxfp4_dec_wide");
+                    assert_eq!(step_entry(&plan.steps[0]), WIDE);
                     assert_eq!(
                         plan.steps[0].kernel.shape(),
-                        Some(Shape::Grid {
-                            across: (n as usize).div_ceil(4),
-                            down: 8,
-                            threads: 128,
-                        })
+                        Some(Shape::grid(((n as usize).div_ceil(4), 8), 128))
                     );
                 }
 
                 // Narrow-N direct decode: nar4 and nar8.
-                for (k, want_entry, want_threads) in [
-                    (2048u64, "cuda_picked_mxfp4_dec_nar4", 128usize),
-                    (4096, "cuda_picked_mxfp4_dec_nar8", 256),
-                ] {
-                    let g = picked_graph(PickSpec::new(64, 8, 128, k).bf16(bf16));
+                for (k, want_entry, want_threads) in [(2048u64, NAR4, 128usize), (4096, NAR8, 256)]
+                {
+                    let g = picked_graph(PickSpec::new(64, 8, 128, k).fl(u8::from(bf16)));
                     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lowers");
                     assert_eq!(plan.steps.len(), 1);
                     assert_eq!(step_entry(&plan.steps[0]), want_entry);
                     assert_eq!(
                         plan.steps[0].kernel.shape(),
-                        Some(Shape::Grid {
-                            across: 128,
-                            down: 8,
-                            threads: want_threads,
-                        })
+                        Some(Shape::grid((128, 8), want_threads))
                     );
                 }
 
@@ -300,11 +294,12 @@ fn picked_mxfp4_lowers() {
                     (64, 4096, 8192, true),
                     (64, 8192, 4096, false),
                 ] {
-                    let g = picked_graph(PickSpec::new(256, 8, n, k).repeat(rep).bf16(bf16));
+                    let m = u8::from(bf16) | if rep { 0 } else { 8 };
+                    let g = picked_graph(PickSpec::new(256, 8, n, k).fl(m));
                     let plan = lower(&g, 0, &[(Rows, tok)], &dev).expect("lowers");
                     assert_eq!(plan.steps.len(), 2);
-                    assert_eq!(step_entry(&plan.steps[0]), "cuda_picked_mxfp4_group");
-                    assert_eq!(step_entry(&plan.steps[1]), "cuda_picked_mxfp4_grp4");
+                    assert_eq!(step_entry(&plan.steps[0]), GROUP);
+                    assert_eq!(step_entry(&plan.steps[1]), GRP4);
                 }
             }
         }
@@ -312,14 +307,24 @@ fn picked_mxfp4_lowers() {
 
     // Knobs control group_min_rows, narrow_max_n, and clamped min_blocks.
     let plat = cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9);
-    let mut dev = mxfp4_dev(&plat, true, Compute::Bf16);
+    let dev_sfx = |sfx: &str| {
+        let mut d = mxfp4_dev(&plat, true, Compute::Bf16);
+        let tail = if sfx.is_empty() {
+            String::new()
+        } else {
+            format!(",{sfx}")
+        };
+        for k in ["group_min_rows=32", "narrow_max_n=0", "min_blocks=6"] {
+            d.knobs
+                .parse(&format!("cuda_picked_mxfp4:{k}{tail}"))
+                .unwrap();
+        }
+        d
+    };
+    let mut dev = dev_sfx("");
     assert!(dev.knobs.parse("cuda_picked_mxfp4:min_blocks=7").is_err());
-    dev.knobs
-        .parse("cuda_picked_mxfp4:group_min_rows=32")
-        .unwrap();
-    dev.knobs.parse("cuda_picked_mxfp4:narrow_max_n=0").unwrap();
-    dev.knobs.parse("cuda_picked_mxfp4:min_blocks=6").unwrap();
-    let g_small = picked_graph(PickSpec::new(64, 8, 128, 4096).bf16(true));
+    let small_spec = PickSpec::new(64, 8, 128, 4096).fl(1);
+    let g_small = picked_graph(small_spec);
     let p = lower(&g_small, 0, &[(Rows, 2)], &dev).expect("lowers");
     assert_eq!(step_entry(&p.steps[0]), WIDE);
     assert!(step_text(&p.steps[0]).contains("#define MX4_WIDE_BLK 6"));
@@ -332,6 +337,32 @@ fn picked_mxfp4_lowers() {
     let pn = lower(&g_small, 0, &[(Rows, 1)], &dev).expect("lowers");
     assert_eq!(step_entry(&pn.steps[0]), NAR8);
     assert!(step_text(&pn.steps[0]).contains("#define MX4_NAR8_BLK 3"));
+
+    // Plan Rows=2 matches `rows=2..2` despite `site.m=16`, and respects `chip=`.
+    let base_dev = mxfp4_dev(&plat, true, Compute::Bf16);
+    let base_grp = lower(&g_small, 0, &[(Rows, 2)], &base_dev).unwrap().steps[1]
+        .kernel
+        .load_key();
+    let scoped = dev_sfx("rows=2..2,chip=sm_121a");
+    let mut g_fixed = picked_graph_rows(small_spec, Some(2));
+    for (gc, dims) in [(&g_small, &[(Rows, 2)][..]), (&g_fixed, &[][..])] {
+        let p = lower(gc, 0, dims, &scoped).expect("scoped");
+        assert_eq!(step_entry(&p.steps[0]), WIDE);
+        assert!(step_text(&p.steps[0]).contains("#define MX4_WIDE_BLK 6"));
+    }
+    g_fixed.dims.push(Dim::bounded(Rows, 64));
+    let div_dev = dev_sfx("rows=9..9,chip=sm_121a");
+    let p_div = lower(&g_fixed, 0, &[(Rows, 9)], &div_dev).unwrap();
+    assert_eq!(step_entry(&p_div.steps[0]), WIDE);
+    assert!(step_text(&p_div.steps[0]).contains("#define MX4_WIDE_BLK 6"));
+    let p_div_miss = lower(&g_fixed, 0, &[(Rows, 9)], &scoped).unwrap();
+    assert_eq!(step_entry(&p_div_miss.steps[1]), GRP4);
+    assert_eq!(p_div_miss.steps[1].kernel.load_key(), base_grp);
+    for sfx in ["rows=16..16", "chip=sm_89"] {
+        let pm = lower(&g_small, 0, &[(Rows, 2)], &dev_sfx(sfx)).unwrap();
+        assert_eq!(step_entry(&pm.steps[1]), GRP4);
+        assert_eq!(pm.steps[1].kernel.load_key(), base_grp);
+    }
 }
 
 #[test]
@@ -386,7 +417,7 @@ fn picked_mxfp4_declines() {
     assert!(lower(&g_bad_k, 0, &[(Rows, 1)], &dev_mx4).is_err());
 
     // Shared matmul must not fuse ReLU^2 away.
-    let mut g_shared = picked_graph(PickSpec::new(8, 2, 64, 128).relu2(true));
+    let mut g_shared = picked_graph(PickSpec::new(8, 2, 64, 128).fl(2));
     let mm_idx = g_shared
         .nodes
         .iter()
@@ -500,97 +531,50 @@ fn picked_mxfp4_cuda_parity() {
     let mx4 = named("mxfp4").expect("mxfp4 form");
     let p = PickSpec::new;
     let e4 = |r| Some((4usize, r));
+    // Bitmask for .fl(): 1=bf16, 2=relu2, 4=ep, 8=no-repeat.
     let cases = [
-        // Wide direct: small K, tails, odd N, offset.
-        ("wide_k32", p(8, 4, 67, 32).slice(80, 7), 2, None, 0, WIDE),
+        ("wide_k32", p(8, 4, 67, 32).sl(80, 7), 2, None, 0, WIDE),
         (
             "wide_k1056",
-            p(8, 4, 131, 1056).slice(140, 5).bf16(true).relu2(true),
+            p(8, 4, 131, 1056).sl(140, 5).fl(3),
             2,
             None,
             0,
             WIDE,
         ),
-        (
-            "wide_k1536",
-            p(16, 4, 300, 1536).repeat(false),
-            2,
-            None,
-            0,
-            WIDE,
-        ),
-        (
-            "wide_ep_oob",
-            p(32, 4, 512, 2048).bf16(true).relu2(true).ep(true),
-            2,
-            e4(2),
-            2,
-            WIDE,
-        ),
-        (
-            "wide_ep_mix",
-            p(32, 4, 512, 2048).repeat(false).relu2(true).ep(true),
-            2,
-            e4(1),
-            1,
-            WIDE,
-        ),
-        // Narrow split-K: nar4 and nar8.
+        ("wide_k1536", p(16, 4, 300, 1536).fl(8), 2, None, 0, WIDE),
+        ("wide_ep_oob", p(32, 4, 512, 2048).fl(7), 2, e4(2), 2, WIDE),
+        ("wide_ep_mix", p(32, 4, 512, 2048).fl(14), 2, e4(1), 1, WIDE),
         (
             "nar4_k2080",
-            p(32, 4, 64, 2080).slice(72, 4).relu2(true).ep(true),
+            p(32, 4, 64, 2080).sl(72, 4).fl(6),
             2,
             e4(2),
             1,
             NAR4,
         ),
-        ("nar8_k4096", p(8, 4, 64, 4096).bf16(true), 2, None, 0, NAR8),
-        // Grouped BM=4: multi-row tiles, tails, EP OOB.
+        ("nar8_k4096", p(8, 4, 64, 4096).fl(1), 2, None, 0, NAR8),
         (
             "grp4_k1536",
-            p(12, 4, 131, 1536).slice(144, 5).relu2(true),
+            p(12, 4, 131, 1536).sl(144, 5).fl(2),
             16,
             None,
             0,
             GRP4,
         ),
-        (
-            "grp4_k1056",
-            p(16, 4, 256, 1056).repeat(false).bf16(true),
-            12,
-            None,
-            0,
-            GRP4,
-        ),
-        (
-            "grp4_ep_mix",
-            p(64, 4, 260, 2048).bf16(true).relu2(true).ep(true),
-            16,
-            e4(1),
-            1,
-            GRP4,
-        ),
-        (
-            "grp4_ep_oob",
-            p(64, 4, 256, 2048).repeat(false).ep(true),
-            8,
-            e4(3),
-            2,
-            GRP4,
-        ),
+        ("grp4_k1056", p(16, 4, 256, 1056).fl(9), 12, None, 0, GRP4),
+        ("grp4_ep_mix", p(64, 4, 260, 2048).fl(7), 16, e4(1), 1, GRP4),
+        ("grp4_ep_oob", p(64, 4, 256, 2048).fl(12), 8, e4(3), 2, GRP4),
         ("grp4_1100", p(1100, 4, 32, 64), 8, None, 0, GRP4),
     ];
 
     for (ci, &(name, s, tok_rows, ep, oob_mode, want_entry)) in cases.iter().enumerate() {
         let rows = tok_rows * s.top_k as usize;
         let x_rows = if s.repeat { tok_rows } else { rows };
-        let (first, local_count) = match ep {
-            Some((ranks, r)) => {
-                let per = s.experts as usize / ranks;
-                (r as usize * per, per)
-            }
-            None => (0, s.experts as usize),
-        };
+        let (first, local_count) = ep.map_or((0, s.experts as usize), |(ranks, r)| {
+            let per = s.experts as usize / ranks;
+            (r as usize * per, per)
+        });
         let mut rng = Noise(1647 + ci as u64 * 97);
         let w_raw: Vec<f32> = (0..local_count * s.stride as usize * s.k as usize)
             .map(|_| rng.draw() * 0.35)
@@ -611,13 +595,8 @@ fn picked_mxfp4_cuda_parity() {
                     1 => (first + local_count + (r % 5)) as u32,
                     _ => (first + ((r / 2) % local_count)) as u32,
                 },
-                _ => {
-                    if r % 2 == 0 {
-                        first.saturating_sub(1) as u32
-                    } else {
-                        (first + local_count + (r % 4)) as u32
-                    }
-                }
+                _ if r % 2 == 0 => first.saturating_sub(1) as u32,
+                _ => (first + local_count + (r % 4)) as u32,
             })
             .collect();
 
@@ -645,12 +624,11 @@ fn picked_mxfp4_cuda_parity() {
             assert_eq!(diff, 0.0, "{name} all-OOB must be 0.0");
         } else {
             let cos = cosine_f32(&expected, &got);
-            let tol = if s.bf16 {
-                if s.relu2 { 1.5 } else { 0.25 }
-            } else if s.relu2 {
-                2e-2
-            } else {
-                2e-3
+            let tol = match (s.bf16, s.relu2) {
+                (true, true) => 1.5,
+                (true, false) => 0.25,
+                (false, true) => 2e-2,
+                (false, false) => 2e-3,
             };
             assert!(
                 cos > 0.9999 && diff <= tol,
@@ -719,16 +697,12 @@ fn picked_mxfp4_codes_scale() {
         (1, 4, 64, 4096, NAR8),
         (6, 4, 300, 2048, GRP4),
     ];
-    let raw_blk = |eb: u8, nibs: u8| {
+    let blk = |eb: u8, nibs: u8| {
         let mut b = [nibs; 17];
         b[0] = eb;
         b
     };
-    let (b_zero, b_inf, b_nan) = (
-        raw_blk(0x00, 0x66),
-        raw_blk(0xFF, 0x66),
-        raw_blk(0xFF, 0x00),
-    );
+    let (b_zero, b_inf, b_nan) = (blk(0x00, 0x66), blk(0xFF, 0x66), blk(0xFF, 0x00));
     assert!(mx4.unpack_all(&b_zero).iter().all(|&v| v == 0.0));
     assert!(
         mx4.unpack_all(&b_inf)
@@ -738,12 +712,10 @@ fn picked_mxfp4_codes_scale() {
     assert!(mx4.unpack_all(&b_nan).iter().all(|&v| v.is_nan()));
     for bf16 in [false, true] {
         for (tok_rows, top_k, n, k, want_entry) in configs {
-            let s = PickSpec::new(4, top_k, n, k).bf16(bf16);
+            let s = PickSpec::new(4, top_k, n, k).fl(u8::from(bf16));
             let mut w_raw = vec![0.0f32; 4 * n as usize * k as usize];
-            for (i, &v) in e2m1_vals.iter().enumerate() {
-                w_raw[i] = v;
-                w_raw[16 + i] = v;
-            }
+            w_raw[..16].copy_from_slice(&e2m1_vals);
+            w_raw[16..32].copy_from_slice(&e2m1_vals);
             w_raw[k as usize + 32] = w_tiny;
             let mut w_packed = mx4.pack(&w_raw);
             let row_b = (k as usize / 32) * 17;
@@ -753,13 +725,10 @@ fn picked_mxfp4_codes_scale() {
             w_packed[4 * row_b + 34..4 * row_b + 51].copy_from_slice(&b_nan);
             let mut x_raw = vec![0.0f32; tok_rows * k as usize];
             for r in 0..tok_rows {
-                for i in 0..16 {
-                    x_raw[r * k as usize + i] = (i as f32) + 1.0;
-                }
-                x_raw[r * k as usize + 32] = x_huge;
-                for i in 64..96 {
-                    x_raw[r * k as usize + i] = 1.0;
-                }
+                let b = r * k as usize;
+                (0..16).for_each(|i| x_raw[b + i] = (i as f32) + 1.0);
+                x_raw[b + 32] = x_huge;
+                x_raw[b + 64..b + 96].fill(1.0);
             }
             let ids = vec![0u32; tok_rows * top_k as usize];
             let got = run_cuda_picked(
@@ -774,7 +743,7 @@ fn picked_mxfp4_codes_scale() {
             let want_codes: f32 = e2m1_vals
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| v * ((i + 1) as f32))
+                .map(|(i, &v)| v * (i + 1) as f32)
                 .sum();
             let want_rt = if bf16 {
                 BF16_FORM.roundtrip(&[want_codes])[0]
@@ -800,16 +769,10 @@ fn picked_mxfp4_bench_rtx5090() {
         return;
     };
     let mx4 = named("mxfp4").expect("mxfp4");
-    let up_tp = PickSpec::new(32, 8, 4096, 8192).bf16(true).relu2(true);
-    let dn_tp = PickSpec::new(32, 8, 8192, 4096).repeat(false).bf16(true);
-    let up_ep = PickSpec::new(256, 8, 4096, 8192)
-        .bf16(true)
-        .relu2(true)
-        .ep(true);
-    let dn_ep = PickSpec::new(256, 8, 8192, 4096)
-        .repeat(false)
-        .bf16(true)
-        .ep(true);
+    let up_tp = PickSpec::new(32, 8, 4096, 8192).fl(3);
+    let dn_tp = PickSpec::new(32, 8, 8192, 4096).fl(9);
+    let up_ep = PickSpec::new(256, 8, 4096, 8192).fl(7);
+    let dn_ep = PickSpec::new(256, 8, 8192, 4096).fl(13);
     let e8 = Some((8usize, 2u32));
     let cases = [
         ("C1_up_TP_8x4096x8192", up_tp, 1, None, 8, 30),

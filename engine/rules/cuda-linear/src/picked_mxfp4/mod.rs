@@ -8,7 +8,7 @@ use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
+    Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key, plan_target,
 };
 
 const SRC: &str = include_str!("picked_mxfp4.cu");
@@ -438,7 +438,7 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first,
     )?;
 
-    let tune = PickedMx4Tune::of(&tree.knobs);
+    let tune = PickedMx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     let min_blocks = tune.min_blocks().map(|v| v as u32);
     let use_grouped = site.m >= tune.group_min_rows();
     if use_grouped

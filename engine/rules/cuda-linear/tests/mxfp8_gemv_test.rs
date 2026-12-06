@@ -28,20 +28,18 @@ fn graph(k: u64, n: u64, bf16: bool) -> Graph {
 fn add_relu2(g: &mut Graph) -> (NodeId, NodeId) {
     let mat = g.entries[0].outputs[0].node;
     let ty = g.nodes[mat.0 as usize].ty.clone();
-    let relu = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::Act(Act::Relu)])),
-        args: vec![mat],
-        ty: ty.clone(),
-        numerics: None,
-    });
-    let sq = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::Mul])),
-        args: vec![relu, relu],
-        ty,
-        numerics: None,
-    });
+    let push = |g: &mut Graph, op, args| {
+        let id = NodeId(g.nodes.len() as u32);
+        g.nodes.push(Node {
+            op,
+            args,
+            ty: ty.clone(),
+            numerics: None,
+        });
+        id
+    };
+    let relu = push(g, Op::Row(Row(vec![Stage::Act(Act::Relu)])), vec![mat]);
+    let sq = push(g, Op::Row(Row(vec![Stage::Mul])), vec![relu, relu]);
     g.entries[0].outputs[0].node = sq;
     (relu, sq)
 }
@@ -93,6 +91,46 @@ fn decode_mid_bf16() {
     .expect("f32 mid lowers");
     assert_eq!(p_f32_mid.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
     assert!(!step_text(&p_f32_mid.steps[0]).contains("#define MID_BF16 1"));
+}
+
+#[test]
+fn decode_relu2_scoped_knobs() {
+    let pins = Pins::default().pin("w", named("mxfp8").expect("mxfp8"));
+    let mut g = linear(&[Dim::bounded(Rows, 64)], 8192, 8192);
+    add_relu2(&mut g);
+    let run =
+        |gr: &Graph, ds: &[(_, u64)], d: &Device| lower(gr, 0, ds, d).unwrap().steps.remove(0);
+    let base_key = run(&g, &[(Rows, 1)], &spark_dev(pins.clone()))
+        .kernel
+        .load_key();
+    let dev_with = |sfx: &str| {
+        let mut d = spark_dev(pins.clone());
+        for kv in ["min_blocks=3", "load_hint=1", "unroll=4"] {
+            d.knobs
+                .parse(&format!("fast_gemv_mxfp8_relu2:{kv},{sfx}"))
+                .unwrap();
+        }
+        d
+    };
+    let hit = dev_with("rows=1..1,chip=sm_121a");
+    let st_hit = run(&g, &[(Rows, 1)], &hit);
+    assert_ne!(st_hit.kernel.load_key(), base_key);
+    for d in ["RELU2_BLK 3", "RELU2_LOAD 1", "RELU2_UNROLL 4"] {
+        assert!(step_text(&st_hit).contains(&format!("#define GEMV_MXFP8_{d}")));
+    }
+    for sfx in ["rows=2..8", "chip=sm_89"] {
+        assert_eq!(
+            run(&g, &[(Rows, 1)], &dev_with(sfx)).kernel.load_key(),
+            base_key
+        );
+    }
+    let mut g_st = linear(&[], 8192, 8192);
+    add_relu2(&mut g_st);
+    assert!(step_text(&run(&g_st, &[], &hit)).contains("#define GEMV_MXFP8_RELU2_BLK 3"));
+    g_st.dims.push(Dim::bounded(Rows, 64));
+    let div = dev_with("rows=9..9,chip=sm_121a");
+    assert!(step_text(&run(&g_st, &[(Rows, 9)], &div)).contains("#define GEMV_MXFP8_RELU2_BLK 3"));
+    assert_eq!(run(&g_st, &[(Rows, 9)], &hit).kernel.load_key(), base_key);
 }
 
 #[test]

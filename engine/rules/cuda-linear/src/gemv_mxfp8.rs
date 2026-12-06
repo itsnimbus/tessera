@@ -6,7 +6,7 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
+    Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key, plan_target,
 };
 
 const MXFP8_GEMV: &str = include_str!("mxfp8_gemv.cu");
@@ -182,7 +182,7 @@ fn propose_mxfp8_gemv_relu2(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(tree.node(at).form)?;
     let (mat, mid_bf16) = match_relu2(tree, at)?;
     let (x, w, n, k, x_bf16, form) = mxfp8_vec_site(tree, mat)?;
-    let tune = Relu2Tune::of(&tree.knobs);
+    let tune = Relu2Tune::at(&tree.knobs, plan_target(tree, 1));
     let kernel = Mxfp8GemvRelu2 {
         n,
         k,
