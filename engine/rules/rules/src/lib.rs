@@ -21,6 +21,7 @@ use tessera_rocm_linear as _;
 
 mod bf16_multi;
 mod gdn_ab;
+mod hadamard_scale;
 mod hc;
 mod kv_norm_scatter;
 mod near_bf16;
