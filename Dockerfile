@@ -169,6 +169,16 @@ FROM runtime-arch AS runtime
 
 COPY --from=builder /usr/local/bin/tesserax /usr/local/bin/tesserax
 
+# Minimal runtime tree for nextest archive remap.
+FROM ubuntu:24.04 AS hwtest-src
+WORKDIR /repo
+COPY . .
+RUN mkdir -p /out \
+    && cp --parents .cargo/config.toml .config/nextest.toml tools/scripts/test-runner.sh /out \
+    && chmod 755 /out/tools/scripts/test-runner.sh \
+    && find . -name Cargo.toml -exec cp --parents {} /out + \
+    && find engine/rules -path '*/tests/cases/*' -type f -exec cp --parents {} /out +
+
 # Prebuilt hardware test runner images. Built via --target hwtest-<backend>
 # with --build-context bin=<dir> and --build-context archive=<dir>.
 FROM runtime-base AS hwtest-cuda
@@ -188,7 +198,7 @@ RUN apt-get update \
 
 COPY --from=bin /tesserax /usr/local/bin/tesserax
 COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
-COPY . /src
+COPY --from=hwtest-src /out /src
 COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
 
 ENV TERN_TSP=0 \
@@ -214,7 +224,7 @@ RUN apt-get update \
 
 COPY --from=bin /tesserax /usr/local/bin/tesserax
 COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
-COPY . /src
+COPY --from=hwtest-src /out /src
 COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
 
 ENV TERN_TSP=0 \
@@ -247,7 +257,7 @@ RUN apt-get update \
 
 COPY --from=bin /tesserax /usr/local/bin/tesserax
 COPY --from=archive /tests.tar.zst /opt/tessera/tests.tar.zst
-COPY . /src
+COPY --from=hwtest-src /out /src
 COPY --chmod=755 tools/scripts/hwtest-run.sh /usr/local/bin/tessera-hwtest
 
 ENV TERN_TSP=0 \

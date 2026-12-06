@@ -651,6 +651,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
       VERSION: ${{ needs.release.outputs.version }}
       TAG: ${{ needs.release.outputs.tag }}
       COMMIT: ${{ needs.release.outputs.commit }}
@@ -674,22 +676,22 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.bin }}
-          path: bin
+          path: ${{ runner.temp }}/hwtest-bin
       - id: meta
         run: |
-          mkdir -p bin archive
-          if [ ! -f bin/tesserax ]; then
+          mkdir -p "$RUNNER_TEMP/hwtest-bin" "$RUNNER_TEMP/hwtest-archive"
+          if [ ! -f "$RUNNER_TEMP/hwtest-bin/tesserax" ]; then
             cargo build --locked --release -p tessera-cli --bin tesserax --features "${{ matrix.backend }}"
-            install -m 755 "$CARGO_TARGET_DIR/release/tesserax" bin/tesserax
+            install -m 755 "$CARGO_TARGET_DIR/release/tesserax" "$RUNNER_TEMP/hwtest-bin/tesserax"
           else
-            chmod 755 bin/tesserax
+            chmod 755 "$RUNNER_TEMP/hwtest-bin/tesserax"
           fi
-          cargo nextest archive --locked --workspace --features "${{ matrix.backend }}" --archive-file archive/tests.tar.zst
+          tools/scripts/hwtest-archive.sh "${{ matrix.backend }}" "$RUNNER_TEMP/hwtest-archive/tests.tar.zst"
           echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')-hwtest" >> "$GITHUB_OUTPUT"
           echo "short_sha=$(git rev-parse --short=12 "$COMMIT")" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
-      - if: env.PUBLISH == 'true'
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
+        continue-on-error: ${{ env.PUBLISH != 'true' }}
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -708,8 +710,12 @@ jobs:
           build-args: |
             TESSERA_COMMIT=${{ env.COMMIT }}
           build-contexts: |
-            bin=bin
-            archive=archive
+            bin=${{ runner.temp }}/hwtest-bin
+            archive=${{ runner.temp }}/hwtest-archive
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache-${{ matrix.backend }}-${{ matrix.arch }}
+          cache-to: >-
+            ${{ env.PUBLISH == 'true' &&
+            format('type=registry,ref={0}:buildcache-{1}-{2},mode=max,ignore-error=true', steps.meta.outputs.image, matrix.backend, matrix.arch) || '' }}
 
   hwtest-metal:
     # Publishes versioned macOS Metal prebuilt OCI bundle alongside releases.
@@ -722,6 +728,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
       VERSION: ${{ needs.release.outputs.version }}
       TAG: ${{ needs.release.outputs.tag }}
       COMMIT: ${{ needs.release.outputs.commit }}
@@ -744,19 +752,25 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: bin-darwin-arm64
-          path: bin
+          path: ${{ runner.temp }}/hwtest-bin
       - id: meta
         run: |
           set -euo pipefail
-          mkdir -p archive bundle/bin bundle/archive
-          cargo nextest archive --locked --workspace --archive-file archive/tests.tar.zst
-          git archive HEAD | tar -x -C bundle
-          install -m 755 bin/tesserax bundle/bin/tesserax
-          install -m 755 "$(command -v cargo-nextest)" bundle/bin/cargo-nextest
-          cp archive/tests.tar.zst bundle/archive/tests.tar.zst
-          printf '%s\n' "$COMMIT" > bundle/COMMIT
-          chmod 755 bundle/tools/scripts/hwtest-run.sh
-          tar -czf bundle.tar.gz -C bundle .
+          rm -rf "$RUNNER_TEMP/bundle" bundle.tar.gz
+          mkdir -p "$RUNNER_TEMP/bundle/bin" "$RUNNER_TEMP/bundle/archive" \
+            "$RUNNER_TEMP/bundle/.cargo" "$RUNNER_TEMP/bundle/.config" "$RUNNER_TEMP/bundle/tools/scripts"
+          tools/scripts/hwtest-archive.sh metal "$RUNNER_TEMP/hwtest-archive/tests.tar.zst"
+          cp .cargo/config.toml "$RUNNER_TEMP/bundle/.cargo/config.toml"
+          cp .config/nextest.toml "$RUNNER_TEMP/bundle/.config/nextest.toml"
+          install -m 755 tools/scripts/test-runner.sh "$RUNNER_TEMP/bundle/tools/scripts/test-runner.sh"
+          install -m 755 tools/scripts/hwtest-run.sh "$RUNNER_TEMP/bundle/tools/scripts/hwtest-run.sh"
+          git ls-files 'Cargo.toml' '*/Cargo.toml' 'engine/rules/*/tests/cases/*' -z \
+            | tar --null -T - -cf - | tar -xf - -C "$RUNNER_TEMP/bundle"
+          install -m 755 "$RUNNER_TEMP/hwtest-bin/tesserax" "$RUNNER_TEMP/bundle/bin/tesserax"
+          install -m 755 "$(command -v cargo-nextest)" "$RUNNER_TEMP/bundle/bin/cargo-nextest"
+          cp "$RUNNER_TEMP/hwtest-archive/tests.tar.zst" "$RUNNER_TEMP/bundle/archive/tests.tar.zst"
+          printf '%s\n' "$COMMIT" > "$RUNNER_TEMP/bundle/COMMIT"
+          tar -czf bundle.tar.gz -C "$RUNNER_TEMP/bundle" .
           ls -lh bundle.tar.gz
           echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')-hwtest" >> "$GITHUB_OUTPUT"
           echo "short_sha=$(git rev-parse --short=12 "$COMMIT")" >> "$GITHUB_OUTPUT"
