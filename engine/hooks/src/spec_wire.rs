@@ -5,6 +5,7 @@ use crate::lanes::{Lanes, decode_patches, encode_patches};
 use crate::sample::{Sampler, Target, accept, take_lp};
 use crate::spec_len::SpecStats;
 use crate::{Error, Event, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob};
+use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
 
 /// Wire tag identifying an SPMD speculative request header.
@@ -160,9 +161,9 @@ pub fn run_speculate<D, S>(
     drafter: &mut D,
     spec_req: SpecReq,
     emit: &mut dyn FnMut(Event) -> bool,
-    mut on_chunk: impl FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
+    on_chunk: impl FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
     init: impl FnOnce(&mut dyn Hooks, &mut D, usize, &[u32], u32, TapsBuf) -> Result<S, Error>,
-    mut draft: impl FnMut(
+    draft: impl FnMut(
         &mut dyn Hooks,
         &mut D,
         &mut S,
@@ -182,6 +183,54 @@ pub fn run_speculate<D, S>(
         &mut SpecStats,
     ) -> Result<(), Error>,
 ) -> Result<SpecStats, Error> {
+    run_speculate_timed(
+        target,
+        drafter,
+        spec_req,
+        emit,
+        (
+            on_chunk,
+            init,
+            draft,
+            |t: &mut dyn Hooks,
+             d: &mut D,
+             s: &mut S,
+             st: usize,
+             acc: (usize, usize),
+             c: usize,
+             post: &[u32],
+             taps: TapsBuf,
+             stats: &mut SpecStats,
+             _: f64| advance(t, d, s, st, acc, c, post, taps, stats),
+        ),
+    )
+}
+
+/// Shared SPMD speculative decode loop reporting verify duration.
+pub fn run_speculate_timed<D, S, C, I, F, A>(
+    target: &mut dyn Hooks,
+    drafter: &mut D,
+    spec_req: SpecReq,
+    emit: &mut dyn FnMut(Event) -> bool,
+    (mut on_chunk, init, mut draft, mut advance): (C, I, F, A),
+) -> Result<SpecStats, Error>
+where
+    C: FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
+    I: FnOnce(&mut dyn Hooks, &mut D, usize, &[u32], u32, TapsBuf) -> Result<S, Error>,
+    F: FnMut(&mut dyn Hooks, &mut D, &mut S, usize, u32, usize) -> Result<Option<Vec<u32>>, Error>,
+    A: FnMut(
+        &mut dyn Hooks,
+        &mut D,
+        &mut S,
+        usize,
+        (usize, usize),
+        usize,
+        &[u32],
+        TapsBuf,
+        &mut SpecStats,
+        f64,
+    ) -> Result<(), Error>,
+{
     let ranked = target.rank().is_some();
     let lead = target.rank().is_none_or(|r| r == 0);
     let mut request = spec_req.request;
@@ -334,6 +383,7 @@ pub fn run_speculate<D, S>(
                         &chunk,
                         taps,
                         &mut discard,
+                        0.0,
                     )?;
                 } else {
                     target.fill_local(&rows)?;
@@ -379,6 +429,7 @@ pub fn run_speculate<D, S>(
                 [anchor].into_iter().chain(block.iter().copied()),
             );
             let (pick_rows, pick_rules) = plan.pick_rows(0);
+            let verify_t0 = Instant::now();
             let (accepted, bonus, posterior, block_taps, mut step_lps) = if sampling {
                 let (mut logits, vocab, taps) =
                     target.logits_local(&verify, &pick_rows, need_taps, has_spec)?;
@@ -424,6 +475,7 @@ pub fn run_speculate<D, S>(
             if has_spec {
                 target.commit(accepted + 1)?;
             }
+            let verify_ms = verify_t0.elapsed().as_secs_f64() * 1e3;
             let spec_n = plan.spec_count();
             let spec_acc = plan.spec_accepted(accepted);
             if spec_n > 0 && lead && !st.stopped {
@@ -486,6 +538,7 @@ pub fn run_speculate<D, S>(
                     &posterior,
                     block_taps,
                     stat_ref,
+                    verify_ms,
                 )?;
             }
             start += 1 + accepted;

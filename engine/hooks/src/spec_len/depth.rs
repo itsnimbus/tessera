@@ -7,9 +7,30 @@ use std::collections::BTreeMap;
 /// Weight of a new round time in the running mean.
 const ALPHA: f64 = 0.1;
 /// Wire tag bit for verify-bucket timing observations.
-const VERIFY_TAG: u32 = 1 << 30;
+pub(super) const VERIFY_TAG: u32 = 1 << 30;
 /// Wire tag bit for draft-step timing observations.
-const DRAFT_TAG: u32 = 1 << 31;
+pub(super) const DRAFT_TAG: u32 = 1 << 31;
+/// Decoded wire tag from `RoundHost::take_timing`.
+pub(super) enum SplitTag {
+    /// Combined single-slot `(rows, draft_us)` verify+draft sample.
+    Both(u32),
+    /// Drafter-only timing sample.
+    Draft(u32),
+    /// Verify-only timing sample.
+    Verify(u32),
+    /// Untagged combined round timing sample.
+    Raw(u32),
+}
+
+/// Decodes a `VERIFY_TAG` / `DRAFT_TAG` packed wire key.
+pub(super) fn split_tag(key: u32) -> SplitTag {
+    match (key & VERIFY_TAG != 0, key & DRAFT_TAG != 0) {
+        (true, true) => SplitTag::Both(key & !(VERIFY_TAG | DRAFT_TAG)),
+        (false, true) => SplitTag::Draft(key & !DRAFT_TAG),
+        (true, false) => SplitTag::Verify(key & !VERIFY_TAG),
+        (false, false) => SplitTag::Raw(key),
+    }
+}
 /// Consecutive zero-draft rounds before one re-probe.
 const REPROBE_SKIPS: u16 = 24;
 /// Gain threshold before dropping an eligible slot to zero.
@@ -605,21 +626,22 @@ impl LoadDepth {
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
-        if (key & DRAFT_TAG) != 0 {
-            let raw = key & !DRAFT_TAG;
-            let at = ((raw >> 16) as usize, (raw & 0xFFFF) as usize);
-            Self::record(&mut self.d_ms, at, ms, self.rounds);
-            return;
+        match split_tag(key) {
+            SplitTag::Draft(raw) => {
+                let at = ((raw >> 16) as usize, (raw & 0xFFFF) as usize);
+                Self::record(&mut self.d_ms, at, ms, self.rounds);
+            }
+            SplitTag::Verify(raw) => {
+                let at = ((raw >> 16) as usize, (raw & 0xFFFF) as usize);
+                Self::record(&mut self.v_ms, at, ms, self.rounds);
+            }
+            SplitTag::Raw(raw) => {
+                let key = raw as usize;
+                let at = (key / (MAX_K + 1), key % (MAX_K + 1));
+                Self::record(&mut self.ms, at, ms, self.rounds);
+            }
+            SplitTag::Both(_) => {}
         }
-        if (key & VERIFY_TAG) != 0 {
-            let raw = key & !VERIFY_TAG;
-            let at = ((raw >> 16) as usize, (raw & 0xFFFF) as usize);
-            Self::record(&mut self.v_ms, at, ms, self.rounds);
-            return;
-        }
-        let key = key as usize;
-        let at = (key / (MAX_K + 1), key % (MAX_K + 1));
-        Self::record(&mut self.ms, at, ms, self.rounds);
     }
 }
 

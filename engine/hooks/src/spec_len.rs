@@ -12,6 +12,11 @@ mod depth;
 mod depth_test;
 mod length;
 
+use length::bucket_levels;
+pub use length::{
+    DFlashState, DFlashTiming, DraftAction, SkipCooldown, StepTiming, TapAccum, append_taps_slice,
+};
+
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
 tessera_engine_settings::declare_metric!(
     STEPS in SPEC = Counter "tessera:spec_verify_steps_total",
@@ -204,7 +209,10 @@ impl CostModel {
 
     /// Deterministic drafting latency for `drafted` proposed tokens.
     pub fn draft_ms(&self, drafted: usize) -> f64 {
-        let extra = drafted.saturating_sub(1) as f64;
+        if drafted == 0 {
+            return 0.0;
+        }
+        let extra = (drafted - 1) as f64;
         self.draft_round_ms + self.draft_each_ms * extra
     }
 }
@@ -217,6 +225,8 @@ pub struct SpecLen {
     max_k: usize,
     levels: Vec<usize>,
     pub cost: CostModel,
+    seed_cost: CostModel,
+    timing: StepTiming,
     pub seed: [f64; MAX_K + 1],
     pn: [f64; MAX_K + 1],
     pk: [f64; MAX_K + 1],
@@ -229,6 +239,8 @@ pub struct SpecLen {
     pub(super) conf_prior: bool,
     /// Allow adaptive `choose` to pick `k = 0` drafts.
     pub(super) allow_zero: bool,
+    /// True for single-pass block drafters, false for chained drafters.
+    block_draft: bool,
 }
 
 impl SpecLen {
@@ -243,6 +255,8 @@ impl SpecLen {
             max_k: cap,
             levels: LENGTHS[FIXED].levels(cap),
             cost: CostModel::default(),
+            seed_cost: CostModel::default(),
+            timing: StepTiming::default(),
             seed: DEFAULT_SEEDS,
             pn: [0.0; MAX_K + 1],
             pk: [0.0; MAX_K + 1],
@@ -253,6 +267,7 @@ impl SpecLen {
             prior: 4.0,
             conf_prior: false,
             allow_zero: false,
+            block_draft: false,
         }
     }
 
@@ -263,19 +278,65 @@ impl SpecLen {
         s.length = ADAPTIVE;
         s.levels = LENGTHS[ADAPTIVE].levels(cap);
         s.cost = cost;
+        s.seed_cost = cost;
         s
+    }
+
+    /// Builds fixed or adaptive policy for MTP or block drafters.
+    pub fn configured(cap: usize, cost: CostModel, adaptive: bool, mtp_seeds: bool) -> Self {
+        let spec = if adaptive {
+            Self::adaptive(cap, cost)
+        } else {
+            Self::fixed(cap).with_cost(cost)
+        };
+        if mtp_seeds {
+            spec.with_mtp_seeds()
+        } else {
+            spec.with_block_draft()
+        }
     }
 
     /// Sets MTP-tuned position acceptance priors.
     pub fn with_mtp_seeds(mut self) -> Self {
         self.seed = MTP_SEEDS;
+        self.block_draft = false;
         self
+    }
+
+    /// Marks this policy for a single-pass block drafter.
+    pub fn with_block_draft(mut self) -> Self {
+        self.block_draft = true;
+        self
+    }
+
+    /// Whether this policy targets a single-pass block drafter.
+    pub fn is_block_draft(&self) -> bool {
+        self.block_draft
     }
 
     /// Replaces the deterministic cost model.
     pub fn with_cost(mut self, cost: CostModel) -> Self {
         self.cost = cost;
+        self.seed_cost = cost;
+        self.timing = StepTiming::default();
         self
+    }
+
+    /// Replaces allowed draft lengths with warmed power-of-2 buckets.
+    pub fn with_pow2_levels(mut self) -> Self {
+        self.block_draft = true;
+        self.levels = bucket_levels(self.max_k);
+        self
+    }
+
+    /// Uses pow2 buckets for block drafters and `1..=max_k` otherwise.
+    pub fn with_fine_levels(self) -> Self {
+        if self.block_draft {
+            self.with_pow2_levels()
+        } else {
+            let levels: Vec<usize> = (1..=self.max_k).collect();
+            self.with_levels(&levels)
+        }
     }
 
     /// Replaces the allowed draft lengths up to `max_k`.
@@ -303,6 +364,99 @@ impl SpecLen {
     pub fn with_allow_zero(mut self) -> Self {
         self.allow_zero = true;
         self
+    }
+
+    /// Whether adaptive `choose` may select `k = 0` drafts.
+    pub fn allow_zero(&self) -> bool {
+        self.allow_zero
+    }
+
+    /// Runtime-measured split verify/draft latency tracker.
+    pub fn timing(&self) -> &StepTiming {
+        &self.timing
+    }
+
+    /// Monotonic effective verify latency for `rows` target rows.
+    pub fn verify_ms(&self, rows: usize) -> f64 {
+        if let Some(v) = self.timing.verify_ms(rows) {
+            return v;
+        }
+        let mut v = self.cost.verify_ms(rows);
+        let (lo, hi) = self.timing.verify_bounds(rows);
+        if let Some(l) = lo {
+            v = v.max(l);
+        }
+        if let Some(h) = hi {
+            v = v.min(h);
+        }
+        v
+    }
+
+    /// Effective drafting latency for `drafted` tokens.
+    pub fn draft_ms(&self, drafted: usize) -> f64 {
+        if drafted == 0 {
+            return 0.0;
+        }
+        if self.block_draft
+            && let Some(d) = self.timing.draft_ms()
+        {
+            return d;
+        }
+        self.cost.draft_ms(drafted)
+    }
+
+    /// Records a verify duration for `rows` and refits `cost`.
+    pub fn observe_verify(&mut self, rows: usize, ms: f64) -> bool {
+        if self.timing.observe_verify(rows, ms) {
+            self.cost = self.timing.fit_cost(self.seed_cost, self.block_draft);
+            return true;
+        }
+        false
+    }
+
+    /// Records a drafter duration and refits `cost`.
+    pub fn observe_draft(&mut self, ms: f64) -> bool {
+        if self.timing.observe_draft(ms) {
+            self.cost = self.timing.fit_cost(self.seed_cost, self.block_draft);
+            return true;
+        }
+        false
+    }
+
+    /// Merges timing measurements from `other` and refits `cost`.
+    pub fn absorb_timing(&mut self, other: &StepTiming) {
+        self.timing.absorb(other);
+        if self.timing.has_measurements() {
+            self.cost = self.timing.fit_cost(self.seed_cost, self.block_draft);
+        }
+    }
+
+    /// Applies shared timing state and refits `cost`.
+    pub fn sync_timing(&mut self, timing: &StepTiming) {
+        self.timing = *timing;
+        if self.timing.has_measurements() {
+            self.cost = self.timing.fit_cost(self.seed_cost, self.block_draft);
+        }
+    }
+
+    /// Minimum non-zero draft length used during cooldown probes.
+    pub fn probe_floor(&self, avail: usize) -> usize {
+        self.levels.first().copied().unwrap_or(1).min(avail)
+    }
+
+    /// Picks draft count `k`, forcing probe floor on probes.
+    pub fn choose_for(
+        &self,
+        action: DraftAction,
+        lp: Option<&[f32]>,
+        avail: usize,
+        drafted: usize,
+    ) -> usize {
+        let k = self.choose(lp, avail, drafted);
+        if action == DraftAction::Probe && k == 0 {
+            return self.probe_floor(avail);
+        }
+        k
     }
 
     /// Whether this policy adapts draft length online.
@@ -389,7 +543,7 @@ impl SpecLen {
             s *= self.cond(j, l);
             e += s;
         }
-        let ms = self.cost.verify_ms(k + 1) + self.cost.draft_ms(drafted.max(k));
+        let ms = self.verify_ms(k + 1) + self.draft_ms(drafted.max(k));
         (e, e / ms)
     }
 
@@ -457,6 +611,9 @@ impl SpecLen {
     #[doc(hidden)]
     pub fn encode(&self, w: &mut Writer) {
         let levels: Vec<u32> = self.levels.iter().map(|&k| k as u32).collect();
+        let flags = u32::from(self.conf_prior)
+            | (u32::from(self.allow_zero) << 1)
+            | (u32::from(self.block_draft) << 2);
         w.u32(self.length as u32)
             .u32(self.max_k as u32)
             .u32s(&levels)
@@ -464,11 +621,16 @@ impl SpecLen {
             .f64(self.cost.per_row_ms)
             .f64(self.cost.draft_round_ms)
             .f64(self.cost.draft_each_ms)
+            .f64(self.seed_cost.base_ms)
+            .f64(self.seed_cost.per_row_ms)
+            .f64(self.seed_cost.draft_round_ms)
+            .f64(self.seed_cost.draft_each_ms)
             .f64s(&self.seed)
             .f64(self.pos_decay)
             .f64(self.bucket_decay)
             .f64(self.prior)
-            .u32(u32::from(self.conf_prior) | (u32::from(self.allow_zero) << 1));
+            .u32(flags);
+        self.timing.encode(w);
     }
 
     /// Decodes static policy settings sent by rank 0.
@@ -484,21 +646,31 @@ impl SpecLen {
             draft_round_ms: r.f64()?,
             draft_each_ms: r.f64()?,
         };
+        let seed_cost = CostModel {
+            base_ms: r.f64()?,
+            per_row_ms: r.f64()?,
+            draft_round_ms: r.f64()?,
+            draft_each_ms: r.f64()?,
+        };
         let seed: [f64; MAX_K + 1] = r.f64s()?.try_into().ok()?;
         let pos_decay = r.f64()?;
         let bucket_decay = r.f64()?;
         let prior = r.f64()?;
         let flags = r.u32()?;
+        let timing = StepTiming::decode(r)?;
         let mut s = Self::fixed(max_k);
         s.length = length;
         s.levels = levels;
         s.cost = cost;
+        s.seed_cost = seed_cost;
+        s.timing = timing;
         s.seed = seed;
         s.pos_decay = pos_decay;
         s.bucket_decay = bucket_decay;
         s.prior = prior;
         s.conf_prior = (flags & 1) != 0;
         s.allow_zero = (flags & 2) != 0;
+        s.block_draft = (flags & 4) != 0;
         Some(s)
     }
 }

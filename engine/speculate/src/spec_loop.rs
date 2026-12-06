@@ -1,13 +1,16 @@
 //! Shared SPMD speculative entry macro and re-exports.
 
+use crate::spec_len::{DFlashState, DFlashTiming, DraftAction, SpecLen, TapAccum};
+use crate::speculate::{Drafter, SpecStats};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Instant;
 use tessera_engine_comm::{Error as CommError, Transport};
-use tessera_engine_hooks::Error;
 pub(crate) use tessera_engine_hooks::dfly::DflyCopy as D2dCopy;
 pub(crate) use tessera_engine_hooks::spec_wire::{
-    FNV_SEED, SpecReq, fnv_u32, follow_loop, run_speculate, span, start_req,
+    FNV_SEED, SpecReq, fnv_u32, follow_loop, run_speculate, run_speculate_timed, span, start_req,
 };
+use tessera_engine_hooks::{Error, Hooks, Request, TapsBuf, TapsIn};
 use tessera_graph::DType;
 use tessera_lower::Slot;
 use tessera_run::{AddNorm, Error as RunError, Run, SliceOp, Sum};
@@ -194,3 +197,166 @@ macro_rules! spec_entry {
     };
 }
 pub(crate) use spec_entry;
+
+/// Request context for DFlash skip-drafting and split timing.
+pub(crate) struct DFlashCtx {
+    block: usize,
+    tap_width: usize,
+    max_ctx: usize,
+    d_ctx: usize,
+    drop_before: usize,
+    timing: DFlashTiming,
+}
+
+impl DFlashCtx {
+    pub(crate) fn new(
+        target: &dyn Hooks,
+        drafter: &Drafter,
+        policy: &SpecLen,
+        request: &Request,
+    ) -> Self {
+        let win = drafter.sliding_window();
+        Self {
+            block: drafter.block(),
+            tap_width: drafter.tap_width(),
+            max_ctx: target.context(),
+            d_ctx: drafter.context(),
+            drop_before: win.map_or(0, |w| request.tokens.len().saturating_sub(w)),
+            timing: DFlashTiming::new(target.rank(), request.guide.is_some(), policy),
+        }
+    }
+
+    pub(crate) fn on_chunk(
+        &self,
+        drafter: &mut Drafter,
+        pos: usize,
+        prompt: &[u32],
+        len: usize,
+        taps: TapsBuf,
+    ) -> Result<(), Error> {
+        let end = pos + len;
+        if end > self.drop_before && (prompt.len() - self.drop_before) + self.block <= self.d_ctx {
+            let skip = self.drop_before.saturating_sub(pos);
+            let (d_end, d_pos) = (end - self.drop_before, pos + skip - self.drop_before);
+            let (in_t, w) = (taps.as_in_from(skip, self.tap_width), drafter.draft_wants());
+            drafter.run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn init(&self, pos: usize, taps: TapsBuf, spec: SpecLen) -> DFlashState {
+        let skip = self.drop_before.saturating_sub(pos);
+        DFlashState::new(pos + skip - self.drop_before, skip, taps, spec)
+    }
+
+    pub(crate) fn draft(
+        &self,
+        target: &dyn Hooks,
+        drafter: &mut Drafter,
+        st: &mut DFlashState,
+        start: usize,
+        anchor: u32,
+        remaining: usize,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let d_start = start - self.drop_before;
+        let fits = start + self.block <= self.max_ctx && d_start + self.block <= self.d_ctx;
+        if remaining == 0 {
+            if d_start > st.taps.ctx_pos() && fits {
+                let _ = flush_dflash_taps(target, drafter, &mut st.taps, anchor, d_start)?;
+            } else if !fits {
+                st.taps.clear();
+            }
+            st.last_lp = None;
+            st.last_action = DraftAction::Skip;
+            return Ok(None);
+        }
+        let avail = drafter
+            .draft_k()
+            .min(remaining.saturating_sub(1))
+            .min(self.max_ctx.saturating_sub(start + 1));
+        if remaining == 1 || !fits || avail == 0 {
+            st.last_lp = None;
+            st.last_action = DraftAction::Skip;
+            st.taps.clear();
+            return Ok(None);
+        }
+        let action = st.cooldown.decide(&st.spec, avail);
+        st.last_action = action;
+        if action == DraftAction::Skip {
+            st.taps.materialize(target.runner(), self.tap_width)?;
+            st.last_lp = None;
+            return Ok(None);
+        }
+        let draft_t0 = Instant::now();
+        let (out, flushed) = flush_dflash_taps(target, drafter, &mut st.taps, anchor, d_start)?;
+        let (drafts, lp) = drafter.read_draft(&out)?;
+        if flushed <= self.block {
+            let draft_ms = draft_t0.elapsed().as_secs_f64() * 1e3;
+            self.timing.observe_draft(&mut st.spec, draft_ms);
+        }
+        Ok(st.pick_draft(drafts, lp, avail))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance(
+        &self,
+        target: &dyn Hooks,
+        drafter: &Drafter,
+        st: &mut DFlashState,
+        start: usize,
+        spec_acc: (usize, usize),
+        commit: usize,
+        block_taps: TapsBuf,
+        stats: &mut SpecStats,
+        verify_ms: f64,
+    ) -> Result<(), Error> {
+        let next_start = start + commit;
+        let next_avail = drafter
+            .draft_k()
+            .min(self.max_ctx.saturating_sub(next_start + 1));
+        let next_d = next_start.saturating_sub(self.drop_before);
+        let fits = next_start + self.block <= self.max_ctx && next_d + self.block <= self.d_ctx;
+        st.advance(
+            target.runner(),
+            &self.timing,
+            self.tap_width,
+            spec_acc,
+            commit,
+            verify_ms,
+            next_avail,
+            fits,
+            block_taps,
+            stats,
+        )
+    }
+
+    pub(crate) fn finish(&self, policy: &mut SpecLen) {
+        self.timing.finish(policy);
+    }
+}
+
+fn flush_dflash_taps(
+    target: &dyn Hooks,
+    drafter: &mut Drafter,
+    taps: &mut TapAccum,
+    anchor: u32,
+    d_start: usize,
+) -> Result<(Vec<Slot>, usize), Error> {
+    let (w, tap_width, ctx_pos) = (drafter.draft_wants(), drafter.tap_width(), taps.ctx_pos());
+    let n_new = d_start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
+    if taps.is_live_only() {
+        let (live, skip) = taps.take_live().expect("live taps");
+        let in_t = live.as_in_from(skip, tap_width);
+        let out = drafter.run_taps(0, anchor, d_start, ctx_pos, in_t, w)?;
+        taps.finish_flush(d_start);
+        return Ok((out, n_new));
+    }
+    taps.materialize(target.runner(), tap_width)?;
+    let buf = taps.pending();
+    if buf.len() != n_new * tap_width {
+        return Err(Error::Rows);
+    }
+    let out = drafter.run_taps(0, anchor, d_start, ctx_pos, TapsIn::Host(buf), w)?;
+    taps.finish_flush(d_start);
+    Ok((out, n_new))
+}

@@ -64,16 +64,8 @@ pub(super) fn spec_len(
     auto_adaptive: bool,
 ) -> SpecLen {
     let cap = load.count("--spec-len", limit).min(limit);
-    let spec = if load.on("--spec-adaptive") || auto_adaptive {
-        SpecLen::adaptive(cap, cost)
-    } else {
-        SpecLen::fixed(cap).with_cost(cost)
-    };
-    if mtp_seeds {
-        spec.with_mtp_seeds()
-    } else {
-        spec
-    }
+    let adaptive = load.on("--spec-adaptive") || auto_adaptive;
+    SpecLen::configured(cap, cost, adaptive, mtp_seeds)
 }
 
 /// Opens a ranked target engine and loads its sharded weights.
@@ -513,13 +505,12 @@ fn serve_batch(
     Ok(())
 }
 
-/// Enables per-length levels, confidence priors, and zero-draft fallback.
+/// Enables adaptive levels, confidence priors, and zero-draft fallback.
 pub(super) fn fine_conf(sl: SpecLen) -> SpecLen {
     if !sl.is_adaptive() {
         return sl;
     }
-    let levels: Vec<usize> = (1..=sl.max_k()).collect();
-    sl.with_levels(&levels).with_conf_prior().with_allow_zero()
+    sl.with_fine_levels().with_conf_prior().with_allow_zero()
 }
 
 /// Resolves `--draft`, mapping `"auto"` to the model directory.

@@ -1,4 +1,8 @@
-use super::{CostModel, LoadDepth, ProbeHold, SpecLen, batch_should_chain, prune_batch_depths};
+use super::{
+    CostModel, DraftAction, LoadDepth, ProbeHold, SkipCooldown, SpecLen, StepTiming,
+    batch_should_chain, prune_batch_depths,
+};
+use tessera_engine_comm::{Reader, Writer};
 
 const SLOTS8: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -187,4 +191,117 @@ fn hetero_zero_probe() {
         split(&mut load, 32, 32 + drafted, vms, &got, Some(5.0));
     }
     assert!(zeros_after_50 > 0, "stale zero-draft bucket must refresh");
+}
+
+fn calibrate_profile(spec: &mut SpecLen, buckets: &[(usize, f64)], draft_ms: f64) {
+    for &(rows, ms) in buckets {
+        spec.observe_verify(rows, ms * 5.0);
+        spec.observe_verify(rows, ms);
+        assert!(spec.observe_verify(rows, ms));
+    }
+    spec.observe_draft(draft_ms * 6.0);
+    spec.observe_draft(draft_ms);
+    assert!(spec.observe_draft(draft_ms));
+}
+
+#[test]
+fn calibrated_timing_cooldown() {
+    for c in [
+        CostModel::dflash(),
+        CostModel::dual_dflash(),
+        CostModel::mtp(),
+        CostModel::mtp_metal(),
+    ] {
+        assert_eq!(c.draft_ms(0), 0.0);
+        assert_eq!(c.draft_ms(1), c.draft_round_ms);
+    }
+    assert_eq!(
+        SpecLen::adaptive(10, CostModel::dflash()).levels(),
+        &[1, 2, 3, 5, 7, 10]
+    );
+    assert_eq!(
+        SpecLen::adaptive(15, CostModel::dflash())
+            .with_block_draft()
+            .with_fine_levels()
+            .levels(),
+        &[1, 3, 7, 15]
+    );
+    assert_eq!(
+        SpecLen::adaptive(4, CostModel::mtp())
+            .with_mtp_seeds()
+            .with_fine_levels()
+            .levels(),
+        &[1, 2, 3, 4]
+    );
+    let mut t = StepTiming::default();
+    assert!(!t.observe_verify(0, 5.0) && !t.observe_verify(1, f64::NAN));
+    assert!(!t.observe_verify(1, 250.0) && !t.observe_verify(1, 4.5));
+    assert!(t.observe_verify(1, 4.5));
+    assert!(!t.observe_verify(1, 90.0) && !t.observe_verify(1, 0.5));
+    assert!((t.verify_ms(1).unwrap() - 4.5).abs() < 1e-6);
+    assert!(!t.observe_verify(1, 30.0) && !t.observe_verify(1, 30.0));
+    assert!(t.observe_verify(1, 30.0));
+    assert!((t.verify_ms(1).unwrap() - 30.0).abs() < 1e-6);
+
+    // Enforces monotonic verify latency across noisy buckets.
+    let mut mono = SpecLen::adaptive(15, CostModel::dflash()).with_pow2_levels();
+    calibrate_profile(&mut mono, &[(1, 4.5), (4, 7.0), (8, 6.2)], 1.8);
+    assert!(mono.verify_ms(8) >= mono.verify_ms(4));
+    assert!(mono.verify_ms(6) >= mono.verify_ms(4) && mono.verify_ms(6) <= mono.verify_ms(8));
+
+    // Packs steady verify+draft together and skips EKF on skipped steps.
+    let mut wire_t = StepTiming::default();
+    let (skip_tag, skip_ms) = StepTiming::pack_single(false, 1, 0, 16, 4.5, 0.0);
+    assert_eq!(wire_t.apply_tagged(skip_tag, skip_ms).1, None);
+    let (both_tag, both_ms) = StepTiming::pack_single(true, 4, 2, 16, 6.4, 1.85);
+    let (_, step) = wire_t.apply_tagged(both_tag, both_ms);
+    let (r, total) = step.expect("steady round feeds EKF");
+    assert_eq!(r, 4);
+    assert!((total - 8.25).abs() < 2e-3);
+
+    // Fast-GPU profile skips low acceptance and drafts high acceptance.
+    let fast_buckets = [(1, 4.5), (2, 5.3), (4, 6.4), (8, 7.3), (16, 9.6)];
+    let mut prose = SpecLen::adaptive(15, CostModel::dual_dflash())
+        .with_pow2_levels()
+        .with_allow_zero();
+    calibrate_profile(&mut prose, &fast_buckets, 1.85);
+    assert!((prose.cost.base_ms - 4.5).abs() < 1e-3);
+    for _ in 0..10 {
+        prose.observe(7, 0, None);
+    }
+    assert_eq!(prose.choose(None, 15, 0), 0);
+
+    // Wire round-trip preserves timing, seed_cost, and flags.
+    let mut w = Writer::default();
+    prose.encode(&mut w);
+    let mut rdr = Reader(&w.0);
+    let mut decoded = SpecLen::decode(&mut rdr).expect("decode calibrated spec");
+    assert!(decoded.is_block_draft() && decoded.allow_zero());
+    assert_eq!(decoded.cost, prose.cost);
+    assert!((decoded.verify_ms(16) - prose.verify_ms(16)).abs() < 1e-6);
+    assert!((decoded.draft_ms(15) - prose.draft_ms(15)).abs() < 1e-6);
+    for _ in 0..10 {
+        decoded.observe(7, 0, None);
+    }
+    assert_eq!(decoded.choose(None, 15, 0), 0);
+
+    // Synthetic slow-GPU profile still picks max bucket on high acceptance.
+    let mut code = prose.fresh();
+    for _ in 0..12 {
+        code.observe(15, 15, None);
+    }
+    assert_eq!(code.choose(None, 15, 0), 15);
+    assert_eq!(prose.choose_for(DraftAction::Probe, None, 15, 0), 1);
+
+    let mut cd = SkipCooldown::default();
+    for _ in 0..4 {
+        assert_eq!(cd.decide(&prose, 15), DraftAction::Skip);
+    }
+    assert_eq!(cd.decide(&prose, 15), DraftAction::Probe);
+    cd.on_step_result(&prose, 15, DraftAction::Probe, 1, 0);
+    assert_eq!(cd.decide(&prose, 15), DraftAction::Skip);
+    cd.on_step_result(&prose, 15, DraftAction::Probe, 1, 1);
+    assert_eq!(cd.decide(&prose, 15), DraftAction::Probe);
+    cd.on_step_result(&code, 15, DraftAction::Probe, 7, 7);
+    assert_eq!(cd.decide(&code, 15), DraftAction::Run);
 }

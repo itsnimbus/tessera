@@ -3,7 +3,9 @@
 pub use crate::spec_len::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
 pub(crate) use crate::spec_loop::SharedSum;
-use crate::spec_loop::{D2dCopy, SharedTransport, SpecReq, fill_d2d, run_speculate, spec_entry};
+use crate::spec_loop::{
+    D2dCopy, SharedTransport, SpecReq, fill_d2d, run_speculate_timed, spec_entry,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
@@ -874,82 +876,47 @@ spec_entry!(
     Speculate<'a>,
     SpecLen,
     spec_len => with_spec_len,
-    |s, target, req, spec, emit| run_dflash_req(target, s.drafter, req, spec, emit)
+    |s, target, req, spec, emit| {
+        run_dflash_req(target, s.drafter, &mut s.spec_len, req, spec, emit)
+    }
 );
 
 fn run_dflash_req(
     target: &mut dyn Hooks,
     drafter: &mut Drafter,
+    policy: &mut SpecLen,
     req: SpecReq,
     spec: SpecLen,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
-    let (block, tap_width) = (drafter.block(), drafter.tap_width());
-    let (max_ctx, d_ctx) = (target.context(), drafter.context());
-    let win = drafter.sliding_window();
-    let drop_before = win.map_or(0, |w| req.request.tokens.len().saturating_sub(w));
-    run_speculate(
+    let ctx = crate::spec_loop::DFlashCtx::new(target, drafter, policy, &req.request);
+    let stats = run_speculate_timed(
         target,
         drafter,
         req,
         emit,
-        |_, drafter, pos, prompt, len, taps| {
-            let end = pos + len;
-            if end > drop_before && (prompt.len() - drop_before) + block <= d_ctx {
-                let skip = drop_before.saturating_sub(pos);
-                let (d_end, d_pos) = (end - drop_before, pos + skip - drop_before);
-                let (in_t, w) = (taps.as_in_from(skip, tap_width), drafter.draft_wants());
-                drafter.run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
-            }
-            Ok(())
-        },
-        |_, _, pos, _, _, taps| {
-            let skip = drop_before.saturating_sub(pos);
-            Ok((pos + skip - drop_before, skip, taps, spec, None::<Vec<f32>>))
-        },
-        |_, drafter, (ctx_pos, skip, pending, spec, last_lp), start, anchor, remaining| {
-            let d_start = start - drop_before;
-            if remaining == 0 {
-                if d_start > *ctx_pos && start + block <= max_ctx && d_start + block <= d_ctx {
-                    let (in_t, w) = (pending.as_in_from(*skip, tap_width), drafter.draft_wants());
-                    drafter.run_taps(0, anchor, d_start, *ctx_pos, in_t, w)?;
-                }
-                *last_lp = None;
-                return Ok(None);
-            }
-            if remaining == 1 || start + block > max_ctx || d_start + block > d_ctx {
-                return Ok(None);
-            }
-            let (in_t, w) = (pending.as_in_from(*skip, tap_width), drafter.draft_wants());
-            let out = drafter.run_taps(0, anchor, d_start, *ctx_pos, in_t, w)?;
-            let (mut drafts, lp) = drafter.read_draft(&out)?;
-            let avail = drafts.len().min(remaining - 1).min(max_ctx - start - 1);
-            if avail == 0 {
-                return Ok(None);
-            }
-            let k = spec.choose(lp.as_deref(), avail, drafts.len());
-            *last_lp = lp;
-            drafts.truncate(k);
-            Ok(Some(drafts))
-        },
-        |_,
-         _,
-         (ctx_pos, skip, pending, spec, last_lp),
-         start,
-         (spec_n, spec_acc),
-         commit,
-         _,
-         mut block_taps,
-         stats| {
-            if spec_n > 0 {
-                spec.observe(spec_n, spec_acc, last_lp.as_deref());
-                stats.dflash_steps += 1;
-            }
-            *ctx_pos = start - drop_before;
-            *skip = 0;
-            block_taps.keep_rows(commit, tap_width);
-            *pending = block_taps;
-            Ok(())
-        },
-    )
+        (
+            |_: &mut dyn Hooks, dr: &mut Drafter, pos, prompt: &[u32], len, taps| {
+                ctx.on_chunk(dr, pos, prompt, len, taps)
+            },
+            |_: &mut dyn Hooks, _: &mut Drafter, pos, _: &[u32], _, taps| {
+                Ok(ctx.init(pos, taps, spec))
+            },
+            |t: &mut dyn Hooks, dr: &mut Drafter, st: &mut _, start, anchor, rem| {
+                ctx.draft(t, dr, st, start, anchor, rem)
+            },
+            |t: &mut dyn Hooks,
+             dr: &mut Drafter,
+             st: &mut _,
+             start,
+             acc,
+             commit,
+             _: &[u32],
+             taps,
+             stats: &mut _,
+             v_ms| { ctx.advance(t, dr, st, start, acc, commit, taps, stats, v_ms) },
+        ),
+    )?;
+    ctx.finish(policy);
+    Ok(stats)
 }
