@@ -11,6 +11,7 @@ use tessera_testkit::{Noise, Placed, fill_port, max_abs_diff, weights_with, x_pa
 
 /// Lowers on the case's mock. Returns the rules that won.
 pub fn pick(case: &Case, g: &Graph) -> Result<Vec<&'static str>, String> {
+    bars_bite(case, g)?;
     let lowered = lower(g, 0, &case.dims()?, &case.mock()?);
     match (&case.want, lowered) {
         (Want::Fails, Err(_)) => Ok(Vec::new()),
@@ -18,6 +19,24 @@ pub fn pick(case: &Case, g: &Graph) -> Result<Vec<&'static str>, String> {
         (_, Err(e)) => Err(format!("lower: {e}")),
         (want, Ok(plan)) => holds(want, &plan),
     }
+}
+
+/// The unbarred plan must hold each barred kernel.
+fn bars_bite(case: &Case, g: &Graph) -> Result<(), String> {
+    if case.bar.is_empty() {
+        return Ok(());
+    }
+    let free = lower(g, 0, &case.dims()?, &case.mock_unbarred()?);
+    let free = free.map_err(|e| format!("lower without bars: {e}"))?;
+    for kernel in &case.bar {
+        if !free.steps.iter().any(|s| s.kernel.name() == kernel) {
+            return Err(format!(
+                "bar names {kernel}, but the plan without bars lacks it, {}",
+                listing(&free)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks `want` on `plan`. Returns the rules that won.

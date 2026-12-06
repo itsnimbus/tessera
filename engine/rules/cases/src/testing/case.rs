@@ -495,6 +495,15 @@ impl Case {
 
     /// Adds pins, compute, knobs, favor and bars to `base`.
     pub fn tune(&self, base: Device) -> Result<Device, String> {
+        let mut dev = self.unbarred(base)?;
+        for kernel in &self.bar {
+            dev = dev.without(kernel.as_str());
+        }
+        Ok(dev)
+    }
+
+    /// `tune` without the bars.
+    fn unbarred(&self, base: Device) -> Result<Device, String> {
         let mut dev = base.pinned(self.pins.pins()?).with_compute(self.compute);
         dev.kept = kept::named(&self.layout).ok_or(format!("no layout {}", self.layout))?;
         for knob in &self.knobs {
@@ -508,19 +517,25 @@ impl Case {
             }
             dev = dev.favoring(rule.as_str());
         }
-        for kernel in &self.bar {
-            dev = dev.without(kernel.as_str());
-        }
         Ok(dev)
+    }
+
+    /// The pick check's platform, before the case's settings.
+    fn base(&self) -> Result<Device, String> {
+        Ok(match &self.platform {
+            Target::Host => Device::guess(&host()),
+            Target::Mock(m) => Device::default().on(m.platform()?),
+        })
     }
 
     /// The device the pick check lowers for.
     pub fn mock(&self) -> Result<Device, String> {
-        let base = match &self.platform {
-            Target::Host => Device::guess(&host()),
-            Target::Mock(m) => Device::default().on(m.platform()?),
-        };
-        self.tune(base)
+        self.tune(self.base()?)
+    }
+
+    /// The pick check's device without the bars.
+    pub fn mock_unbarred(&self) -> Result<Device, String> {
+        self.unbarred(self.base()?)
     }
 }
 
