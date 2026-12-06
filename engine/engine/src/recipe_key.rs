@@ -29,6 +29,7 @@ pub(crate) fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         activations,
         act_mode,
         kept: kept_form,
+        kept_mode,
         outputs,
         sites,
         named,
@@ -50,6 +51,10 @@ pub(crate) fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         ActMode::Native => 1,
     });
     push_str(&mut out, kept_form.name());
+    out.push(match kept_mode {
+        ActMode::Default | ActMode::Pinned => 0,
+        ActMode::Native => 1,
+    });
     push_str(&mut out, outputs.name());
     push_sites(&mut out, sites);
     out.push(named.len() as u32);

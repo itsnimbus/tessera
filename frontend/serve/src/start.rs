@@ -237,11 +237,15 @@ impl Options {
                 self.max_batch_rows = Some(n);
             }
             "--kv-dtype" => {
-                let form = tessera_engine::form::named(&value)?;
-                if !tessera_engine::form::kept_writable(form) {
-                    return None;
+                if value == "native" {
+                    self.kv_dtype = Some("native".into());
+                } else {
+                    let form = tessera_engine::form::named(&value)?;
+                    if !tessera_engine::form::kept_writable(form) {
+                        return None;
+                    }
+                    self.kv_dtype = Some(form.name().into());
                 }
-                self.kv_dtype = Some(form.name().into());
             }
             "--head-dtype" => {
                 let form = tessera_engine::form::named(&value)?;

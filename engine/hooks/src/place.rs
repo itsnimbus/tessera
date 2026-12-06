@@ -184,7 +184,35 @@ fn native_candidates(device: &Device) -> (Device, Option<Device>) {
     (f32_dev, Some(bf16_dev))
 }
 
-/// Resolves native activations by costing hardware-supported forms.
+/// Picks the cheaper device between `base` and `cand` across `probes`.
+fn prefer_cheaper(
+    base: Device,
+    cand: Device,
+    g: &Graph,
+    entry: usize,
+    probes: &[&[(DimName, u64)]],
+) -> Result<Device, Error> {
+    let mut ratio = 1.0f64;
+    let mut compared = false;
+    for sizes in probes {
+        let base_plan = lower(g, entry, sizes, &base)?;
+        let Ok(cand_plan) = lower(g, entry, sizes, &cand) else {
+            return Ok(base);
+        };
+        let base_s = base.cost(&base_plan).seconds;
+        let cand_s = cand.cost(&cand_plan).seconds;
+        if base_s > 0.0 {
+            ratio *= cand_s / base_s;
+            compared = true;
+        }
+    }
+    match compared && ratio < 1.0 {
+        true => Ok(cand),
+        false => Ok(base),
+    }
+}
+
+/// Resolves native KV cache and activations by costing hardware forms.
 pub fn resolve_activations(
     device: &Device,
     g: &Graph,
@@ -194,49 +222,43 @@ pub fn resolve_activations(
     resolve_for(device, g, entry, &[sizes])
 }
 
-/// Resolves native activations across several probe launch shapes.
-pub fn resolve_for(
+/// Resolves native KV cache and activations across probe launch shapes.
+fn resolve_for(
     device: &Device,
     g: &Graph,
     entry: usize,
     probes: &[&[(DimName, u64)]],
 ) -> Result<Device, Error> {
-    if !device.pins.is_native() {
+    if !device.pins.needs_resolve() {
         return Ok(device.clone());
     }
-    let (f32_dev, Some(bf16_dev)) = native_candidates(device) else {
-        return Ok(device
-            .clone()
-            .pinned(device.pins.clone().activations(F32_FORM)));
-    };
-    let mut ratio = 1.0f64;
-    let mut compared = false;
-    for sizes in probes {
-        let f32_plan = lower(g, entry, sizes, &f32_dev)?;
-        let Ok(bf16_plan) = lower(g, entry, sizes, &bf16_dev) else {
-            return Ok(f32_dev);
+    let mut cur = device.clone();
+    if cur.pins.is_native_kept() {
+        let f32_kv = cur.clone().pinned(cur.pins.clone().kept(F32_FORM));
+        cur = if g.kept.is_empty() || !cur.platform.native_bf16() {
+            f32_kv
+        } else {
+            let bf16_kv = cur.clone().pinned(cur.pins.clone().kept(BF16_FORM));
+            prefer_cheaper(f32_kv, bf16_kv, g, entry, probes)?
         };
-        let f32_s = f32_dev.cost(&f32_plan).seconds;
-        let bf16_s = bf16_dev.cost(&bf16_plan).seconds;
-        if f32_s > 0.0 {
-            ratio *= bf16_s / f32_s;
-            compared = true;
-        }
     }
-    match compared && ratio < 1.0 {
-        true => Ok(bf16_dev),
-        false => Ok(f32_dev),
+    if cur.pins.is_native() {
+        cur = match native_candidates(&cur) {
+            (f32_dev, Some(bf16_dev)) => prefer_cheaper(f32_dev, bf16_dev, g, entry, probes)?,
+            (f32_dev, None) => f32_dev,
+        };
     }
+    Ok(cur)
 }
 
-/// Resolves native activations across decode and tiled prefill shapes.
+/// Resolves native KV and activations across decode and prefill shapes.
 pub fn resolve_engine(
     device: &Device,
     g: &Graph,
     entry: usize,
     decode: &[(DimName, u64)],
 ) -> Result<Device, Error> {
-    if !device.pins.is_native() {
+    if !device.pins.needs_resolve() {
         return Ok(device.clone());
     }
     let dim_max = |name| {

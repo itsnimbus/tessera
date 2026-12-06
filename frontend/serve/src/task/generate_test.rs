@@ -17,15 +17,11 @@ use tessera_testkit::{Noise, weights};
 #[test]
 fn flags_pick_entries() {
     let mut o = Options::default();
-    assert!(o.switch("--guided"));
-    assert!(!o.explain_lowering);
-    assert!(o.switch("--explain-lowering"));
-    assert!(o.explain_lowering);
-    assert!(flags().contains("--explain-lowering"));
-    assert!(o.switch("--require-fast-path"));
-    assert!(o.require_fast_path);
-    assert!(flags().contains("--kv-dtype"));
-    assert!(o.flag("--image-size", "big".into()).is_none());
+    assert!(o.switch("--guided") && !o.explain_lowering && o.switch("--explain-lowering"));
+    assert!(o.explain_lowering && o.switch("--require-fast-path") && o.require_fast_path);
+    let fl = flags();
+    assert!(fl.contains("--explain-lowering") && fl.contains("--kv-dtype"));
+    assert!(fl.contains("--head-dtype") && o.flag("--image-size", "big".into()).is_none());
     assert!(o.flag("--max-batch-rows", "0".into()).is_none());
     o.flag("--max-batch-rows", "64".into()).unwrap();
     assert_eq!(o.max_batch_rows, Some(64));
@@ -43,70 +39,60 @@ fn flags_pick_entries() {
     assert_eq!(kept(&o, Pins::default()), "fp8");
     o.dtypes.clear();
     o.flag("--kv-dtype", "fp8".into()).unwrap();
-    assert_eq!(kept(&o, bf16), "bf16");
-    assert_eq!(kept(&o, Pins::default()), "fp8");
-    assert!(flags().contains("--head-dtype"));
+    assert_eq!((kept(&o, bf16), kept(&o, Pins::default())), ("bf16", "fp8"));
     assert!(o.flag("--head-dtype", "bogus".into()).is_none());
     assert!(o.flag("--head-dtype", "int4".into()).is_none());
     o.flag("--head-dtype", "int4_g32".into()).unwrap();
     assert_eq!(o.head_dtype.as_deref(), Some("int4_g32"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);
-    o.lower = Some(Recipe {
-        pins: Pins::all(F32_FORM).kept(BF16_FORM),
-        ..Default::default()
-    });
-    let merged = lowering(&o, Some(base.clone()));
-    assert_eq!(merged.pins.weights.name(), "bf16");
-    assert_eq!(merged.pins.named.len(), 1);
-    assert_eq!(merged.pins.kept.name(), "fp8");
+    let pinned = |pins| {
+        Some(Recipe {
+            pins,
+            ..Recipe::default()
+        })
+    };
+    o.lower = pinned(Pins::all(F32_FORM).kept(BF16_FORM));
+    let m = lowering(&o, Some(base.clone()));
+    assert_eq!((m.pins.weights.name(), m.pins.named.len()), ("bf16", 1));
+    assert_eq!(m.pins.kept.name(), "fp8");
     o.kv_dtype = None;
-    let from_recipe = lowering(&o, Some(base.clone()));
-    assert_eq!(from_recipe.pins.kept.name(), "bf16");
-    assert_eq!(from_recipe.pins.named.len(), 1);
-    assert!(from_recipe.pins.is_native());
-    o.lower = Some(Recipe::default());
-    o.lower_kept = Some(F32_FORM);
-    let pinned = lowering(&o, Some(Pins::all(BF16_FORM).kept(BF16_FORM)));
-    assert_eq!(pinned.pins.kept.name(), "f32");
-    o.lower_kept = None;
-    o.lower = Some(Recipe {
-        pins: Pins::all(F32_FORM).activations(F32_FORM),
-        ..Default::default()
-    });
-    let explicit_f32 = lowering(&o, Some(base));
-    assert!(!explicit_f32.pins.is_native());
-    assert_eq!(explicit_f32.pins.activations.name(), "f32");
+    let r = lowering(&o, Some(base.clone()));
+    assert!(r.pins.kept.name() == "bf16" && r.pins.named.len() == 1 && r.pins.is_native());
+    (o.lower, o.lower_kept) = (Some(Recipe::default()), Some(F32_FORM));
+    let p = lowering(&o, Some(Pins::all(BF16_FORM).kept(BF16_FORM)));
+    assert_eq!(p.pins.kept.name(), "f32");
+    (o.lower_kept, o.lower) = (None, pinned(Pins::all(F32_FORM).activations(F32_FORM)));
+    let f = lowering(&o, Some(base));
+    assert!(!f.pins.is_native() && f.pins.activations.name() == "f32");
     assert!(o.flag("--task", "paint".into()).is_none());
     assert!(matches!(pick(&o).map(|e| &e.pick), Ok(Pick::Plain)));
     o.flag("--draft", "d".into()).unwrap();
     assert!(matches!(pick(&o).map(|e| &e.pick), Ok(Pick::Given(_))));
     assert!(o.flag("--mtp", "0".into()).is_none());
     o.flag("--mtp", "2".into()).unwrap();
-    let both = pick(&o).map(|e| e.pick);
-    assert!(matches!(both, Ok(Pick::Given(flags)) if flags.len() == 2));
+    assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f.len() == 2));
     o.flag("--task", "image".into()).unwrap();
     assert!(pick(&o).is_err());
-    assert!(!super::draft::auto_batch_adaptive(1, false, Some((128, 8))));
-    assert!(!super::draft::auto_batch_adaptive(4, false, None));
-    assert!(!super::draft::auto_batch_adaptive(4, false, Some((8, 8))));
-    assert!(!super::draft::auto_batch_adaptive(4, true, Some((128, 8))));
-    assert!(super::draft::auto_batch_adaptive(4, false, Some((128, 8))));
-    let model = std::path::Path::new("/models/qwen");
-    assert_eq!(super::draft::draft_path(Some("auto"), model), model);
-    assert_eq!(
-        super::draft::draft_path(Some("/d/pack"), model),
-        std::path::Path::new("/d/pack")
+    for (s, m, c, want) in [
+        (1, false, Some((128, 8)), false),
+        (4, false, None, false),
+        (4, false, Some((8, 8)), false),
+        (4, true, Some((128, 8)), false),
+        (4, false, Some((128, 8)), true),
+    ] {
+        assert_eq!(super::draft::auto_batch_adaptive(s, m, c), want);
+    }
+    let (model, d) = (
+        std::path::Path::new("/models/qwen"),
+        std::path::Path::new("/d"),
     );
-}
-
-#[test]
-fn kv_cache_tokens_pages() {
-    let mut opts = Options::default();
-    assert!(opts.flag("--kv-cache-tokens", "0".into()).is_none());
-    assert!(opts.flag("--kv-cache-tokens", "1024".into()).is_some());
-    let recipe = lowering(&opts, None);
-    assert_eq!(recipe.kept.name(), "paged");
-    assert_eq!(recipe.kept_rows, Some(1024));
+    assert_eq!(super::draft::draft_path(Some("auto"), model), model);
+    assert_eq!(super::draft::draft_path(Some("/d"), model), d);
+    let mut page = Options::default();
+    assert!(page.flag("--kv-cache-tokens", "0".into()).is_none());
+    assert!(page.flag("--kv-cache-tokens", "1024".into()).is_some());
+    let pr = lowering(&page, None);
+    assert_eq!((pr.kept.name(), pr.kept_rows), ("paged", Some(1024)));
 }
 
 #[test]
@@ -135,11 +121,14 @@ fn dtypes_fold() {
     assert_eq!(recipe.compute, Compute::Bf16);
     let l0 = recipe.pins.at("layer.0.attention");
     assert_eq!(l0.site_form(Site::Norm).map(|f| f.name()), Some("bf16"));
-    assert_eq!(l0.kept.name(), "bf16");
-    let l1 = recipe.pins.at("layer.1.attention");
-    assert_eq!(l1.kept.name(), "fp8");
-    assert_eq!(recipe.scoped.len(), 1);
-    assert_eq!(recipe.scoped[0].at, "layer.1-26");
+    assert_eq!(
+        (
+            l0.kept.name(),
+            recipe.pins.at("layer.1.attention").kept.name()
+        ),
+        ("bf16", "fp8")
+    );
+    assert!(recipe.scoped.len() == 1 && recipe.scoped[0].at == "layer.1-26");
     assert_eq!(recipe.scoped[0].compute, Some(Compute::Bf16));
     for bad in [
         "@sum=u8",
@@ -147,26 +136,31 @@ fn dtypes_fold() {
         "a.*@norm=bf16",
         "layer.0@output=bf16",
         "layer.0@activation=native",
+        "layer.0@kept=native",
         "@kept",
     ] {
         assert!(opts.flag("--dtype", bad.into()).is_none(), "{bad}");
     }
-    assert!(recipe.pins.is_native());
-    assert!(opts.flag("--dtype", "@activation=f32".into()).is_some());
-    assert!(!lowering(&opts, None).pins.is_native());
-    assert!(opts.flag("--dtype", "@activation=native".into()).is_some());
-    let native_rec = lowering(&opts, None);
-    assert!(native_rec.pins.is_native());
-    let round: Pins =
-        serde_json::from_str(&serde_json::to_string(&native_rec.pins).unwrap()).unwrap();
-    assert_eq!(round, native_rec.pins);
-    assert!(opts.flag("--shape", "p2p_sum:threads=256".into()).is_some());
-    assert!(opts.flag("--shape", "p2p_sum:threads=7".into()).is_none());
-    assert!(opts.flag("--shape", "p2p_sum:lanes=64".into()).is_none());
-    assert_eq!(
-        lowering(&opts, None).shape.get("p2p_sum", "threads"),
-        Some(256)
+    assert!(recipe.pins.is_native() && !recipe.pins.is_native_kept());
+    let mut kv = Options::default();
+    assert!(lowering(&kv, None).pins.is_native_kept());
+    let set = |o: &mut Options, k, v: &str| o.flag(k, v.into()).is_some();
+    assert!(
+        set(&mut opts, "--dtype", "@activation=f32") && !lowering(&opts, None).pins.is_native()
     );
+    assert!(set(&mut opts, "--dtype", "@activation=native"));
+    assert!(set(&mut opts, "--dtype", "@kept=native"));
+    let nat = lowering(&opts, None);
+    assert!(nat.pins.is_native() && nat.pins.is_native_kept());
+    let json = serde_json::to_string(&nat.pins).unwrap();
+    assert_eq!(serde_json::from_str::<Pins>(&json).unwrap(), nat.pins);
+    assert!(set(&mut kv, "--kv-dtype", "native") && lowering(&kv, None).pins.is_native_kept());
+    assert!(set(&mut kv, "--kv-dtype", "f32") && !lowering(&kv, None).pins.is_native_kept());
+    assert!(set(&mut opts, "--shape", "p2p_sum:threads=256"));
+    assert!(!set(&mut opts, "--shape", "p2p_sum:threads=7"));
+    assert!(!set(&mut opts, "--shape", "p2p_sum:lanes=64"));
+    let sh = lowering(&opts, None).shape;
+    assert_eq!(sh.get("p2p_sum", "threads"), Some(256));
 }
 
 fn with_backend(backend: DevicePick) -> Settings {

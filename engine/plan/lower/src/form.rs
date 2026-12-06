@@ -73,6 +73,8 @@ pub struct Pins {
     pub act_mode: ActMode,
     /// The form of kept rows (KV cache).
     pub kept: &'static dyn Load,
+    /// How default kept rows resolve on a device.
+    pub kept_mode: ActMode,
     /// The form of float entry outputs.
     pub outputs: &'static dyn Load,
     /// Overrides for accuracy-sensitive sites.
@@ -108,6 +110,7 @@ impl Pins {
             activations: F32_FORM,
             act_mode: ActMode::Default,
             kept: F32_FORM,
+            kept_mode: ActMode::Default,
             outputs: F32_FORM,
             sites: BTreeMap::new(),
             named: Vec::new(),
@@ -180,8 +183,65 @@ impl Pins {
             "kept form `{}` is not writable",
             form.name()
         );
-        self.kept = form;
+        (self.kept, self.kept_mode) = (form, ActMode::Pinned);
         self
+    }
+
+    /// Resolves default KV cache rows by costing hardware forms.
+    pub fn native_kept(mut self) -> Self {
+        (self.kept, self.kept_mode) = (F32_FORM, ActMode::Native);
+        self
+    }
+
+    /// Whether default KV cache rows resolve per device.
+    pub fn is_native_kept(&self) -> bool {
+        self.kept_mode == ActMode::Native
+    }
+
+    /// Whether activations or KV cache resolve per device.
+    pub fn needs_resolve(&self) -> bool {
+        self.is_native() || self.is_native_kept()
+    }
+
+    /// Upgrades default activation and KV modes to cost-selected native.
+    pub fn default_native(mut self) -> Self {
+        if self.act_mode == ActMode::Default {
+            self = self.native_activations();
+        }
+        if self.kept_mode == ActMode::Default {
+            self = self.native_kept();
+        }
+        self
+    }
+
+    /// Applies non-weight float overrides from `over` onto `self`.
+    pub fn override_floats(mut self, over: Pins) -> Self {
+        if over.act_mode == ActMode::Native {
+            self = self.native_activations();
+        } else if over.act_mode == ActMode::Pinned || over.activations.name() != "f32" {
+            self = self.activations(over.activations);
+        }
+        if over.kept_mode == ActMode::Native {
+            self = self.native_kept();
+        } else if over.kept_mode == ActMode::Pinned || over.kept.name() != "f32" {
+            self = self.kept(over.kept);
+        }
+        if over.outputs.name() != "f32" {
+            self = self.outputs(over.outputs);
+        }
+        for (site, form) in over.sites {
+            self = self.site(site, form);
+        }
+        self.spots.extend(over.spots);
+        self
+    }
+
+    /// Estimated KV form for `native_bf16` hardware before lowering.
+    pub fn estimated_kept(&self, native_bf16: bool) -> &'static dyn Load {
+        match self.is_native_kept() && native_bf16 {
+            true => BF16_FORM,
+            false => self.kept,
+        }
     }
 
     /// Pins float entry outputs to `form`.
@@ -282,8 +342,8 @@ struct PinNames {
     weights: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activations: Option<String>,
-    #[serde(default = "f32_name", skip_serializing_if = "is_f32")]
-    kept: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<String>,
     #[serde(default = "f32_name", skip_serializing_if = "is_f32")]
     outputs: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -313,18 +373,16 @@ impl Serialize for Pins {
         let site_map = |m: &BTreeMap<Site, &'static dyn Load>| {
             m.iter().map(|(k, f)| (*k, f.name().into())).collect()
         };
-        let activations = match self.act_mode {
+        let mode_name = |mode: ActMode, form: &'static dyn Load| match mode {
             ActMode::Native => Some("native".into()),
-            ActMode::Pinned => Some(self.activations.name().into()),
-            ActMode::Default if self.activations.name() != "f32" => {
-                Some(self.activations.name().into())
-            }
+            ActMode::Pinned => Some(form.name().into()),
+            ActMode::Default if form.name() != "f32" => Some(form.name().into()),
             ActMode::Default => None,
         };
         PinNames {
             weights: self.weights.name().into(),
-            activations,
-            kept: self.kept.name().into(),
+            activations: mode_name(self.act_mode, self.activations),
+            kept: mode_name(self.kept_mode, self.kept),
             outputs: self.outputs.name().into(),
             sites: site_map(&self.sites),
             named: self.named.iter().map(named).collect(),
@@ -368,14 +426,19 @@ impl<'de> Deserialize<'de> for Pins {
         let form = |n: &str| named(n).ok_or_else(|| err(format!("no form called {n}")));
         let store = |n: &str| float_store(n).map_err(err);
         let kept = |n: &str| kept_store(n).map_err(err);
-        let mut pins = Pins::all(form(&text.weights)?)
-            .kept(kept(&text.kept)?)
-            .outputs(store(&text.outputs)?);
+        let mut pins = Pins::all(form(&text.weights)?).outputs(store(&text.outputs)?);
         if let Some(act) = text.activations.as_deref() {
             pins = if act == "native" {
                 pins.native_activations()
             } else {
                 pins.activations(store(act)?)
+            };
+        }
+        if let Some(kv) = text.kept.as_deref() {
+            pins = if kv == "native" {
+                pins.native_kept()
+            } else {
+                pins.kept(kept(kv)?)
             };
         }
         for (site, name) in text.sites {

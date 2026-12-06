@@ -75,12 +75,11 @@ fn reads_a_recipe() {
 /// A named F32 kept form differs from an unset one.
 #[test]
 fn names_kept_f32() {
-    let path = Path::new("/r/recipe.toml");
-    let base = "name = \"x\"\n[weights]\npath = \"w\"\n[lower.pins]\n";
-    let unset = Recipe::parse(base, path).unwrap();
-    assert!(unset.kept().is_none());
-    let named = Recipe::parse(&format!("{base}kept = \"f32\"\n"), path).unwrap();
-    assert_eq!(named.kept().map(|f| f.name()), Some("f32"));
+    let b = "name = \"x\"\n[weights]\npath = \"w\"\n[lower.pins]\n";
+    let parse = |k| Recipe::parse(&format!("{b}{k}"), Path::new("/r/r.toml")).unwrap();
+    let (f32, nat) = (parse("kept = \"f32\"\n"), parse("kept = \"native\"\n"));
+    assert!(parse("").kept().is_none() && f32.kept().map(|f| f.name()) == Some("f32"));
+    assert!(nat.kept().is_none() && nat.lower.unwrap().pins.is_native_kept());
 }
 
 /// tessera-small's `model_config.json`.

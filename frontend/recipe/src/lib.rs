@@ -141,7 +141,10 @@ impl Recipe {
 
     /// The kept (KV cache) form the recipe names.
     pub fn kept(&self) -> Option<&'static dyn tessera_engine::form::Load> {
-        let lower = self.lower.as_ref().filter(|_| self.names_kept)?;
+        let lower = self
+            .lower
+            .as_ref()
+            .filter(|l| self.names_kept && !l.pins.is_native_kept())?;
         Some(lower.pins.kept)
     }
 

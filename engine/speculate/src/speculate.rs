@@ -8,7 +8,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{
-    Error, Event, Hooks, Lanes, Place, TapsIn, context_bucket, open_rank, stored_device,
+    Error, Event, Hooks, Lanes, Place, TapsIn, context_bucket, open_rank, resolve_engine,
+    stored_device,
 };
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
@@ -102,6 +103,13 @@ impl DraftCore {
         if graph.dims.iter().any(|d| d.name == Picks) {
             first.push((Picks, 1));
         }
+        let mut probe = first.clone();
+        for (d, n) in &mut probe {
+            if *d == Context {
+                *n = context_bucket(first_rows as usize, context);
+            }
+        }
+        let device = resolve_engine(&device, &graph, 0, &probe)?;
         let (plan, _) = plans.wanting(&graph, 0, wants, &first, &[Context, Segments], &device)?;
         let lanes = plan.table.zip(recipe.kept.page());
         let pool = plan.pool_pages;
@@ -112,6 +120,7 @@ impl DraftCore {
         let mut runner = run(plan.clone())?;
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
+        let device = resolve_engine(&device, &graph, 0, &probe)?;
         Ok(Self {
             graph,
             runner,

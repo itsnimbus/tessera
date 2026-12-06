@@ -14,9 +14,8 @@ use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    ActMode, Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore,
+    Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe, Settings, Steps,
 };
-use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
@@ -122,7 +121,10 @@ pub(super) fn apply_host_tier(
     };
     let vram_cap = budget_w.saturating_sub(min_kv.saturating_mul(kv_w)) / idx_w;
     let ram_bytes = explicit_ram.unwrap_or(DEFAULT_RAM_CAP);
-    let row_bytes = recipe.pins.kept.bytes(kv_w).max(1) as u64;
+    let native_bf16 = tessera_engine::sizer::platform(settings)
+        .lower()
+        .native_bf16();
+    let row_bytes = recipe.pins.estimated_kept(native_bf16).bytes(kv_w).max(1) as u64;
     let ram_cap = (ram_bytes / row_bytes).min(usize::MAX as u64) as usize;
     // Lowering sizes dense index buffers to at least `max_model_len`.
     let cap = full
@@ -209,12 +211,12 @@ fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, 
 
 /// Applies any `--kv-dtype` override to `pins`.
 pub(super) fn kv_pin(options: &Options, pins: Pins) -> Pins {
-    match options
-        .kv_dtype
-        .as_deref()
-        .and_then(tessera_engine::form::named)
-    {
-        Some(form) => pins.kept(form),
+    match options.kv_dtype.as_deref() {
+        Some("native") => pins.native_kept(),
+        Some(name) => match tessera_engine::form::named(name) {
+            Some(form) => pins.kept(form),
+            None => pins,
+        },
         None => pins,
     }
 }
@@ -227,9 +229,7 @@ pub(super) fn draft_recipe(o: &Options, pins: Pins, mut base: Recipe) -> Recipe 
         Some("int4") => pins.kept(tessera_engine::form::FP8_FORM),
         _ => kv_pin(o, pins),
     };
-    if base.pins.act_mode == ActMode::Default {
-        base.pins = base.pins.native_activations();
-    }
+    base.pins = base.pins.default_native();
     let mut r = dtyped(o, base);
     if keep {
         tessera_engine::keep_bf16_kept(&mut r);
@@ -254,23 +254,7 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
         recipe.pins = base;
     } else if recipe.pins.weights.name() == "f32" && recipe.pins.named.is_empty() {
         // Keep checkpoint weight forms when recipe overrides float pins.
-        let over = recipe.pins;
-        recipe.pins = base;
-        if over.act_mode == ActMode::Native {
-            recipe.pins = recipe.pins.native_activations();
-        } else if over.act_mode == ActMode::Pinned || over.activations.name() != "f32" {
-            recipe.pins = recipe.pins.activations(over.activations);
-        }
-        if over.kept.name() != "f32" {
-            recipe.pins = recipe.pins.kept(over.kept);
-        }
-        if over.outputs.name() != "f32" {
-            recipe.pins = recipe.pins.outputs(over.outputs);
-        }
-        for (site, form) in over.sites {
-            recipe.pins = recipe.pins.site(site, form);
-        }
-        recipe.pins.spots.extend(over.spots);
+        recipe.pins = base.override_floats(recipe.pins);
     } else {
         for (pat, form) in base.named {
             if pat.contains("overlay") {
@@ -281,10 +265,7 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
     if let Some(form) = options.lower_kept {
         recipe.pins = recipe.pins.kept(form);
     }
-    if recipe.pins.act_mode == ActMode::Default {
-        recipe.pins = recipe.pins.native_activations();
-    }
-    recipe.pins = kv_pin(options, recipe.pins);
+    recipe.pins = kv_pin(options, recipe.pins.default_native());
     if let Some(tokens) = options.kv_cache_tokens {
         recipe.share_kept(tokens);
     }
@@ -695,9 +676,10 @@ impl Source<'_> {
         };
         note!(
             p,
-            "{name} on {}: {tail} in {seconds:.1} s (activations {})",
+            "{name} on {}: {tail} in {seconds:.1} s (activations {}, kv {})",
             engine.device(),
-            engine.activations()
+            engine.activations(),
+            engine.kept()
         );
         Ok((engine, kv_on))
     }

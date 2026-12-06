@@ -2,7 +2,7 @@
 
 use tessera_engine::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_engine::{Compute, DimName, Dtype, Pins, Recipe, Settings, Site, keep_bf16_kept};
-use tessera_engine_hooks::{resolve_activations, resolve_engine, resolve_for};
+use tessera_engine_hooks::{resolve_activations, resolve_engine};
 use tessera_lower::{Device, Platform};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
@@ -50,45 +50,45 @@ fn preset_dev(backend: &str, arch: &str) -> Device {
 fn native_bf16_pins() -> Pins {
     Pins::all(BF16_FORM)
         .pin("*norm*", F32_FORM)
-        .kept(BF16_FORM)
         .native_activations()
+        .native_kept()
 }
 
 #[test]
 fn native_activations_cost() {
     let mut cfg = Config::qwen3_small();
-    cfg.stack = tessera_models::shared::Stack::sized(
-        [cfg.stack.vocab, 2048, 1, 16, 128, 2048],
-        cfg.stack.max_seqs,
-        cfg.stack.max_context,
-    );
+    cfg.stack =
+        tessera_models::shared::Stack::sized([cfg.stack.vocab, 2048, 1, 16, 128, 2048], 1, 4096);
     cfg.kv_heads = 4;
     let g = stepper::<Norm, Swiglu>(&cfg);
-    let base = native_bf16_pins();
+    let paged = Recipe {
+        pins: native_bf16_pins(),
+        kept: tessera_engine::Engine::paged_layout(),
+        ..Default::default()
+    };
     let decode = [
         (DimName::Seqs, 1),
         (DimName::Rows, 1),
-        (DimName::Context, 256),
+        (DimName::Context, 2048),
     ];
-    let prefill = [
-        (DimName::Seqs, 1),
-        (DimName::Rows, 64),
-        (DimName::Context, 256),
-    ];
-    let probes: [&[(DimName, u64)]; 2] = [&decode, &prefill];
 
-    for (backend, arch, want) in [
-        ("cuda", "sm_121", "bf16"),
-        ("cuda", "sm_75", "f32"),
-        ("rocm", "gfx1151", "f32"),
-        ("intel", "0xe223", "f32"),
-        ("metal", "applegpu_g15s", "f32"),
+    for (backend, arch, want_act, want_kv) in [
+        ("cuda", "sm_121", "bf16", "bf16"),
+        ("cuda", "sm_86", "f32", "bf16"),
+        ("cuda", "sm_75", "f32", "f32"),
+        ("rocm", "gfx1151", "f32", "bf16"),
+        ("intel", "0xe223", "f32", "bf16"),
+        ("metal", "applegpu_g15s", "f32", "bf16"),
     ] {
-        let dev = preset_dev(backend, arch).pinned(base.clone());
-        let resolved = resolve_for(&dev, &g, 0, &probes).unwrap();
-        assert_eq!(resolved.pins.activations.name(), want, "{backend} {arch}");
-        assert!(!resolved.pins.is_native());
-        if want == "bf16" {
+        let dev = preset_dev(backend, arch).with(&paged);
+        let resolved = resolve_engine(&dev, &g, 0, &decode).unwrap();
+        assert_eq!(
+            (resolved.pins.activations.name(), resolved.pins.kept.name()),
+            (want_act, want_kv),
+            "{backend} {arch}"
+        );
+        assert!(!resolved.pins.needs_resolve());
+        if want_act == "bf16" {
             assert_eq!(resolved.compute, Compute::Bf16);
             for site in [Site::Residual, Site::Router, Site::Logits, Site::Softmax] {
                 assert_eq!(resolved.pins.site_form(site).map(|f| f.name()), Some("f32"));
@@ -96,19 +96,34 @@ fn native_activations_cost() {
         }
     }
 
-    let cpu = Device::guess(&host()).pinned(base.clone());
+    let cpu = Device::guess(&host()).with(&paged);
     let cpu_res = resolve_activations(&cpu, &g, 0, &decode).unwrap();
-    assert_eq!(cpu_res.pins.activations.name(), "f32");
+    assert_eq!(
+        (cpu_res.pins.activations.name(), cpu_res.pins.kept.name()),
+        ("f32", "f32")
+    );
+    let mut old_metal = Platform::preset("metal", "applegpu_g15s").unwrap();
+    old_metal.limits.msl_bfloat = false;
+    let old_dev = Device::stored(old_metal, &Settings::default())
+        .unwrap()
+        .with(&paged);
+    assert_eq!(
+        resolve_engine(&old_dev, &g, 0, &decode)
+            .unwrap()
+            .pins
+            .kept
+            .name(),
+        "f32"
+    );
 
     let mut exact = Recipe {
-        pins: base,
         dtype: vec![Dtype::parse(":operand=f32").unwrap()],
-        ..Default::default()
+        ..paged.clone()
     };
     exact.settle();
     let gb10 = preset_dev("cuda", "sm_121").with(&exact);
     assert_eq!(
-        resolve_for(&gb10, &g, 0, &probes).unwrap().compute,
+        resolve_engine(&gb10, &g, 0, &decode).unwrap().compute,
         Compute::Exact
     );
 
@@ -118,19 +133,18 @@ fn native_activations_cost() {
     mla_cfg.dense_layers = 1;
     let mla_g = tessera_models::mla::stepper::<tessera_models::mla::Moe>(&mla_cfg);
     let mut op_bf16 = Recipe {
-        pins: native_bf16_pins(),
         dtype: vec![Dtype::parse(":operand=bf16").unwrap()],
-        kept: tessera_engine::Engine::paged_layout(),
-        ..Default::default()
+        ..paged
     };
     op_bf16.settle();
     let moe_dev = preset_dev("cuda", "sm_121").with(&op_bf16);
-    let moe_decode = [
-        (DimName::Seqs, 1),
-        (DimName::Rows, 1),
-        (DimName::Context, 2048),
-    ];
-    let moe_res = resolve_engine(&moe_dev, &mla_g, 0, &moe_decode).unwrap();
-    assert_eq!(moe_res.pins.activations.name(), "bf16");
-    assert_eq!(moe_res.compute, Compute::Bf16);
+    let moe_res = resolve_engine(&moe_dev, &mla_g, 0, &decode).unwrap();
+    assert_eq!(
+        (
+            moe_res.pins.activations.name(),
+            moe_res.pins.kept.name(),
+            moe_res.compute
+        ),
+        ("bf16", "bf16", Compute::Bf16)
+    );
 }
