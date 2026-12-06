@@ -4,6 +4,7 @@ mod attn_res;
 #[cfg(test)]
 mod bounds_test;
 mod delta;
+mod dflash_bridge;
 mod gate_down;
 mod gate_mm;
 mod hc_mix;

@@ -1,5 +1,8 @@
 //! Allocation-free u32 loop-wrap boundary tests.
 
+use crate::dflash_bridge::{
+    MAX_GRID_X as DB_MAX_GRID_X, MAX_WIDTH as DB_MAX_WIDTH, check_bridge_bounds,
+};
 use crate::norm_gate::{
     MAX_ROWS as NG_MAX_ROWS, MAX_WIDTH as NG_MAX_WIDTH, SMALL_ROW_LIMIT, check_bounds,
 };
@@ -36,4 +39,21 @@ fn norm_bounds_reject_wrap() {
     assert_eq!(check_bounds(1, NG_MAX_WIDTH & !3), Some(1));
     assert_eq!(check_bounds(SMALL_ROW_LIMIT, 128), Some(1));
     assert_eq!(check_bounds(NG_MAX_ROWS, 128), Some(4));
+}
+
+#[test]
+fn dflash_bounds_reject() {
+    assert!(!check_bridge_bounds(1, 0, &[1]));
+    assert!(!check_bridge_bounds(1, 6, &[1]));
+    assert!(!check_bridge_bounds(1, 0xffff_ffe0, &[1]));
+    assert!(!check_bridge_bounds(1, DB_MAX_WIDTH + 1, &[1]));
+    assert!(!check_bridge_bounds(0, 128, &[1]));
+    assert!(!check_bridge_bounds(DB_MAX_GRID_X + 1, 128, &[1]));
+    assert!(!check_bridge_bounds(1, 128, &[u32::MAX as usize + 1]));
+    assert!(check_bridge_bounds(
+        1,
+        DB_MAX_WIDTH & !3,
+        &[u32::MAX as usize]
+    ));
+    assert!(check_bridge_bounds(DB_MAX_GRID_X, 128, &[1]));
 }
