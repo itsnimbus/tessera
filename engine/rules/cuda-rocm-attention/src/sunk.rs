@@ -17,7 +17,7 @@ const ROCM_KERNEL: &str = include_str!("sunk_rocm.cu");
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
 const THREADS: usize = WARPS * 32;
-const LISTED_BK: usize = 64;
+const LISTED_MIN_ROWS: usize = 16;
 
 fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
     if width < 256 || fp8_mma { 64 } else { 16 }
@@ -28,11 +28,6 @@ tessera_knobs::knob_table! {
     // Spread slots of a shared query block over extra blocks.
     spread = 1, knob 0..=1;
     fp8_min_blocks, knob 1..=3, unset;
-}
-
-tessera_knobs::knob_table! {
-    kernel "listed_gqa_rocm" as ListedTune;
-    min_rows = 16, knob 1..=65;
 }
 
 tessera_device::device_module!(
@@ -304,8 +299,21 @@ fn pf_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool {
-    if m.picks == 0 || m.rel_win > 0 {
+/// Whether `reads[6]` is a matching ragged QSA op.
+pub fn qsa_unique_ids(tree: &Tree, reads: &[T; 8]) -> bool {
+    let qsa_node = tree.node(reads[6]);
+    let Term::Op(Op::Qsa(qsa_op)) = qsa_node.term else {
+        return false;
+    };
+    qsa_op.ragged
+        && qsa_node.args.len() >= 5
+        && qsa_node.args[3] == reads[3]
+        && qsa_node.args[4] == reads[4]
+}
+
+/// Whether QSA picks cover all causal keys densely.
+pub fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool {
+    if m.picks == 0 || m.rel_win > 0 || !qsa_unique_ids(tree, reads) {
         return false;
     }
     let Term::Op(Op::Attend(a)) = &tree.node(at).term else {
@@ -318,13 +326,6 @@ fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool {
     let Term::Op(Op::Qsa(qsa_op)) = qsa_node.term else {
         return false;
     };
-    if !qsa_op.ragged
-        || qsa_node.args.len() < 5
-        || qsa_node.args[3] != reads[3]
-        || qsa_node.args[4] != reads[4]
-    {
-        return false;
-    }
     let &[qsa_seqs, qsa_most, _] = &tree.node(qsa_node.args[1]).shape[..] else {
         return false;
     };
@@ -371,7 +372,13 @@ fn check_sunk_for(
     }
     let rows_n = m.rows.most();
     let min_rows = if m.picks > 0 {
-        ListedTune::at(&tree.knobs, decode_target(tree, rows_n)).min_rows()
+        match tree
+            .knobs
+            .lookup_at("listed_gqa_rocm", "min_rows", &decode_target(tree, rows_n))
+        {
+            Some(v) => v,
+            None => LISTED_MIN_ROWS,
+        }
     } else {
         decode_row_cap(tree, &m, cuda, bf16_compute)
     };
@@ -415,130 +422,6 @@ fn check_sunk_for(
     )]))
 }
 
-fn listed_entry(width: usize, kv_form: &str) -> Option<&'static str> {
-    match (width, kv_form) {
-        (64, "f32") => Some("rocm_listed_gqa_64_f32"),
-        (64, "bf16") => Some("rocm_listed_gqa_64_bf16"),
-        (64, "fp8") => Some("rocm_listed_gqa_64_fp8"),
-        (128, "f32") => Some("rocm_listed_gqa_128_f32"),
-        (128, "bf16") => Some("rocm_listed_gqa_128_bf16"),
-        (128, "fp8") => Some("rocm_listed_gqa_128_fp8"),
-        (256, "f32") => Some("rocm_listed_gqa_256_f32"),
-        (256, "bf16") => Some("rocm_listed_gqa_256_bf16"),
-        (256, "fp8") => Some("rocm_listed_gqa_256_fp8"),
-        _ => None,
-    }
-}
-
-fn listed_smem(width: usize) -> usize {
-    (16 + LISTED_BK) * width * 2 + LISTED_BK * 4 + WARPS * 16 * 8
-}
-
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "listed_gqa_rocm",
-    sizes = [self.m.rows.most(), self.m.keys.most(), self.m.heads, self.m.kv_heads, self.m.width, self.m.picks],
-    work = self.m.rows.most() * self.m.heads * self.m.seen() * self.m.width,
-    guess = GUESS * 0.25,
-    accepts = self.m.accepts(input, form),
-    emits = form.name() == "f32",
-    needs = listed_needs(self.m.width),
-    order = Order::PerConfig,
-    source = Source::rocm(rocm_sunk_source(), self.entry),
-    launches = listed_launches,
-    load = listed_load,
-    load_key = load_key((
-        self.m.rows,
-        self.m.keys,
-        self.m.heads,
-        self.m.kv_heads,
-        self.m.width,
-        self.m.window,
-        self.m.picks,
-        self.m.kv_form.name(),
-    )),
-)]
-struct ListedRocm {
-    m: RaggedMeta,
-    entry: &'static str,
-}
-
-fn listed_needs(width: usize) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes: listed_smem(width),
-        group_threads: THREADS,
-        tile: true,
-        compiler: true,
-        lacks: ROCM_LACKS,
-        ..Needs::default()
-    }
-}
-
-fn listed_load(k: &ListedRocm, len: usize) -> Option<Load> {
-    let m = &k.m;
-    let rows = m.rows.most().max(1);
-    let gqa = m.heads / m.kv_heads;
-    let h_blks = gqa.div_ceil(16);
-    let groups = rows * m.kv_heads * h_blks;
-    let seen = m.seen();
-    let q_bytes = (4 * len) as f64;
-    let kv_bytes = (m.kv_form.bytes(seen * m.width) * groups) as f64;
-    let mut load = Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips: seen.div_ceil(LISTED_BK) as f64,
-        reads: vec![q_bytes, kv_bytes, kv_bytes],
-        written: q_bytes,
-        flight: 1024.0,
-        group_bytes: listed_smem(m.width) as f64,
-        ..Load::default()
-    };
-    load.trip.fresh = 1.0;
-    load.trip.bf16_flops = (4 * gqa.min(16) * LISTED_BK * m.width) as f64 / THREADS as f64;
-    Some(load)
-}
-
-fn listed_launches(k: &ListedRocm, step: &Step) -> Vec<Launch> {
-    let m = &k.m;
-    let mut args = sunk_args(m, step, None, m.sink_mode);
-    args.push(Arg::count(m.picks));
-    let h_blks = (m.heads / m.kv_heads).div_ceil(16);
-    let shape = Shape::Grid {
-        across: m.rows.most() * m.kv_heads * h_blks,
-        down: 1,
-        threads: THREADS,
-    };
-    vec![Launch { args, shape }]
-}
-
-fn check_listed_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged_with(tree, at, false, true)? {
-        Ok(ok) => ok,
-        Err(e) => return Some(Err(e)),
-    };
-    if m.picks == 0 || m.rel_win > 0 || qsa_dense_ok(tree, at, &m, &reads) {
-        return None;
-    }
-    let rows_n = m.rows.most();
-    let min_rows = ListedTune::at(&tree.knobs, decode_target(tree, rows_n)).min_rows();
-    if rows_n < min_rows {
-        return Some(Err(format!("rows {rows_n} below {min_rows}")));
-    }
-    let Some(entry) = listed_entry(m.width, m.kv_form.name()) else {
-        return Some(Err(format!(
-            "unsupported width {} or kv form {}",
-            m.width,
-            m.kv_form.name()
-        )));
-    };
-    Some(Ok(vec![Draft::new(
-        ListedRocm { m, entry },
-        reads,
-        rows_n * m.heads * m.width,
-    )]))
-}
-
 fn check_sunk_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let (m, _) = match parse_ragged_io(tree, at, true)? {
         Ok(ok) => ok,
@@ -566,4 +449,3 @@ fn check_sunk_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 cuda_rule!("flash_sunk_cuda", check = check_sunk_cuda);
 cuda_rule!("flash_sunk_cuda_fallback", check = check_sunk_cuda_fallback);
 rocm_rule!("flash_sunk_rocm", check = check_sunk_rocm);
-rocm_rule!("listed_gqa_rocm", check = check_listed_rocm);

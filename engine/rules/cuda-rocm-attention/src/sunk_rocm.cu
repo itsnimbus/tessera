@@ -13,16 +13,6 @@ using f32x8 = flash_f32x8;
 using wmma_frag = flash_frag;
 using u32x8 = flash_u32x8;
 
-constexpr u32 SUNK_WARPS = 4u;
-constexpr u32 SUNK_BQ = SUNK_WARPS * 16u;
-constexpr u32 SUNK_THREADS = SUNK_WARPS * 32u;
-constexpr u32 SUNK_NONE = 0xffffffffu;
-
-template <u32 D>
-TESSERA_FN u32 sunk_swiz_d(u32 r, u32 c) {
-    return c ^ ((r & ((D >> 4u) - 1u)) << 3u);
-}
-
 template <u32 D, u32 BK>
 struct SunkRelStage {
     union {
@@ -63,46 +53,6 @@ struct SunkSmem {
         } meta;
     } stage;
 };
-
-// Loads one Q or K fragment from swizzled LDS.
-template <u32 R, u32 D>
-TESSERA_FN wmma_frag sunk_frag(const _Float16 (&mat)[R][D], u32 row, u32 ks, u32 lane) {
-#if defined(__GFX12__)
-    flash_u32x4 v = *reinterpret_cast<const flash_u32x4*>(
-        &mat[row][sunk_swiz_d<D>(row, ks * 16u + prim::wmma_koff(lane))]);
-    return __builtin_bit_cast(wmma_frag, v);
-#else
-    (void)lane;
-    flash_u32x4 lo = *reinterpret_cast<const flash_u32x4*>(&mat[row][sunk_swiz_d<D>(row, ks * 16u)]);
-    flash_u32x4 hi =
-        *reinterpret_cast<const flash_u32x4*>(&mat[row][sunk_swiz_d<D>(row, ks * 16u + 8u)]);
-    return __builtin_bit_cast(
-        wmma_frag, u32x8{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]});
-#endif
-}
-
-// Scores one 16-query warp tile from swizzled Q and K.
-template <u32 D, u32 NT_K, u32 BQ, u32 BK>
-TESSERA_FN void sunk_qk(const _Float16 (&s_q)[BQ][D], const _Float16 (&s_k)[BK][D], u32 q_local,
-                        u32 lane, bool on, f32x8 sc[NT_K], u32 k_base = 0u) {
-    #pragma unroll
-    for (u32 nt = 0u; nt < NT_K; nt++) sc[nt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
-    if (!on) return;
-    u32 col16 = lane & 15u;
-#if defined(__GFX12__)
-    #pragma unroll 4
-#else
-    #pragma nounroll
-#endif
-    for (u32 ks = 0u; ks < D / 16u; ks++) {
-        wmma_frag qf = sunk_frag<BQ, D>(s_q, q_local, ks, lane);
-        #pragma unroll
-        for (u32 nt = 0u; nt < NT_K; nt++) {
-            wmma_frag kf = sunk_frag<BK, D>(s_k, k_base + nt * 16u + col16, ks, lane);
-            sc[nt] = prim::mma_f16(sc[nt], kf, qf);
-        }
-    }
-}
 
 // Stages K, V^T, or both into swizzled LDS tiles.
 template <u32 D, u32 BK, u32 KV_FMT, bool DO_K, bool DO_V>
@@ -256,27 +206,6 @@ TESSERA_FN void sunk_toep_bias(
                 sc[nt][e] += rb[col16][rb_off - e_off];
             }
         }
-    }
-}
-
-// Stages scaled Q rows into bank-conflict-free swizzled LDS.
-template <u32 D, u32 BQ>
-TESSERA_FN void sunk_stage_q(_Float16 (&s_q)[BQ][D], const float* q, u64 base, u64 stride,
-                             u32 live_q, float sc_l2, u32 tid) {
-    constexpr u32 Q_VECS = D / 4u;
-    constexpr u32 Q_TOT = BQ * Q_VECS;
-    #pragma nounroll
-    for (u32 idx = tid; idx < Q_TOT; idx += SUNK_THREADS) {
-        u32 qr = idx / Q_VECS;
-        u32 qc = (idx % Q_VECS) * 4u;
-        u32 q01 = 0u;
-        u32 q23 = 0u;
-        if (qr < live_q) {
-            float4 fv = *reinterpret_cast<const float4*>(q + base + u64(qr) * stride + qc);
-            q01 = flash_pack_f16(fv.x * sc_l2, fv.y * sc_l2);
-            q23 = flash_pack_f16(fv.z * sc_l2, fv.w * sc_l2);
-        }
-        *reinterpret_cast<uint2*>(&s_q[qr][sunk_swiz_d<D>(qr, qc)]) = make_uint2(q01, q23);
     }
 }
 
@@ -505,234 +434,6 @@ TESSERA_FN void sunk_rocm_body(
     }
 }
 
-constexpr u32 LISTED_BK = 64u;
-
-template <u32 D>
-struct ListedSmem {
-    static constexpr u32 O_DIM = (D >= 256u) ? 64u : 16u;
-    _Float16 s_q[16u][D];
-    union {
-        _Float16 s_k[LISTED_BK][D];
-        _Float16 s_vt[D][LISTED_BK];
-        float o_merge[SUNK_WARPS][16u][O_DIM];
-    } stage;
-    u32 s_rows[LISTED_BK];
-    float s_m[SUNK_WARPS][16u];
-    float s_l[SUNK_WARPS][16u];
-};
-
-template <u32 D>
-struct ListedVt {
-    const _Float16 (&vt)[D][LISTED_BK];
-    u32 warp;
-};
-
-template <u32 D>
-struct ListedSoft : FlashSoft {
-    static TESSERA_FN flash_frag load_v(const ListedVt<D>& src, u32 dt, u32, u32 lane) {
-        return flash_vf<D, LISTED_BK>(src.vt, dt, src.warp, lane);
-    }
-};
-
-// Stages gathered K or V^T rows by KV row.
-template <u32 D, u32 KV_FMT, bool IS_V>
-TESSERA_FN void listed_stage(
-    _Float16 (&s_k)[LISTED_BK][D],
-    _Float16 (&s_vt)[D][LISTED_BK],
-    const u32 (&s_rows)[LISTED_BK],
-    const u8* buf,
-    u32 hkv,
-    u32 kv_heads,
-    u32 tid) {
-    constexpr u32 VECS = D / 4u;
-    constexpr u32 TOT = LISTED_BK * VECS;
-    constexpr u32 BATCH = 4u;
-    constexpr u32 STEP = SUNK_THREADS * BATCH;
-    #pragma nounroll
-    for (u32 base = tid; base < TOT; base += STEP) {
-        float4 f[BATCH];
-        u32 kr[BATCH];
-        u32 kc[BATCH];
-        #pragma unroll
-        for (u32 b = 0u; b < BATCH; b++) {
-            u32 idx = base + b * SUNK_THREADS;
-            kr[b] = idx / VECS;
-            kc[b] = (idx % VECS) * 4u;
-            u32 row_id = s_rows[kr[b]];
-            if (row_id != SUNK_NONE) {
-                u64 off = (u64(row_id) * kv_heads + hkv) * u64(D) + kc[b];
-                f[b] = flash_load4<KV_FMT>(buf, off);
-            } else {
-                f[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            }
-        }
-        #pragma unroll
-        for (u32 b = 0u; b < BATCH; b++) {
-            u32 p01 =
-                (KV_FMT == 2u) ? flash_pack_f16_fp8(f[b].x, f[b].y) : flash_pack_f16(f[b].x, f[b].y);
-            u32 p23 =
-                (KV_FMT == 2u) ? flash_pack_f16_fp8(f[b].z, f[b].w) : flash_pack_f16(f[b].z, f[b].w);
-            if constexpr (IS_V) {
-                flash_store_vt<D, LISTED_BK>(s_vt, kr[b], kc[b], p01, p23);
-            } else {
-                *reinterpret_cast<uint2*>(&s_k[kr[b]][sunk_swiz_d<D>(kr[b], kc[b])]) =
-                    make_uint2(p01, p23);
-            }
-        }
-    }
-}
-
-struct ListedArgs {
-    const float* q;
-    const u8* k_buf;
-    const u8* v_buf;
-    const u32* slots;
-    const u32* positions;
-    const float* sinks;
-    const u32* ids;
-    float* out;
-    FlashKept kept;
-    float scale;
-    u32 rows, keys, heads, kv_heads, before, after, sink_mode, picks;
-};
-
-// Sparse listed GQA WMMA attention across four warps.
-template <u32 D, u32 KV_FMT>
-TESSERA_FN void listed_rocm_body(const ListedArgs& a) {
-    constexpr u32 DT = D / 16u;
-    constexpr u32 O_DIM = ListedSmem<D>::O_DIM;
-    constexpr u32 O_DT = O_DIM / 16u;
-
-    alignas(16) __shared__ ListedSmem<D> sm;
-
-    u32 gqa = a.heads / a.kv_heads;
-    u32 h_blks = (gqa + 15u) / 16u;
-    u32 rh = a.rows * h_blks;
-    if (rh == 0u) return;
-    u32 hkv = blockIdx.x / rh;
-    if (hkv >= a.kv_heads) return;
-    u32 rem = blockIdx.x % rh;
-    u32 row = rem / h_blks;
-    u32 h0 = (rem % h_blks) * 16u;
-    u32 nh = (gqa - h0 < 16u) ? (gqa - h0) : 16u;
-
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 col16 = lane & 15u;
-    u32 half = lane >> 4u;
-    u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;
-    u32 sel1 = (half == 0u) ? 0x07060302u : 0x03020706u;
-
-    u32 slot = a.slots[row];
-    u32 pos = a.positions[row];
-    u32 from = (pos > a.before) ? (pos - a.before) : 0u;
-    u32 to = (u64(pos) + u64(a.after) < u64(a.keys)) ? (pos + a.after + 1u) : a.keys;
-    const u32* row_ids = a.ids + u64(row) * a.picks;
-    u32 stop = a.picks;
-    if (a.picks > 0u && row_ids[a.picks - 1u] >= a.keys) {
-        u32 lo = 0u;
-        u32 hi = a.picks;
-        while (lo < hi) {
-            u32 mid = lo + ((hi - lo) >> 1u);
-            if (row_ids[mid] < a.keys) lo = mid + 1u;
-            else hi = mid;
-        }
-        stop = lo;
-    }
-
-    sunk_stage_q<D, 16u>(
-        sm.s_q, a.q, (u64(row) * a.heads + hkv * gqa + h0) * u64(D), u64(D), nh,
-        a.scale * FLASH_LOG2E, tid);
-    if (tid < LISTED_BK && stop > 0u) {
-        u32 c = (tid < stop) ? row_ids[tid] : SUNK_NONE;
-        bool ok = (c >= from) && (c < to);
-        sm.s_rows[tid] = ok ? a.kept.row(slot, c) : SUNK_NONE;
-    }
-    flash_sync();
-
-    f32x8 o_acc[DT];
-    #pragma unroll
-    for (u32 dt = 0u; dt < DT; dt++) o_acc[dt] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
-    float m_max = FLASH_FLOOR;
-    float l_sum = 0.0f;
-
-    for (u32 p0 = 0u; p0 < stop; p0 += LISTED_BK) {
-        listed_stage<D, KV_FMT, false>(
-            sm.stage.s_k, sm.stage.s_vt, sm.s_rows, a.k_buf, hkv, a.kv_heads, tid);
-        flash_sync();
-
-        f32x8 sc[1];
-        sunk_qk<D, 1u, 16u, LISTED_BK>(sm.s_q, sm.stage.s_k, col16, lane, true, sc, warp * 16u);
-        #pragma unroll
-        for (u32 e = 0u; e < 8u; e++) {
-            u32 kr = warp * 16u + prim::wmma_row(half, e);
-            if (col16 >= nh || sm.s_rows[kr] == SUNK_NONE) sc[0][e] = FLASH_FLOOR;
-        }
-        flash_sync();
-
-        listed_stage<D, KV_FMT, true>(
-            sm.stage.s_k, sm.stage.s_vt, sm.s_rows, a.v_buf, hkv, a.kv_heads, tid);
-        flash_sync();
-
-        if (tid < LISTED_BK && p0 + LISTED_BK < stop) {
-            u32 p_next = p0 + LISTED_BK + tid;
-            u32 c = (p_next < stop) ? row_ids[p_next] : SUNK_NONE;
-            bool ok = (c >= from) && (c < to);
-            sm.s_rows[tid] = ok ? a.kept.row(slot, c) : SUNK_NONE;
-        }
-
-        ListedVt<D> vt_src{sm.stage.s_vt, warp};
-        rocm_flash_pv<1u, DT, ListedSoft<D>>(sc, o_acc, m_max, l_sum, sel0, sel1, vt_src, lane);
-        flash_sync();
-    }
-
-    if (half == 0u) {
-        sm.s_m[warp][col16] = (l_sum > 0.0f) ? m_max : FLASH_FLOOR;
-        sm.s_l[warp][col16] = l_sum;
-    }
-    flash_sync();
-
-    float m_all = fmaxf(fmaxf(sm.s_m[0][col16], sm.s_m[1][col16]),
-                        fmaxf(sm.s_m[2][col16], sm.s_m[3][col16]));
-    float m_safe = (m_all > FLASH_CUT) ? m_all : 0.0f;
-    float l_all = 0.0f;
-    float my_w = 0.0f;
-    #pragma unroll
-    for (u32 w = 0u; w < SUNK_WARPS; w++) {
-        float ws = (sm.s_l[w][col16] > 0.0f && m_all > FLASH_CUT)
-            ? flash_exp2(sm.s_m[w][col16] - m_safe)
-            : 0.0f;
-        l_all = fmaf(sm.s_l[w][col16], ws, l_all);
-        if (w == warp) my_w = ws;
-    }
-    u32 hq = hkv * gqa + h0 + col16;
-    u64 list = u64(row) * a.heads + hq;
-    float inv = (col16 < nh) ? flash_sink_inv(a.sinks, list, hq, a.sink_mode, m_all, l_all) : 0.0f;
-    float scale_w = my_w * inv;
-
-    for (u32 dt0 = 0u; dt0 < DT; dt0 += O_DT) {
-        #pragma unroll
-        for (u32 j = 0u; j < O_DT; j++) {
-            #pragma unroll
-            for (u32 e = 0u; e < 8u; e++) {
-                sm.stage.o_merge[warp][col16][j * 16u + prim::wmma_row(half, e)] =
-                    o_acc[dt0 + j][e] * scale_w;
-            }
-        }
-        flash_sync();
-        for (u32 idx = tid; idx < nh * O_DIM; idx += SUNK_THREADS) {
-            u32 hh = idx / O_DIM;
-            u32 dd = idx % O_DIM;
-            float sum = (sm.stage.o_merge[0][hh][dd] + sm.stage.o_merge[1][hh][dd]) +
-                        (sm.stage.o_merge[2][hh][dd] + sm.stage.o_merge[3][hh][dd]);
-            u64 o_list = u64(row) * a.heads + u64(hkv * gqa + h0 + hh);
-            a.out[o_list * u64(D) + dt0 * 16u + dd] = sum;
-        }
-        if (dt0 + O_DT < DT) flash_sync();
-    }
-}
-
 }  // namespace
 
 #define ROCM_SUNK_ENTRY(NAME, DIM, FMT, REL, MIN_BLK)                                         \
@@ -747,25 +448,6 @@ extern "C" __global__ __launch_bounds__(128, MIN_BLK) void NAME(                
         q, k_buf, v_buf, slots, positions, sinks, rel_a, rel_b, page_table, out,              \
         scale, rows, keys, heads, kv_heads, before, after, sink_mode,                         \
         rel_win, rel_mode, kept_mode, kept_param, page_shift, page_mask);                     \
-}
-
-#define ROCM_LISTED_ENTRY(NAME, DIM, FMT, MIN_BLK)                                            \
-extern "C" __global__ __launch_bounds__(128, MIN_BLK) void NAME(                              \
-    const float* q, const u8* k_buf, const u8* v_buf,                                         \
-    const u32* slots, const u32* positions, const float* sinks,                               \
-    const u32* ids, const u8* unused_b, const u32* page_table, float* out,                    \
-    float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads,                                 \
-    u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode,                          \
-    u32 kept_mode, u32 kept_param, u32 page_shift, u32 page_mask, u32 picks) {                \
-    (void)unused_b;                                                                           \
-    (void)rel_win;                                                                            \
-    (void)rel_mode;                                                                           \
-    ListedArgs a{                                                                             \
-        q, k_buf, v_buf, slots, positions, sinks, ids, out,                                   \
-        FlashKept{kept_mode, kept_param, page_shift, page_mask, page_table},                  \
-        scale, rows, keys, heads, kv_heads, before, after, sink_mode, picks,                  \
-    };                                                                                        \
-    listed_rocm_body<DIM, FMT>(a);                                                            \
 }
 
 ROCM_SUNK_ENTRY(rocm_flash_sunk_64_f32, 64u, 0u, false, 2)
@@ -786,14 +468,5 @@ ROCM_SUNK_ENTRY(rocm_flash_sunk_128_fp8_rel, 128u, 2u, true, 2)
 ROCM_SUNK_ENTRY(rocm_flash_sunk_256_f32_rel, 256u, 0u, true, 1)
 ROCM_SUNK_ENTRY(rocm_flash_sunk_256_bf16_rel, 256u, 1u, true, 1)
 ROCM_SUNK_ENTRY(rocm_flash_sunk_256_fp8_rel, 256u, 2u, true, 1)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_64_f32, 64u, 0u, 2)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_64_bf16, 64u, 1u, 2)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_64_fp8, 64u, 2u, 2)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_128_f32, 128u, 0u, 2)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_128_bf16, 128u, 1u, 2)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_128_fp8, 128u, 2u, 2)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_256_f32, 256u, 0u, 1)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_256_bf16, 256u, 1u, 1)
-ROCM_LISTED_ENTRY(rocm_listed_gqa_256_fp8, 256u, 2u, 1)
 
 #endif  // defined(TESSERA_HIP)

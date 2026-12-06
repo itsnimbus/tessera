@@ -177,7 +177,7 @@ fn rocm_delta_parity() {
     let Some((settings, _)) = rocm_gpu_setup() else {
         return;
     };
-    let dev = Device::guess(&settings);
+    let dev = Device::guess(&settings).without("conv_silu_rocm");
     let mut rng = Noise(0xDE17_A128);
 
     // Decode, verify with a filler row, then chunked F32.
@@ -262,7 +262,9 @@ fn conv_graph(seqs: u64, width: u64, dilation: u32, post: &str) -> Graph {
 #[test]
 fn rocm_conv_selection() {
     for plat in [rdna3_platform(), rdna4_platform()] {
-        let dev = Device::guess(&Settings::default()).on(plat);
+        let dev = Device::guess(&Settings::default())
+            .on(plat)
+            .without("conv_silu_rocm");
         for (seqs, width, dil, rows, post, want) in [
             (8u64, 8192u64, 1u32, 1u64, "silu", "rocm_conv_t4_d1"),
             (8, 8192, 1, 2048, "silu", "rocm_conv_t4_d1"),
@@ -288,7 +290,7 @@ fn rocm_conv_parity() {
     let Some((settings, _)) = rocm_gpu_setup() else {
         return;
     };
-    let dev = Device::guess(&settings);
+    let dev = Device::guess(&settings).without("conv_silu_rocm");
     let mut rng = Noise(0xC047_1D35);
     let (seqs, width) = (2usize, 64usize);
     for (dil, rows, post) in [

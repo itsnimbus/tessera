@@ -53,8 +53,13 @@ fn picked_kept_graph(
     );
     let by = [&sl, &po];
     let (ka, va) = (k.append(&kk, by), v.append(&vk, by));
-    let scale = (dim as f32).sqrt().recip();
-    let out = m.attend_rows(Mask::Causal, scale, [&q, &ka, &va], by, Some(&ids));
+    let out = m.attend_rows(
+        Mask::Causal,
+        (dim as f32).sqrt().recip(),
+        [&q, &ka, &va],
+        by,
+        Some(&ids),
+    );
     m.finish([(Role::Logits, &out)])
 }
 
@@ -64,39 +69,43 @@ fn picked_decode_selects() {
     let g = picked_kept_graph(2, 8192, 16, 2, 256, 2048);
     for (rows, kv_form) in [
         (1u64, F32_FORM),
-        (4u64, F32_FORM),
-        (1u64, BF16_FORM),
-        (1u64, FP8_FORM),
+        (4, F32_FORM),
+        (1, BF16_FORM),
+        (1, FP8_FORM),
     ] {
-        let pins = Pins::default().kept(kv_form);
-        let dev = Device::default().on(plat.clone()).pinned(pins);
+        let dev = Device::default()
+            .on(plat.clone())
+            .pinned(Pins::default().kept(kv_form));
         let plan = lower(&g, 0, &[(Context, 4096), (Rows, rows)], &dev).unwrap();
         let rules: Vec<_> = plan.steps.iter().map(|s| s.rule).collect();
         assert!(
-            rules.contains(&"cuda_decode_sunk"),
+            rules.contains(&"cuda_decode_sunk") && !rules.contains(&"listed_attend"),
             "rows={rows} kv={} got {rules:?}",
             kv_form.name()
         );
-        assert!(
-            !rules.contains(&"listed_attend"),
-            "rows={rows} kv={} fell back to listed_attend: {rules:?}",
-            kv_form.name()
-        );
     }
-
-    // Picked decode obeys cuda_decode_sunk:max_rows.
-    let dev_def = Device::default().on(plat.clone());
-    let p_def = lower(&g, 0, &[(Context, 1024), (Rows, 8)], &dev_def).unwrap();
-    assert!(p_def.steps.iter().any(|s| s.rule == "cuda_decode_sunk"));
-    let mut dev_dn = dev_def;
-    dev_dn.knobs.parse("cuda_decode_sunk:max_rows=4").unwrap();
-    let p_dn = lower(&g, 0, &[(Context, 1024), (Rows, 8)], &dev_dn).unwrap();
-    assert!(p_dn.steps.iter().all(|s| s.rule != "cuda_decode_sunk"));
+    let mut dev = Device::default().on(plat);
+    assert!(
+        lower(&g, 0, &[(Context, 1024), (Rows, 8)], &dev)
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.rule == "cuda_decode_sunk")
+    );
+    dev.knobs.parse("cuda_decode_sunk:max_rows=4").unwrap();
+    assert!(
+        lower(&g, 0, &[(Context, 1024), (Rows, 8)], &dev)
+            .unwrap()
+            .steps
+            .iter()
+            .all(|s| s.rule != "cuda_decode_sunk")
+    );
 }
 
 fn draw_quant(shape: Vec<usize>, rng: &mut Noise, form: &'static dyn Stored) -> Tensor {
-    let n: usize = shape.iter().product();
-    let raw: Vec<f32> = (0..n).map(|_| rng.draw() * 0.4).collect();
+    let raw: Vec<f32> = (0..shape.iter().product())
+        .map(|_| rng.draw() * 0.4)
+        .collect();
     let vals = if form.name() == "f32" {
         raw
     } else {
@@ -149,28 +158,18 @@ fn picked_decode_cuda_parity() {
             knobs
                 .parse(&format!("cuda_decode_sunk:splits={splits}"))
                 .unwrap();
-            let recipe = Recipe {
-                shape: knobs,
-                ..Recipe::default()
-            };
-            let pins = Pins::default().kept(kv_form);
             let dev = Device::default()
                 .on(plat.clone())
-                .with(&recipe)
-                .pinned(pins);
+                .with(&Recipe {
+                    shape: knobs,
+                    ..Recipe::default()
+                })
+                .pinned(Pins::default().kept(kv_form));
             let plan = lower(&g, 0, &[(Context, 128), (Rows, rows as u64)], &dev).unwrap();
-            assert!(
-                plan.steps.iter().any(|s| s.rule == "cuda_decode_sunk"),
-                "missing cuda_decode_sunk for rows={rows} splits={splits}"
-            );
-            let mut runner = open(plan, &settings).unwrap();
-            let mut store = Store::default();
-            // Populate cached KV then test sparse and full picks.
+            assert!(plan.steps.iter().any(|s| s.rule == "cuda_decode_sunk"));
+            let (mut runner, mut store) = (open(plan, &settings).unwrap(), Store::default());
             let steps = if rows == 1 { 36usize } else { 18usize };
             for step in 0..steps {
-                let q_t = draw_quant(vec![rows, 16, 256], &mut rng, F32_FORM);
-                let k_t = draw_quant(vec![rows, 2, 256], &mut rng, kv_form);
-                let v_t = draw_quant(vec![rows, 2, 256], &mut rng, kv_form);
                 let (slots, pos): (Vec<u32>, Vec<u32>) = if rows == 1 {
                     (vec![0], vec![step as u32])
                 } else {
@@ -180,21 +179,19 @@ fn picked_decode_cuda_parity() {
                 let mut ids = vec![u32::MAX; rows * 32];
                 for r in 0..rows {
                     let cur = pos[r] as usize;
-                    if cur >= 31 && step + 1 == steps {
-                        for p in 0..32 {
-                            ids[r * 32 + p] = p as u32;
-                        }
+                    let (count, stride) = if cur >= 31 && step + 1 == steps {
+                        (32, 1)
                     } else {
-                        let count = (cur / 2 + 1).min(32);
-                        for p in 0..count {
-                            ids[r * 32 + p] = (p * 2) as u32;
-                        }
+                        ((cur / 2 + 1).min(32), 2)
+                    };
+                    for p in 0..count {
+                        ids[r * 32 + p] = (p * stride) as u32;
                     }
                 }
                 let inputs = [
-                    q_t,
-                    k_t,
-                    v_t,
+                    draw_quant(vec![rows, 16, 256], &mut rng, F32_FORM),
+                    draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
+                    draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
                     Tensor::u32(vec![rows], slots),
                     Tensor::u32(vec![rows], pos),
                     Tensor::u32(vec![rows, 32], ids),
@@ -205,70 +202,6 @@ fn picked_decode_cuda_parity() {
                 );
                 check_step(&g, &mut store, &mut *runner, &inputs, tol, &tag);
             }
-        }
-    }
-}
-
-#[test]
-fn rocm_listed_parity() {
-    let plat = test_platform("rocm", "gfx1151", 64 << 10);
-    let g = picked_kept_graph(2, 256, 16, 2, 256, 96);
-    for kv_form in [F32_FORM, BF16_FORM, FP8_FORM] {
-        let dev = Device::default()
-            .on(plat.clone())
-            .pinned(Pins::default().kept(kv_form));
-        let plan = lower(&g, 0, &[(Context, 160), (Rows, 24)], &dev).unwrap();
-        assert!(
-            plan.steps.iter().any(|s| s.rule == "listed_gqa_rocm"),
-            "kv={} missing listed_gqa_rocm",
-            kv_form.name()
-        );
-    }
-    let Some(settings) = (picked() == Some(Backend::Rocm))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-    else {
-        return;
-    };
-    let probe = lower(
-        &g,
-        0,
-        &[(Context, 160), (Rows, 24)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let live = open(probe, &settings).unwrap().platform();
-    let mut rng = Noise(0x95A0_E256);
-    for (kv_form, tol) in [(F32_FORM, 3e-2f32), (BF16_FORM, 4e-2), (FP8_FORM, 8e-2)] {
-        let dev = Device::default()
-            .on(live.clone())
-            .pinned(Pins::default().kept(kv_form));
-        let plan = lower(&g, 0, &[(Context, 160), (Rows, 24)], &dev).unwrap();
-        assert!(plan.steps.iter().any(|s| s.rule == "listed_gqa_rocm"));
-        let mut runner = open(plan, &settings).unwrap();
-        let mut store = Store::default();
-        for step in 0..5usize {
-            let rows = 24usize;
-            let slots: Vec<u32> = (0..rows).map(|r| (r % 2) as u32).collect();
-            let pos: Vec<u32> = (0..rows).map(|r| (step * 12 + r / 2) as u32).collect();
-            let mut ids = vec![u32::MAX; rows * 96];
-            for r in 0..rows {
-                let cur = pos[r] as usize;
-                let count = (cur + 1).min(96);
-                for p in 0..count {
-                    ids[r * 96 + p] = (cur + 1 - count + p) as u32;
-                }
-            }
-            let inputs = [
-                draw_quant(vec![rows, 16, 256], &mut rng, F32_FORM),
-                draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
-                draw_quant(vec![rows, 2, 256], &mut rng, kv_form),
-                Tensor::u32(vec![rows], slots),
-                Tensor::u32(vec![rows], pos),
-                Tensor::u32(vec![rows, 96], ids),
-            ];
-            let tag = format!("rocm listed kv={} step={step}", kv_form.name());
-            check_step(&g, &mut store, &mut *runner, &inputs, tol, &tag);
         }
     }
 }

@@ -437,6 +437,77 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
     m_max = m_new;
 }
 
+constexpr u32 SUNK_WARPS = 4u;
+constexpr u32 SUNK_BQ = SUNK_WARPS * 16u;
+constexpr u32 SUNK_THREADS = SUNK_WARPS * 32u;
+constexpr u32 SUNK_NONE = 0xffffffffu;
+
+template <u32 D>
+TESSERA_FN u32 sunk_swiz_d(u32 r, u32 c) {
+    return c ^ ((r & ((D >> 4u) - 1u)) << 3u);
+}
+
+// Loads one Q or K fragment from swizzled LDS.
+template <u32 R, u32 D>
+TESSERA_FN flash_frag sunk_frag(const _Float16 (&mat)[R][D], u32 row, u32 ks, u32 lane) {
+#if defined(__GFX12__)
+    flash_u32x4 v = *reinterpret_cast<const flash_u32x4*>(
+        &mat[row][sunk_swiz_d<D>(row, ks * 16u + prim::wmma_koff(lane))]);
+    return __builtin_bit_cast(flash_frag, v);
+#else
+    (void)lane;
+    flash_u32x4 lo = *reinterpret_cast<const flash_u32x4*>(&mat[row][sunk_swiz_d<D>(row, ks * 16u)]);
+    flash_u32x4 hi =
+        *reinterpret_cast<const flash_u32x4*>(&mat[row][sunk_swiz_d<D>(row, ks * 16u + 8u)]);
+    return __builtin_bit_cast(
+        flash_frag, flash_u32x8{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]});
+#endif
+}
+
+// Scores one 16-query warp tile from swizzled Q and K.
+template <u32 D, u32 NT_K, u32 BQ, u32 BK>
+TESSERA_FN void sunk_qk(const _Float16 (&s_q)[BQ][D], const _Float16 (&s_k)[BK][D], u32 q_local,
+                        u32 lane, bool on, flash_f32x8 sc[NT_K], u32 k_base = 0u) {
+    #pragma unroll
+    for (u32 nt = 0u; nt < NT_K; nt++) sc[nt] = (flash_f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    if (!on) return;
+    u32 col16 = lane & 15u;
+#if defined(__GFX12__)
+    #pragma unroll 4
+#else
+    #pragma nounroll
+#endif
+    for (u32 ks = 0u; ks < D / 16u; ks++) {
+        flash_frag qf = sunk_frag<BQ, D>(s_q, q_local, ks, lane);
+        #pragma unroll
+        for (u32 nt = 0u; nt < NT_K; nt++) {
+            flash_frag kf = sunk_frag<BK, D>(s_k, k_base + nt * 16u + col16, ks, lane);
+            sc[nt] = prim::mma_f16(sc[nt], kf, qf);
+        }
+    }
+}
+
+// Stages scaled Q rows into bank-conflict-free swizzled LDS.
+template <u32 D, u32 BQ>
+TESSERA_FN void sunk_stage_q(_Float16 (&s_q)[BQ][D], const float* q, u64 base, u64 stride,
+                             u32 live_q, float sc_l2, u32 tid) {
+    constexpr u32 Q_VECS = D / 4u;
+    constexpr u32 Q_TOT = BQ * Q_VECS;
+    #pragma nounroll
+    for (u32 idx = tid; idx < Q_TOT; idx += SUNK_THREADS) {
+        u32 qr = idx / Q_VECS;
+        u32 qc = (idx % Q_VECS) * 4u;
+        u32 q01 = 0u;
+        u32 q23 = 0u;
+        if (qr < live_q) {
+            float4 fv = *reinterpret_cast<const float4*>(q + base + u64(qr) * stride + qc);
+            q01 = flash_pack_f16(fv.x * sc_l2, fv.y * sc_l2);
+            q23 = flash_pack_f16(fv.z * sc_l2, fv.w * sc_l2);
+        }
+        *reinterpret_cast<uint2*>(&s_q[qr][sunk_swiz_d<D>(qr, qc)]) = make_uint2(q01, q23);
+    }
+}
+
 }  // namespace
 
 #endif

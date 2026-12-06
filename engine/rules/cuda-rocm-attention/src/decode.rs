@@ -35,7 +35,7 @@ pub(crate) fn rocm_bk(width: usize, rdna4: bool) -> usize {
 }
 
 /// Plan-scoped knob lookup target for ragged attention rules.
-pub(crate) fn decode_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
+pub fn decode_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
     Target {
         rows: tree.size(DimName::Rows).unwrap_or(rows as u64),
         chip: &tree.chip,
@@ -190,7 +190,7 @@ fn pick_splits(
 
 /// Shared ragged attention metadata for ROCm decode and prefill.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RaggedMeta {
+pub struct RaggedMeta {
     pub rows: Extent,
     pub keys: Extent,
     /// Slots the rows span, at most `rows`.
@@ -219,7 +219,7 @@ impl RaggedMeta {
         self.rows.most().div_ceil(self.segments)
     }
 
-    pub(crate) fn seen(&self) -> usize {
+    pub fn seen(&self) -> usize {
         let span = self
             .window
             .0
@@ -234,7 +234,7 @@ impl RaggedMeta {
         capped.max(1)
     }
 
-    pub(crate) fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
+    pub fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match input {
             0 => {
                 form.name()
@@ -319,7 +319,7 @@ pub(crate) fn parse_ragged_io(
     parse_ragged_with(tree, at, allow_bf16, false)
 }
 
-pub(crate) fn parse_ragged_with(
+pub fn parse_ragged_with(
     tree: &Tree,
     at: T,
     allow_bf16: bool,
@@ -652,12 +652,7 @@ fn merge_load(k: &DecodeMerge, _: usize) -> Option<Load> {
 }
 
 /// Launch args of the sunk decode and prefill kernels.
-pub(crate) fn sunk_args(
-    m: &RaggedMeta,
-    step: &Step,
-    splits: Option<usize>,
-    sink_mode: usize,
-) -> Vec<Arg> {
+pub fn sunk_args(m: &RaggedMeta, step: &Step, splits: Option<usize>, sink_mode: usize) -> Vec<Arg> {
     let (kmode, kparam, pshift, pmask) = kept_mode(m.kept, m.context).expect("checked kept");
     let mut args = m.buffer_args(step);
     args.extend([
