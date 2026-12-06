@@ -21,6 +21,7 @@ tessera_lower::knob_table! {
 
 const DEC_M1_COL_TILE: usize = 2;
 const DEC_COL_TILE: usize = 8;
+const ROCM_UP_MIX_SMEM: usize = (64 + 128) * 64 * 2;
 
 fn dec_col_tile(mr: usize) -> usize {
     if mr == 1 {
@@ -67,10 +68,15 @@ struct HcUpMix {
 }
 
 fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
-    let smem = dec_mr(k.rows, flag_bf16(k.flags, 0))
-        .map_or(UP_MIX_SMEM, |mr| mr * HC_STREAMS * dec_col_tile(mr) * 4);
+    let dec = dec_mr(k.rows, flag_bf16(k.flags, 0));
+    let smem = match (dec, k.rocm) {
+        (Some(mr), _) => mr * HC_STREAMS * dec_col_tile(mr) * 4,
+        (None, true) => ROCM_UP_MIX_SMEM,
+        (None, false) => UP_MIX_SMEM,
+    };
     let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
     Needs {
+        tile: k.rocm && dec.is_none(),
         bf16_tile: !k.rocm,
         ..needs(backend, smem, THREADS)
     }
@@ -175,7 +181,11 @@ fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
         reads,
         written,
         flight: 512.0,
-        group_bytes: UP_MIX_SMEM as f64,
+        group_bytes: if k.rocm {
+            ROCM_UP_MIX_SMEM
+        } else {
+            UP_MIX_SMEM
+        } as f64,
         trip: Ops {
             bf16_flops: (2 * 64 * 128 * 64 / THREADS) as f64,
             ..Ops::default()
@@ -265,10 +275,11 @@ fn check_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Strin
         ) else {
             continue;
         };
-        if rocm && dec_mr(rows, d_bf16).is_none() {
-            continue;
-        }
-        if dec_mr(rows, d_bf16).is_none() && !d_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
+        if !rocm
+            && dec_mr(rows, d_bf16).is_none()
+            && !d_bf16
+            && tree.compute_at(mat_id) != Compute::Bf16
+        {
             continue;
         }
         let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);

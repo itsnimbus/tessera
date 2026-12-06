@@ -20,6 +20,7 @@ const KERNELS: &[&str] = &[
     "fast_top_k",
     "norm_gate_cuda",
     "rocm_gate",
+    "rocm_hc_up_mix",
     "rocm_route",
     "shared_down_scaled_cuda",
     "shared_swiglu_cuda",

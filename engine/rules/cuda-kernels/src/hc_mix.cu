@@ -521,6 +521,149 @@ TESSERA_FN void hc_up_mix_body(
         hc_st_out8(out_p, u64(row) * u64(hidden) + u64(col), out_bf16, s0, s1);
     }
 }
+#elif defined(TESSERA_HIP)
+TESSERA_FN u32 rocm_pack2(float a, float b) {
+    u32 ba = __float_as_uint(a);
+    u32 bb = __float_as_uint(b);
+    ba += 0x7FFFu + ((ba >> 16u) & 1u);
+    bb += 0x7FFFu + ((bb >> 16u) & 1u);
+    return __builtin_amdgcn_perm(bb, ba, 0x07060302u);
+}
+
+TESSERA_FN prim::wmma_bf16 rocm_bf16_frag(const short row_p[64], u32 sw, u32 kk, u32 lane) {
+#if defined(__GFX12__)
+    uint4 v = *reinterpret_cast<const uint4*>(&row_p[(kk + prim::wmma_koff(lane)) ^ sw]);
+    return __builtin_bit_cast(prim::wmma_bf16, v);
+#else
+    (void)lane;
+    uint4 lo = *reinterpret_cast<const uint4*>(&row_p[kk ^ sw]);
+    uint4 hi = *reinterpret_cast<const uint4*>(&row_p[(kk + 8u) ^ sw]);
+    u32 v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    return __builtin_bit_cast(prim::wmma_bf16, v);
+#endif
+}
+
+template <bool DOWN_BF16>
+TESSERA_FN void rocm_up_mix(
+    const void* __restrict__ down_p,
+    const u16* __restrict__ w_up,
+    const void* __restrict__ hn_p,
+    void* __restrict__ out_p,
+    u32 m,
+    u32 hidden,
+    u32 k,
+    bool hn_bf16,
+    bool out_bf16) {
+    static_assert(HCM_THREADS == 256, "rocm_up_mix assumes 256 threads");
+    alignas(16) __shared__ short s_x[64][64];
+    alignas(16) __shared__ short s_w[128][64];
+
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 wm_id = warp >> 1u, wn_id = warp & 1u;
+    u32 lane16 = lane & 15u, half_r = lane >> 4u;
+    u32 c0 = blockIdx.x << 5u, r0 = blockIdx.y << 6u;
+    if (r0 >= m) return;
+
+    u32 x_tr = DOWN_BF16 ? (tid >> 3u) : (tid >> 4u);
+    u32 x_tc = DOWN_BF16 ? ((tid & 7u) << 3u) : ((tid & 15u) << 2u);
+    u32 w_tr = tid >> 3u, w_tc = (tid & 7u) << 3u;
+    u32 lsw = (lane16 & 7u) << 3u;
+    u32 xr = wm_id * 16u + lane16;
+    u32 w_base = (wn_id << 6u) | lane16;
+
+    prim::wmma_f32 acc[4] = {};
+    float4 rx[4];
+    uint4 rxb[2], rw[4];
+
+    auto fetch = [&](u32 kb) {
+        if constexpr (DOWN_BF16) {
+            const u16* xb = static_cast<const u16*>(down_p);
+#pragma unroll
+            for (u32 s = 0u; s < 2u; s++) {
+                u32 row = r0 + s * 32u + x_tr, ck = kb + x_tc;
+                rxb[s] = (row < m && ck < k)
+                    ? *reinterpret_cast<const uint4*>(xb + u64(row) * k + ck)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else {
+            const float* xp = static_cast<const float*>(down_p);
+#pragma unroll
+            for (u32 s = 0u; s < 4u; s++) {
+                u32 row = r0 + s * 16u + x_tr, ck = kb + x_tc;
+                rx[s] = (row < m && ck < k)
+                    ? *reinterpret_cast<const float4*>(xp + u64(row) * k + ck)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+#pragma unroll
+        for (u32 s = 0u; s < 4u; s++) {
+            u32 cl = s * 32u + w_tr;
+            u32 col = c0 + ((cl >> 6u) << 4u) + (cl & 15u);
+            u32 hh = (cl >> 4u) & 3u, ck = kb + w_tc;
+            u64 wr = u64(hh) * u64(hidden) + u64(col);
+            rw[s] = (col < hidden && ck < k)
+                ? *reinterpret_cast<const uint4*>(w_up + wr * k + ck)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    if (k > 0u) fetch(0u);
+    for (u32 kb = 0u; kb < k; kb += 64u) {
+        if constexpr (DOWN_BF16) {
+#pragma unroll
+            for (u32 s = 0u; s < 2u; s++) {
+                u32 rl = s * 32u + x_tr;
+                *reinterpret_cast<uint4*>(&s_x[rl][x_tc ^ ((rl & 7u) << 3u)]) = rxb[s];
+            }
+        } else {
+#pragma unroll
+            for (u32 s = 0u; s < 4u; s++) {
+                u32 rl = s * 16u + x_tr;
+                *reinterpret_cast<uint2*>(&s_x[rl][x_tc ^ ((rl & 7u) << 3u)]) = make_uint2(
+                    rocm_pack2(rx[s].x, rx[s].y), rocm_pack2(rx[s].z, rx[s].w));
+            }
+        }
+#pragma unroll
+        for (u32 s = 0u; s < 4u; s++) {
+            u32 cl = s * 32u + w_tr;
+            *reinterpret_cast<uint4*>(&s_w[cl][w_tc ^ ((cl & 7u) << 3u)]) = rw[s];
+        }
+        prim::lds_barrier();
+        bool has_nxt = kb + 64u < k;
+        if (has_nxt) fetch(kb + 64u);
+#pragma clang loop unroll(disable)
+        for (u32 kk = 0u; kk < 64u; kk += 16u) {
+            prim::wmma_bf16 xh = rocm_bf16_frag(s_x[xr], lsw, kk, lane);
+#pragma unroll
+            for (u32 hh = 0u; hh < 4u; hh++) {
+                prim::wmma_bf16 wh = rocm_bf16_frag(s_w[w_base | (hh << 4u)], lsw, kk, lane);
+                acc[hh] = prim::mma_bf16(acc[hh], xh, wh);
+            }
+        }
+        if (has_nxt) prim::lds_barrier();
+    }
+
+    u32 col = c0 + (wn_id << 4u) + lane16;
+    if (col < hidden) {
+        u32 rm = r0 + (wm_id << 4u);
+#pragma unroll
+        for (u32 e = 0u; e < 8u; e++) {
+            u32 row = rm + prim::wmma_row(half_r, e);
+            if (row < m) {
+                u64 hb = u64(row) * 4ull * u64(hidden) + u64(col);
+                float sum = 0.0f;
+#pragma unroll
+                for (u32 hh = 0u; hh < 4u; hh++) {
+                    u64 hi = hb + u64(hh) * u64(hidden);
+                    float hv = hn_bf16 ? prim::from_bf16(static_cast<const u16*>(hn_p)[hi])
+                                       : static_cast<const float*>(hn_p)[hi];
+                    sum = fmaf(hv, hc_sig(acc[hh][e]), sum);
+                }
+                hc_store1(out_p, u64(row) * u64(hidden) + u64(col), sum * 0.25f, out_bf16);
+            }
+        }
+    }
+}
 #endif
 
 TESSERA_FN uint4 hc_ld_u4_nc(const u16* p) {
@@ -757,6 +900,20 @@ HC_UP_DEF(cuda_hc_up_mix_bf16, true)
 #define HC_UP_DEC_BOUNDS __launch_bounds__(HCM_THREADS) __attribute__((amdgpu_waves_per_eu(HCM_DEC_WAVES, 16)))
 #else
 #define HC_UP_DEC_BOUNDS __launch_bounds__(HCM_THREADS)
+#endif
+
+#if defined(TESSERA_HIP)
+#define HC_UP_ROCM_DEF(NAME, DB)                                                                  \
+    extern "C" __global__ HC_UP_DEC_BOUNDS void NAME(                                             \
+        const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
+        const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
+        u32 flags) {                                                                              \
+        rocm_up_mix<DB>(                                                                          \
+            down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u);     \
+    }
+HC_UP_ROCM_DEF(cuda_hc_up_mix_f32, false)
+HC_UP_ROCM_DEF(cuda_hc_up_mix_bf16, true)
+#undef HC_UP_ROCM_DEF
 #endif
 
 #define HC_UP_DEC_M1_DEF(NAME, DB)                                                                \
