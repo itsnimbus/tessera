@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.6.2](https://github.com/kindlingai/tessera/compare/v0.6.1...v0.6.2) (2026-12-06)
+
+
+### Features
+
+* **moe:** add overlapping-window balanced EP mode (--moe ep+&lt;extra&gt;) ([#2158](https://github.com/kindlingai/tessera/issues/2158)) ([390075c](https://github.com/kindlingai/tessera/commit/390075c523e4b9c16f48e356cb390546a94da42a))
+* **rules:** scope Metal and Intel knob tables to plan Rows ([#2217](https://github.com/kindlingai/tessera/issues/2217)) ([5e35e8b](https://github.com/kindlingai/tessera/commit/5e35e8b467d703331769d76c51af4f01b720a64d))
+* **rules:** scope tessera-rules knob tables to plan Rows ([#2090](https://github.com/kindlingai/tessera/issues/2090)) ([af327f2](https://github.com/kindlingai/tessera/commit/af327f24fcf96b241a3bbc5d62a4ecc738fb9016))
+* **trellis:** serve dense mul1-f16 trellis at K2 to K6 ([#2051](https://github.com/kindlingai/tessera/issues/2051)) ([98216b2](https://github.com/kindlingai/tessera/commit/98216b23406b333f7a460b2aab4536052d5b561f))
+
+
+### Bug Fixes
+
+* **device-grid:** count intel p2p waits in spins not ticks ([#1951](https://github.com/kindlingai/tessera/issues/1951)) ([1b381cb](https://github.com/kindlingai/tessera/commit/1b381cbc55e8671696439455e2ef040951f045eb))
+* **hooks:** remove unused mtp_row_bucket re-export in spec_len ([#2215](https://github.com/kindlingai/tessera/issues/2215)) ([70ad3fd](https://github.com/kindlingai/tessera/commit/70ad3fd8b0e17df2cbc1b5493cd6165a609f1c38))
+* **plan:** cost Mix as measured on GB10 large-batch MoE prefill ([#2048](https://github.com/kindlingai/tessera/issues/2048)) ([df787db](https://github.com/kindlingai/tessera/commit/df787db280eb027aebca87b13f8bdfb81334e8dd))
+* **testkit:** make max_abs_diff refuse a NaN difference ([#2223](https://github.com/kindlingai/tessera/issues/2223)) ([b8d2c12](https://github.com/kindlingai/tessera/commit/b8d2c12c4452d72f70300615af8f68a4dc23cc1b))
+* **tune:** support --help on task commands and fingerprint plans for threshold no-op skipping ([#2074](https://github.com/kindlingai/tessera/issues/2074)) ([a6d6b83](https://github.com/kindlingai/tessera/commit/a6d6b83dc2c53572cfb1c1f95cf2ddaae85fb885))
+
+
+### Performance
+
+* **cuda-rocm-attention:** split fast_delta decode/verify over value columns and vectorize state I/O ([#2207](https://github.com/kindlingai/tessera/issues/2207)) ([0fdd405](https://github.com/kindlingai/tessera/commit/0fdd405022c77a0d866f80a48de03278650848f6))
+* **models:** split CUDA kernel check into nvcc -ptx and ptxas -O1 with PTX cache ([#2220](https://github.com/kindlingai/tessera/issues/2220)) ([2bfd726](https://github.com/kindlingai/tessera/commit/2bfd726cb7be87faf13484411094b71f72690e44))
+* **rocm-linear:** add FP16 WMMA chunkwise WY prefill for Gated DeltaNet ([#2201](https://github.com/kindlingai/tessera/issues/2201)) ([192be42](https://github.com/kindlingai/tessera/commit/192be428c346947e87d6e9a63b321223b39b04b0))
+* **trellis:** opt-in single prep slot for fused MoE prefill ([#1866](https://github.com/kindlingai/tessera/issues/1866)) ([83a4e5d](https://github.com/kindlingai/tessera/commit/83a4e5d1bc621a61b1a99bd030b01f0312b96e26))
+
 ## [0.6.1](https://github.com/kindlingai/tessera/compare/v0.6.0...v0.6.1) (2026-12-06)
 
 
