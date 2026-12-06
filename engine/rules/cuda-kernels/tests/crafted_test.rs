@@ -697,11 +697,7 @@ mod narrow {
                 &s,
             );
             let got = got[0].floats().unwrap();
-            let off = got
-                .iter()
-                .zip(&want)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0, f32::max);
+            let off = tessera_testkit::max_abs_diff(got, &want);
             assert!(off <= 1e-6, "rows={rows} off={off:e}");
         }
     }

@@ -4,7 +4,7 @@ use tessera_graph::{Graph, verify};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_models_core::{Stack, Steps};
 use tessera_models_moe::hy4::{Config, KflyMeldConfig, KflyMeldMode, PlainLatent, stepper};
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 
 fn kfly_small_cfg(mode: Option<KflyMeldMode>) -> Config {
     let mut c = Config::hy4_small();
@@ -196,11 +196,7 @@ fn kfly_l3_exact_taps() {
     let lp = out_plain[1].floats().unwrap();
     let lm = out_meld[1].floats().unwrap();
     assert_eq!(lp.len(), lm.len());
-    let max_logit_diff = lp
-        .iter()
-        .zip(lm)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_logit_diff = max_abs_diff(lp, lm);
     assert!(
         max_logit_diff < 1e-5,
         "target logit drift too high: {max_logit_diff}"

@@ -1,7 +1,7 @@
 use tessera_cpu as _;
 use tessera_graph::{Act, Dim, DimName::Rows};
 use tessera_lower::{Device, Pick, Pins, Settings};
-use tessera_testkit::{Noise, graphs, weights};
+use tessera_testkit::{Noise, graphs, max_abs_diff, weights};
 
 /// Compiled `cpu_tiled` matches `cpu_dense` across float forms.
 #[test]
@@ -40,13 +40,7 @@ fn tiled_matches_forms() {
         };
         let want = run(dense_plan);
         let got = run(tiled_plan);
-        let off = got
-            .floats()
-            .unwrap()
-            .iter()
-            .zip(want.floats().unwrap())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
         assert!(off < 1e-4, "{name}: off by {off:e}");
     }
 }

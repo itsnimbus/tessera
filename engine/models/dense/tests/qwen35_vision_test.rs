@@ -3,7 +3,7 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_models_core::keys::{Keys, Offered};
 use tessera_models_dense::qwen35::{Config, mtp_tap_layer, small, stepper, stepper_host_embed};
 use tessera_models_encoders::qwen3_vl::{VisionConfig, vision_program};
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 use tessera_trace::Linear;
 
 #[test]
@@ -93,11 +93,7 @@ fn qwen35_multimodal_parity() {
         vec![1.0; rows],
     );
     let (base_f, same_f) = (base[1].floats().unwrap(), same[1].floats().unwrap());
-    let max_diff = base_f
-        .iter()
-        .zip(same_f)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = max_abs_diff(base_f, same_f);
     assert!(
         base_f.len() == same_f.len() && max_diff < 1e-5,
         "diff {max_diff}"

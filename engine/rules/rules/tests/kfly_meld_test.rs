@@ -9,7 +9,7 @@ use tessera_lower::{Device, Limits, Pins, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Dim, DimExpr, EntryKind, Model, Port, Role, TensorType};
 
 fn graph(meld_w: u64, tail: u64, l3: bool, sign: bool, dt: DType) -> Graph {
@@ -209,11 +209,7 @@ fn kfly_meld_parity() {
             got[0].view().to_f32().unwrap(),
             want[0].view().to_f32().unwrap(),
         );
-        let max_d = gv
-            .iter()
-            .zip(&wv)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let max_d = max_abs_diff(&gv, &wv);
         let cos = cosine_f32(&gv, &wv);
         let (tol, mc) = if dt == DType::Bf16 {
             (4e-2, 0.9995)

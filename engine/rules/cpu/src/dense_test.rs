@@ -2,7 +2,7 @@ use crate::dense::TILED_RULE;
 use tessera_graph::{Act, Dim, DimName::Rows};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Pick, Settings};
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 
 /// CPU row stages after a product match the interpreter.
 #[test]
@@ -40,8 +40,7 @@ fn cpu_row_stages() {
         }
         let feeds: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let got = runner.run(&feeds).unwrap().remove(0);
-        let pairs = got.floats().unwrap().iter().zip(want[0].floats().unwrap());
-        let off = pairs.map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(off < 1e-4, "{act:?}: off by {off:e}");
     }
 }
@@ -83,13 +82,7 @@ fn cpu_rms_parity() {
                 runner.load(at as u32, w.view()).unwrap();
             }
             let got = runner.run(&feeds).unwrap().remove(0);
-            let off = got
-                .floats()
-                .unwrap()
-                .iter()
-                .zip(want[0].floats().unwrap())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
             assert!(off < 1e-4, "width={width}: off by {off:e}");
         }
     }

@@ -8,7 +8,7 @@ use tessera_engine::testing::{
 };
 use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Row, Settings, Tensor};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 
 fn push_rows(out: &mut Vec<Row>, slot: u32, seq: &[u32], range: std::ops::Range<usize>) {
     for (t, &token) in seq[range.clone()].iter().enumerate() {
@@ -345,13 +345,10 @@ fn commit_rows_multi() {
         assert_eq!(bits(&spec.recurrent_state().unwrap()), before);
         spec.commit_rows(&keep).unwrap();
         plain.step_taps(&plain_rows).unwrap();
-        let diff = spec
-            .recurrent_state()
-            .unwrap()
-            .iter()
-            .zip(plain.recurrent_state().unwrap())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let diff = max_abs_diff(
+            &spec.recurrent_state().unwrap(),
+            &plain.recurrent_state().unwrap(),
+        );
         assert!(diff < 1e-5, "recurrent state diff {diff}");
     }
 }
@@ -433,11 +430,7 @@ fn dense_qsa_matches_forward() {
         vec![0.0; 2 * ctx * hidden],
         vec![1.0; 2 * ctx],
     );
-    let max_diag = plain_logits
-        .iter()
-        .zip(&diag)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_diag = max_abs_diff(plain_logits, &diag);
     assert!(max_diag < 1e-5, "diagonal mrope parity diff {max_diag}");
 
     // Visual span in slot 0 tests 3D M-RoPE and QSA.
@@ -477,11 +470,7 @@ fn dense_qsa_matches_forward() {
         bits(&mm_logits)
     );
     let flat = run_mm(toks, diag_mr, embeds, mask);
-    let shift = mm_logits
-        .iter()
-        .zip(&flat)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let shift = max_abs_diff(&mm_logits, &flat);
     assert!(shift > 1e-3, "3D M-RoPE should shift logits");
     for settings in runs() {
         let mut engine = open_target(&mm_step, &w, 16, &settings);

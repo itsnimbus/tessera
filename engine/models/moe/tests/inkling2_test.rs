@@ -387,12 +387,9 @@ fn tokens(seq: u32, n: usize) -> Vec<u32> {
 }
 
 fn worst(got: &[f32], want: &Mat) -> f32 {
-    let flat = want.iter().flatten();
-    assert_eq!(got.len(), flat.clone().count());
-    got.iter()
-        .zip(flat)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max)
+    let flat: Vec<f32> = want.iter().flatten().copied().collect();
+    assert_eq!(got.len(), flat.len());
+    max_abs_diff(got, &flat)
 }
 
 #[test]

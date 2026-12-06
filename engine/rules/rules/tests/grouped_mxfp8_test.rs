@@ -9,7 +9,7 @@ use tessera_lower::{Device, Knobs, Pins, Recipe, Source, Weight, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Model, PathSeg};
 
 fn trace_grouped_moe(fused: bool, exps: u64, topk: u64, n: u64, k: u64) -> Graph {
@@ -127,11 +127,7 @@ fn grouped_mxfp8_cuda_parity() {
                     let got = rt.run(&views).unwrap().remove(0);
                     let exp = run(&g, &ref_w, 0, &ins).unwrap().remove(0);
                     let (gv, ev) = (got.floats().unwrap(), exp.floats().unwrap());
-                    let max_abs = gv
-                        .iter()
-                        .zip(ev.iter())
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0f32, f32::max);
+                    let max_abs = max_abs_diff(gv, ev);
                     let cos = cosine_f32(gv, ev);
                     assert!(
                         max_abs < 3e-2 && cos > 0.9999,

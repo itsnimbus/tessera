@@ -10,7 +10,7 @@ use tessera_models_core::Stack;
 use tessera_models_dense::dflash::{self, TargetSpec};
 use tessera_models_dense::qwen4_exp::{Config, KflyMeldConfig, KflyMeldMode, Moe, stepper};
 use tessera_rules as _;
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 use tessera_trace::Norm;
 
 fn qwen4_kfly_cfg(with_kfly: bool) -> Config {
@@ -120,13 +120,7 @@ fn qwen4_kfly_taps_parity() {
     let out_p = run_kept(&g_plain, &w_plain, &mut Store::default(), 0, &ins).expect("plain");
     let out_m = run_kept(&g_meld, &w_meld, &mut Store::default(), 0, &ins).expect("meld");
 
-    let max_ld = out_p[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(out_m[1].floats().unwrap())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_ld = max_abs_diff(out_p[1].floats().unwrap(), out_m[1].floats().unwrap());
     assert!(max_ld < 1e-5, "target logit drift: {max_ld}");
 
     let (tp, tm, half) = (

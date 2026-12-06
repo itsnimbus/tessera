@@ -12,7 +12,7 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Device, Limits, Pins, Plan, Platform, Source, lower};
 use tessera_testkit::graphs::picked_ffn;
-use tessera_testkit::{Noise, cosine_f32};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 const EXPS: usize = 8;
 const TOPK: usize = 4;
@@ -139,11 +139,7 @@ fn bm64_gpu_parity() {
                 let f128 = y128.floats().unwrap();
                 let f64 = y64.floats().unwrap();
                 let fref = want[0].floats().unwrap();
-                let max_diff = f128
-                    .iter()
-                    .zip(f64.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                let max_diff = max_abs_diff(f128, f64);
                 let cos_pair = cosine_f32(f128, f64);
                 let cos_ref = cosine_f32(f64, fref);
                 assert!(
