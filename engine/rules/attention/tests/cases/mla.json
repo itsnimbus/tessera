@@ -47,5 +47,25 @@
     "spread": [],
     "want": {"kernel": "mla_kv_scatter"},
     "tol": {"abs": 0.0001, "peak": 0.0}
+  },
+  {
+    "name": "mla_kv_scatter_plain_barred",
+    "graph": {"mla_kv": {"seqs": 4, "max_rows": 64, "context": 64, "heads": 2, "latent": 32, "rope": 16, "pairs": "Adjacent"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 10},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "bar": ["mla_kv_scatter"],
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2], "positions": [1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6], "sizes": {"Context": 9}},
+      {"slots": [0, 1, 3, 3, 3], "positions": [9, 5, 0, 1, 2], "sizes": {"Context": 10}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "mla_kv_scatter_plain"},
+    "tol": {"abs": 0.0001, "peak": 0.0}
   }
 ]

@@ -13,5 +13,21 @@
     "spread": [],
     "want": {"kernel": "attend"},
     "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "attend_causal_whole_flash_favored",
+    "graph": {"attend": {"seqs": 4, "max_rows": 128, "context": 256, "heads": 4, "head_dim": 64, "mask": "Causal", "scale": 0.125}},
+    "sizes": {"Seqs": 2, "Rows": 70, "Context": 93},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "flash"},
+    "tol": {"abs": 0.001, "peak": 0.0}
   }
 ]

@@ -113,7 +113,10 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
                 Vec::new()
             }
         };
-        won.extend(&picked);
+        // A favored rule wins by fiat.
+        if case.favor.is_none() {
+            won.extend(&picked);
+        }
         if needs_gpu(case) {
             owed.extend(&picked);
         }
@@ -306,10 +309,12 @@ fn groups(cases: &[Case]) -> Vec<Group> {
             want = format!("{want} {:?} {:?}", case.sizes, case.platform);
         }
         let sig = format!(
-            "{want} | {:?} {:?} [{}] {} calls {} {}",
+            "{want} | {:?} {:?} [{}] {:?} {:?} {} calls {} {}",
             case.pins,
             case.compute,
             case.knobs.join(" "),
+            case.favor,
+            case.bar,
             case.layout,
             case.calls.len(),
             case.arch()

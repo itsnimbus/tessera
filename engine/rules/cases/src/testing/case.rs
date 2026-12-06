@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use tessera_graph::DimName;
 use tessera_lower::form::{Load, kept_writable, named};
-use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept};
+use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept, rules};
 use tessera_run_device::testing::host;
 use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
@@ -29,6 +29,12 @@ pub struct Case {
     pub pins: PinSet,
     pub compute: Compute,
     pub knobs: Vec<String>,
+    /// Rule to choose where it fits. Its wins never count.
+    #[serde(default)]
+    pub favor: Option<String>,
+    /// Kernel names never to choose.
+    #[serde(default)]
+    pub bar: Vec<String>,
     /// Where kept rows lie, a `kept` layout name.
     pub layout: String,
     /// Calls in order over shared kept rows. None runs once.
@@ -487,12 +493,23 @@ impl Case {
         Ok(out)
     }
 
-    /// Adds the case's pins, compute and knobs to `base`.
+    /// Adds pins, compute, knobs, favor and bars to `base`.
     pub fn tune(&self, base: Device) -> Result<Device, String> {
         let mut dev = base.pinned(self.pins.pins()?).with_compute(self.compute);
         dev.kept = kept::named(&self.layout).ok_or(format!("no layout {}", self.layout))?;
         for knob in &self.knobs {
             dev.knobs.parse(knob)?;
+        }
+        if let Some(rule) = &self.favor {
+            if !rules().iter().any(|r| r.name == rule) {
+                return Err(format!(
+                    "favor names {rule}, which is not a registered rule"
+                ));
+            }
+            dev = dev.favoring(rule.as_str());
+        }
+        for kernel in &self.bar {
+            dev = dev.without(kernel.as_str());
         }
         Ok(dev)
     }
