@@ -98,7 +98,7 @@ fn check_batch_isolation(
     let ev_a = run_batch_one(batch, vis_req(prompt, 5, Some(r.vis_a.clone())));
     assert_eq!(collect_ids(&ev_a), r.want_a);
     let ev_b = run_batch_one(batch, vis_req(prompt, 5, Some(r.vis_b.clone())));
-    assert_eq!(kept_count(&ev_b), 0, "visual must not reuse image KV");
+    assert!(kept_count(&ev_b) <= 2, "visual must not reuse image KV");
     assert_eq!(collect_ids(&ev_b), r.want_b);
     let ev_t = run_batch_one(batch, req(text, 5));
     assert!(kept_count(&ev_t) <= 2, "kept must stop at pos=2");
@@ -470,6 +470,10 @@ pub fn dual_multimodal_tp() {
         .with_prefill_chunk(3);
     dual_batch.reuse();
     check_batch_isolation(&mut dual_batch, &prompt, &prompt_text, &r);
+    let _ = run_batch_one(&mut dual_batch, vis_req(&prompt, 5, Some(r.vis_a.clone())));
+    let ev_a2 = run_batch_one(&mut dual_batch, vis_req(&prompt, 5, Some(r.vis_a.clone())));
+    assert!(kept_count(&ev_a2) > 2, "same image reuses past span");
+    assert_eq!(collect_ids(&ev_a2), r.want_a);
 
     let (tg_f, dg_f, mg_f, s_f) = (
         t_graph.clone(),

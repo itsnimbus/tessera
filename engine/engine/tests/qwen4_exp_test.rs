@@ -370,7 +370,7 @@ fn dense_qsa_matches_forward() {
     }
 }
 
-/// Visual cuts drop exact reuse and bad IDs return false.
+/// Rejects visual state under a text continuation.
 #[test]
 fn visual_cut_clears() {
     use tessera_engine::{Recipe, VisualPrompt, VisualSpan};
@@ -402,7 +402,7 @@ fn visual_cut_clears() {
     assert!(!probe.copy_state(0, u32::MAX, true).unwrap());
     assert!(!probe.copy_state(0, u32::MAX, false).unwrap());
 
-    // Retire path: visual cut drops exact entry before text-only admission.
+    // Only rows before the image match.
     let mut recipe = Recipe::default();
     recipe.share_kept(1);
     let page = recipe.kept.page().expect("paged layout");
@@ -425,14 +425,14 @@ fn visual_cut_clears() {
     assert!(!collect_ids(&rx0.try_iter().collect::<Vec<_>>()).is_empty());
     let text_q = vec![1u32, 2, 3, 4, 20, 21];
     let ev = answer(&mut b1, text_q.clone());
-    assert_eq!(kept_k(&ev), None);
+    assert!(kept_k(&ev).unwrap_or(0) <= 4);
     let exp = collect_ids(&answer(
         &mut Batch::new(&mut open(), Box::new(Fair)),
         text_q.clone(),
     ));
     assert_eq!(collect_ids(&ev), exp);
 
-    // Pause path: preempting a visual request clears exact reuse too.
+    // Pause and resume isolate visual state from text keys.
     let mut e2 = open();
     let mut b2 = Batch::new(&mut e2, Box::new(Fair));
     b2.reuse();
@@ -449,7 +449,7 @@ fn visual_cut_clears() {
     assert!(!collect_ids(&rxa.try_iter().collect::<Vec<_>>()).is_empty());
     assert!(!collect_ids(&rxb.try_iter().collect::<Vec<_>>()).is_empty());
     let ev2 = answer(&mut b2, text_q);
-    assert_eq!(kept_k(&ev2), None);
+    assert!(kept_k(&ev2).unwrap_or(0) <= 4);
     assert_eq!(collect_ids(&ev2), exp);
 }
 

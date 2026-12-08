@@ -43,6 +43,7 @@ pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use sample::{Sampler, ThinkLimit, ThinkPhase, Thought};
 pub use slot_snaps::{SlotSnaps, release_snaps};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
+pub use visual::match_key;
 
 /// One image placeholder span inside a prompt token sequence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

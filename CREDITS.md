@@ -13,3 +13,4 @@ tessera is brought to you by the following contributors:
 - Ryan Purdy (@imryanpurdy, X: @realryanpurdy)
 - knapcio (@knapcio, X: @majewskizby)
 - maxious (@maxious, X: @maxious)
+- itsnimbus (@itsnimbus)

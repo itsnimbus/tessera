@@ -4,7 +4,7 @@ use super::{Batch, Policy, Seq};
 use crate::kept::Kept;
 use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
 use crate::{Engine, Error, Event, Reason, Row};
-use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT};
+use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks};
 use tessera_lower::module::Target;
 
 tessera_registry::knob_table! {
@@ -288,38 +288,43 @@ impl Batch<'_> {
         Ok(())
     }
 
-    /// Releases `slot`, dropping exact state on visual cuts.
+    /// Releases a slot and retains reusable rows.
     pub(super) fn release_slot(
         &mut self,
         slot: u32,
         mut history: Vec<u32>,
         mut snaps: Vec<(usize, u32)>,
-        written: usize,
+        (written, visual): (usize, Option<&tessera_engine_hooks::VisualPrompt>),
     ) {
         self.coalesce_cuts[slot as usize].clear();
         self.engine.set_slot_visual(slot, None);
         let exact = self.exact_reuse();
+        let text_end = super::visual_cut(visual, history.len());
+        let matched = visual.filter(|_| self.engine.rank().is_none());
+        if matched.is_none() {
+            history.truncate(text_end);
+        }
         if exact && history.len() < written {
             history.clear();
             snaps.clear();
         }
         if !self.engine.stateful() {
+            let spill_end = text_end.min(history.len());
             self.engine
-                .spill_kv(self.kept.as_ref(), slot, &history, true);
+                .spill_kv(self.kept.as_ref(), slot, &history[..spill_end], true);
         }
-        match &mut self.kept {
-            Some(kept) if exact => {
-                kept.finish_exact_snaps(slot, history, snaps, written);
+        if let Some(kept) = &mut self.kept {
+            if !exact && self.engine.stateful() {
+                history.clear();
             }
-            Some(kept) => {
-                let kept_hist = if self.engine.stateful() {
-                    Vec::new()
-                } else {
-                    history
-                };
-                kept.finish(slot, kept_hist);
+            let key = tessera_engine_hooks::match_key(&history, matched).unwrap_or_default();
+            if exact {
+                kept.finish_exact_key(slot, key, snaps, (0, written));
+            } else {
+                kept.finish_key(slot, key);
             }
-            None => self.free.push(slot),
+        } else {
+            self.free.push(slot);
         }
         tessera_engine_hooks::release_snaps(&mut *self.engine, self.kept.as_mut(), slot);
     }
@@ -430,4 +435,19 @@ impl Seq {
     fn bulk(&self) -> bool {
         self.refeed.saturating_sub(self.fed) > 1
     }
+}
+
+/// Launch row limit when `graph` uses sliding KV rings.
+pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
+    let any = (0..graph.kept.len() as u32).any(|i| tessera_lower::sliding_ring(graph, i).is_some());
+    if !any {
+        return 0;
+    }
+    graph
+        .dims
+        .iter()
+        .find(|d| d.name == tessera_graph::DimName::Rows)
+        .map_or(tessera_lower::RING_CHUNK, |d| {
+            (d.size.max() as usize).min(tessera_lower::RING_CHUNK)
+        })
 }

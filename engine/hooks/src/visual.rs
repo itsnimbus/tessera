@@ -1,6 +1,7 @@
 //! Multimodal visual embedding and 3D M-RoPE input packing.
 
 use crate::{Row, VisualPrompt};
+use sha2::{Digest, Sha256};
 use tessera_graph::{Graph, Port, Role};
 use tessera_interp::Tensor;
 
@@ -107,4 +108,52 @@ pub fn fill_port(
         }
         _ => fill_mask(slot_visual, rows, filled, order),
     }
+}
+
+/// Builds match-only keys for retained rows.
+pub fn match_key(tokens: &[u32], visual: Option<&VisualPrompt>) -> Option<Vec<u128>> {
+    let mut key: Vec<u128> = tokens.iter().copied().map(u128::from).collect();
+    let Some(visual) = visual else {
+        return Some(key);
+    };
+    if visual.hidden == 0 || visual.spans.is_empty() {
+        return None;
+    }
+    let mut end = 0;
+    for span in &visual.spans {
+        let pos = span.pos as usize;
+        let len = span.len as usize;
+        if pos < end || len == 0 || span.pos.checked_add(span.len).is_none() {
+            return None;
+        }
+        end = pos.checked_add(len)?;
+        if pos >= tokens.len() {
+            continue;
+        }
+        let off = (span.embed_off as usize).checked_mul(visual.hidden)?;
+        let count = len.checked_mul(visual.hidden)?;
+        let rows = visual.embeddings.get(off..off.checked_add(count)?)?;
+        let mut hash = Sha256::new();
+        hash.update(visual.hidden.to_le_bytes());
+        for n in [span.len, span.grid_h, span.grid_w, span.row_stride] {
+            hash.update(n.to_le_bytes());
+        }
+        let mut bytes = [0; 1024];
+        for chunk in rows.chunks(bytes.len() / 4) {
+            let buf = &mut bytes[..chunk.len() * 4];
+            for (dst, value) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                *dst = value.to_bits().to_le_bytes();
+            }
+            hash.update(buf);
+        }
+        let digest = hash.finalize();
+        // Tag visual rows outside the text domain.
+        let tag = (u128::from_le_bytes(digest[..16].try_into().expect("digest prefix"))
+            & !(u32::MAX as u128))
+            | (1 << 127);
+        for token in &mut key[pos..end.min(tokens.len())] {
+            *token |= tag;
+        }
+    }
+    Some(key)
 }

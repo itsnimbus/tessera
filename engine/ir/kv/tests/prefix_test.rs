@@ -43,7 +43,7 @@ fn trie_matches_naive() {
             let tag = Tag((next() % 3).into());
             if let Ok(run) = pool.reserve(tag, 4, 4) {
                 pool.retain(run).unwrap();
-                index.keep(run, h.clone(), valid);
+                index.keep(run, h.iter().copied().map(u128::from).collect(), valid);
                 naive.push((run, h, valid));
             }
             if step % 5 == 4 && !naive.is_empty() {
@@ -68,7 +68,15 @@ fn trie_matches_naive() {
                         want = Some((*r, skip));
                     }
                 }
-                assert_eq!(index.find(&pool, tag, &q, limit), want);
+                assert_eq!(
+                    index.find(
+                        &pool,
+                        tag,
+                        &q.iter().copied().map(u128::from).collect::<Vec<_>>(),
+                        limit
+                    ),
+                    want
+                );
             }
         }
         // High-fanout prefix exercises Small->Many edge promotion and lazy pruning.
@@ -78,7 +86,7 @@ fn trie_matches_naive() {
             h.extend(std::iter::repeat_n(1000 + b, grid * 2));
             if let Ok(run) = pool.reserve(Tag(u64::from(b % 2)), 4, 4) {
                 pool.retain(run).unwrap();
-                index.keep(run, h.clone(), h.len());
+                index.keep(run, h.iter().copied().map(u128::from).collect(), h.len());
                 fan.push((run, h, b));
             }
         }
@@ -88,7 +96,12 @@ fn trie_matches_naive() {
             }
         }
         for &(run, ref h, b) in &fan {
-            let got = index.find(&pool, Tag(u64::from(b % 2)), h, h.len());
+            let got = index.find(
+                &pool,
+                Tag(u64::from(b % 2)),
+                &h.iter().copied().map(u128::from).collect::<Vec<_>>(),
+                h.len(),
+            );
             if b % 3 != 0 {
                 assert_eq!(got, Some((run, h.len())));
             } else {

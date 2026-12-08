@@ -280,3 +280,66 @@ fn pick_waiting_edge_cases() {
     .0;
     assert_eq!(r4.unwrap().1.skip, 1024);
 }
+
+#[test]
+fn visual_cache() {
+    use crate::{VisualPrompt, VisualSpan, match_key};
+    let mut k = Kept::new(2, 256);
+    let mut cuts = CoalesceCuts::new(2, |_, _| None);
+    let mut free = Vec::new();
+    for (exact, drop) in [(false, 0), (true, 0), (true, 1)] {
+        let cached = vec![7; 124 + drop];
+        let visual = VisualPrompt {
+            embeddings: vec![0.5; 8],
+            hidden: 2,
+            spans: vec![VisualSpan {
+                pos: 16,
+                len: 4,
+                embed_off: 0,
+                grid_h: 2,
+                grid_w: 2,
+                row_stride: 2,
+            }],
+        };
+        let mut changed = visual.clone();
+        changed.embeddings[7] = 0.75;
+        for (img, expected) in [
+            (Some(visual.clone()), 124),
+            (Some(changed), 16 - drop),
+            (None, 16 - drop),
+        ] {
+            let slot = k.admit(&cached, 0).unwrap().0;
+            let key = match_key(&cached, Some(&visual)).unwrap();
+            if exact {
+                k.finish_exact_key(slot, key, vec![(16 - drop, 4)], (drop, 124));
+            } else {
+                k.finish_key(slot, key);
+            }
+            let q = VecDeque::from([(
+                Request {
+                    tokens: vec![7; 128],
+                    visual: img,
+                    ..Request::default()
+                },
+                (),
+            )]);
+            let cfg = if drop == 1 {
+                CoalesceCfg::mtp(false, exact, exact)
+            } else {
+                CoalesceCfg::batch(false, exact, exact)
+            }
+            .with_visual_reuse(true);
+            let (admit, _) = pick_waiting(
+                (Some(&mut k), &mut free, &q, 0),
+                &[],
+                &mut cuts,
+                cfg,
+                true,
+                |_, _| true,
+            );
+            let (_, ad, _) = admit.unwrap();
+            assert_eq!(ad.skip, expected);
+            k.finish(ad.slot, Vec::new());
+        }
+    }
+}

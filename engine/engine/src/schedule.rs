@@ -23,6 +23,7 @@ mod runtime;
 mod warm;
 
 pub use runtime::Hold;
+pub(crate) use runtime::ring_chunk;
 
 use tessera_engine_settings::metrics::{LoadGauge, MADE, PROMPT, REQUESTS};
 use warm::Visit;
@@ -204,21 +205,6 @@ fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
         None => len,
         Some(v) => v.first_span_pos().min(len),
     }
-}
-
-/// Launch row limit when `graph` uses sliding KV rings.
-pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
-    let any = (0..graph.kept.len() as u32).any(|i| tessera_lower::sliding_ring(graph, i).is_some());
-    if !any {
-        return 0;
-    }
-    graph
-        .dims
-        .iter()
-        .find(|d| d.name == tessera_graph::DimName::Rows)
-        .map_or(tessera_lower::RING_CHUNK, |d| {
-            (d.size.max() as usize).min(tessera_lower::RING_CHUNK)
-        })
 }
 
 impl Engine {
@@ -566,7 +552,9 @@ impl<'a> Batch<'a> {
                     ls.push(if s.pending() > 0 { l } else { l.fixed() });
                 }
             }
-            let cfg = CoalesceCfg::batch(on, exact, st).with_pregrow(pregrow);
+            let cfg = CoalesceCfg::batch(on, exact, st)
+                .with_pregrow(pregrow)
+                .with_visual_reuse(self.engine.rank().is_none());
             let q = (self.kept.as_mut(), &mut self.free, &self.waiting, 0);
             let cuts = &mut self.coalesce_cuts;
             let (r, need) = pick_waiting(q, &ls, cuts, cfg, !st || exact, |_, _| true);
@@ -579,10 +567,11 @@ impl<'a> Batch<'a> {
     }
 
     /// Restores adopted slot state and pages, then seeds PLE history.
-    fn adopt(&mut self, ad: &ExactAdopt, tokens: &[u32]) -> Result<usize, Error> {
+    fn adopt(&mut self, ad: &ExactAdopt, tokens: &[u32], text_end: usize) -> Result<usize, Error> {
+        let text = &tokens[..text_end];
         let res = (|| {
             self.engine.clear_state_snaps(ad.slot, &ad.keep());
-            let (skip, restored) = self.load_mark(ad.slot, tokens, (ad.skip, ad.restored))?;
+            let (skip, restored) = self.load_mark(ad.slot, text, (ad.skip, ad.restored))?;
             if let Some(id) = restored
                 && !self.engine.restore_state(ad.slot, ad.source_slot, id)?
             {
@@ -592,7 +581,7 @@ impl<'a> Batch<'a> {
                 skip
             } else {
                 self.engine
-                    .restore_kv(self.kept.as_mut(), ad.slot, tokens, skip, true)?
+                    .restore_kv(self.kept.as_mut(), ad.slot, text, skip, true)?
             };
             if skip > 0 {
                 self.engine.seed_ple(ad.slot, &tokens[..skip]);
@@ -600,7 +589,7 @@ impl<'a> Batch<'a> {
             Ok(skip)
         })();
         if res.is_err() {
-            self.release_slot(ad.slot, Vec::new(), Vec::new(), 0);
+            self.release_slot(ad.slot, Vec::new(), Vec::new(), (0, None));
         }
         res
     }
@@ -632,7 +621,7 @@ impl<'a> Batch<'a> {
             let Some(ad) = placed else {
                 return Ok(());
             };
-            let skip = self.adopt(&ad, &tokens[..limit])?;
+            let skip = self.adopt(&ad, &tokens[..limit], limit)?;
             let mut seq = self.paused.pop_front().expect("a paused answer");
             seq.slot = ad.slot;
             seq.snaps = SnapTrack::adopted(ad.snaps, ad.restored);
@@ -651,7 +640,8 @@ impl<'a> Batch<'a> {
         while let Some((idx, ad, limit)) = self.place_coalesced() {
             self.coalesce_cuts[ad.slot as usize].clear();
             let (request, sink) = self.waiting.remove(idx).expect("a waiting answer");
-            let skip = self.adopt(&ad, &request.tokens[..limit])?;
+            let text_end = visual_cut(request.visual.as_ref(), limit);
+            let skip = self.adopt(&ad, &request.tokens[..limit], text_end)?;
             let marks = self.plan_marks(&request.tokens, skip, &request);
             PROMPT.add(request.tokens.len() as u64);
             let sampler = Sampler::of(&request);
@@ -778,21 +768,29 @@ impl<'a> Batch<'a> {
     fn pause(&mut self, mut seq: Seq) {
         let mut all = std::mem::take(&mut seq.history);
         let written = all.len();
-        let kept_tokens = all[..visual_cut(seq.request.visual.as_ref(), written)].to_vec();
+        let kept_tokens = all.clone();
         all.extend(seq.pending.drain(..));
         let snaps = std::mem::take(&mut seq.snaps).into_snaps();
-        self.release_slot(seq.slot, kept_tokens, snaps, written);
+        self.release_slot(
+            seq.slot,
+            kept_tokens,
+            snaps,
+            (written, seq.request.visual.as_ref()),
+        );
         seq.pending = all.into();
         (seq.fed, seq.refeed) = (0, seq.refeed.max(written));
         self.paused.push_front(seq);
     }
 
     /// Frees an answer's slot, or keeps its rows.
-    fn retire(&mut self, mut seq: Seq) {
+    fn retire(&mut self, seq: Seq) {
         let written = seq.history.len();
-        let cut = visual_cut(seq.request.visual.as_ref(), written);
-        seq.history.truncate(cut);
-        self.release_slot(seq.slot, seq.history, seq.snaps.into_snaps(), written);
+        self.release_slot(
+            seq.slot,
+            seq.history,
+            seq.snaps.into_snaps(),
+            (written, seq.request.visual.as_ref()),
+        );
         self.maybe_shrink_kv_pool();
     }
 

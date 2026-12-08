@@ -40,7 +40,9 @@ impl BatchMtp<'_> {
                     ls.push(CoalesceLeader::of(a.slot, &a.history, d, sn).fixed());
                 }
             }
-            let cfg = CoalesceCfg::mtp(on, exact, st).with_pregrow(pregrow);
+            let cfg = CoalesceCfg::mtp(on, exact, st)
+                .with_pregrow(pregrow)
+                .with_visual_reuse(self.core.visual_reuse);
             let (c, cuts) = (&mut self.core, &mut self.coalesce_cuts);
             let q = (c.kept.as_mut(), &mut c.free, &c.waiting, start);
             let mut ok = |pool, ex| !paged || c.admit.admit(Ask::of(pool, busy, ex));

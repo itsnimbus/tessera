@@ -184,10 +184,11 @@ fn visual_kv_isolated() {
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
     let (ka, ga) = run(&mut batch, ask(Some(vis(3.0))));
+    let (ka2, ga2) = run(&mut batch, ask(Some(vis(3.0))));
     let (kb, gb) = run(&mut batch, ask(Some(vis(-3.0))));
     let (kt, gt) = run(&mut batch, ask(None));
-    assert_eq!((ka, kb, &gb, &gt), (0, 0, &want_b, &want_txt));
-    assert!(ga != gb && kt <= 2);
+    assert_eq!((ka, &ga2, &gb, &gt), (0, &ga, &want_b, &want_txt));
+    assert!(ka2 > 2 && kb <= 2 && ga != gb && kt <= 2);
 }
 
 fn knobbed(flags: &[&str]) -> Knobs {

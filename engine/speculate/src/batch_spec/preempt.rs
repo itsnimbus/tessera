@@ -1,6 +1,6 @@
 //! Preemption, resume, and tiered KV restore for `BatchMtp`.
 
-use super::{ActiveSeq, BatchCore, BatchMtp, PrefillSeq, admit};
+use super::{ActiveSeq, BatchCore, BatchMtp, PrefillSeq, Snap, admit};
 use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
@@ -8,6 +8,7 @@ use crate::suffix::SuffixState;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     Error, ExactAdopt, Request, Row, Sink, SlicedPrefill, TapsBuf, TapsSlice, VisualPrompt,
+    match_key, release_snaps,
 };
 use tessera_lower::Wants;
 use tessera_speculate_core::guided::GuidedSeq;
@@ -122,6 +123,33 @@ impl BatchCore<'_> {
         {
             kept.expand(got);
         }
+    }
+
+    /// Retains visual keys when admission uses them.
+    pub fn retire(
+        &mut self,
+        slot: u32,
+        mut history: Vec<u32>,
+        exact: Option<Snap>,
+    ) -> Option<VisualPrompt> {
+        let cut = self.target.slot_visual_cut(slot, history.len());
+        if !self.visual_reuse {
+            history.truncate(usize::from(exact.is_none() || cut >= history.len()) * cut);
+        }
+        let visual = self.target.take_slot_visual_local(slot);
+        if exact.is_none() && !self.target.stateful() {
+            let spill = &history[..cut.min(history.len())];
+            self.target.spill_kv(self.kept.as_ref(), slot, spill, false);
+        }
+        let vis = visual.as_ref().filter(|_| self.visual_reuse);
+        let key = || match_key(&history, vis).unwrap_or_default();
+        match (&mut self.kept, exact) {
+            (Some(k), Some((s, d, p))) => k.finish_exact_key(slot, key(), s, (d, p)),
+            (Some(k), None) => k.finish_key(slot, key()),
+            (None, _) => self.free.push(slot),
+        }
+        release_snaps(self.target, self.kept.as_mut(), slot);
+        visual
     }
 }
 
@@ -251,9 +279,9 @@ impl BatchMtp<'_> {
             self.core.retire(slot, history, Some((snaps, 1, peak)))
         } else if self.can_reuse() {
             let valid = mtp_valid.min(self.core.max_ctx);
-            history.truncate(self.core.target.slot_visual_cut(slot, history.len()));
+            let cut = self.core.target.slot_visual_cut(slot, history.len());
             self.drafter
-                .spill_kv(self.core.kept.as_ref(), slot, &history, valid);
+                .spill_kv(self.core.kept.as_ref(), slot, &history[..cut], valid);
             history.truncate(valid);
             self.core.retire(slot, history, None)
         } else {

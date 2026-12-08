@@ -200,3 +200,62 @@ fn hy4_vision_graph_runs() {
         2 * vc.out_hidden as usize
     );
 }
+
+#[test]
+fn image_chat_parity() {
+    use super::vision::tower::expand_prompt;
+    use tessera_engine::qwen4_exp::{Config, Moe, stepper};
+    use tessera_engine::testing::{collect_ids, host_settings, open_target, ple_table, req};
+    use tessera_engine::{Batch, Event, Fair, PleStore, Request};
+    use tessera_testkit::{Noise, weights};
+
+    let mut c = Config::tiny();
+    c.multimodal = true;
+    c.stack.max_context = 48;
+    let graph = stepper::<Moe>(&c);
+    let w = weights(&graph, &mut Noise(3));
+    let open = || {
+        let mut e = open_target(&graph, &w, 48, &host_settings());
+        e.set_ple(PleStore::open(ple_table().1).unwrap());
+        e
+    };
+    let width = c.stack.hidden as usize;
+    let (mut prompt, image) = expand_prompt(
+        vec![1, 3, 2, 7, 4, 5, 6],
+        2,
+        vec![(4, 0, 2, 2, 2)],
+        (0..4 * width).map(|i| i as f32 * 0.0001).collect(),
+        width,
+    )
+    .unwrap();
+    let answer = |batch: &mut Batch<'_>, request: Request| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        batch.submit(request, Box::new(move |e| tx.send(e).is_ok()));
+        while batch.step().unwrap() {}
+        rx.try_iter().collect::<Vec<_>>()
+    };
+    let (mut warm, mut cold) = (open(), open());
+    let (mut warm, mut cold) = (
+        Batch::new(&mut warm, Box::new(Fair)),
+        Batch::new(&mut cold, Box::new(Fair)),
+    );
+    warm.reuse();
+    warm.budget(2);
+    cold.budget(2);
+    for turn in 0..3 {
+        let request = || Request {
+            visual: Some(image.clone()),
+            ..req(&prompt, 3)
+        };
+        let reused = answer(&mut warm, request());
+        let fresh = answer(&mut cold, request());
+        let got = collect_ids(&reused);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got, collect_ids(&fresh));
+        if turn > 0 {
+            assert!(reused.iter().any(|e| matches!(e, Event::Kept(n) if *n > 6)));
+        }
+        prompt.extend(got);
+        prompt.extend([9, 10]);
+    }
+}

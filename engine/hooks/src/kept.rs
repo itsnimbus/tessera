@@ -5,6 +5,17 @@ use tessera_kv::{
     EVICT_COLD, EVICT_PINNED, Move, Oldest, PageCopy, Pool, Prefixes, RunId, Spot, Stats, Tag,
 };
 
+fn text_key(tokens: &[u32]) -> Vec<u128> {
+    tokens.iter().copied().map(u128::from).collect()
+}
+
+fn tail_text(tail: Vec<u128>) -> Option<Vec<u32>> {
+    tail.into_iter()
+        .map(u32::try_from)
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
 pub(crate) const TAG: Tag = Tag(0);
 
 tessera_engine_settings::declare_registry!(KV = "kv");
@@ -193,14 +204,14 @@ impl SnapTrack {
 /// Retained exact-tail run with optional boundary checkpoints.
 pub(crate) struct ExactSlot {
     pub(crate) run: RunId,
-    tail: Vec<u32>,
+    tail: Vec<u128>,
     pub(crate) snaps: Vec<(usize, u32)>,
 }
 
 /// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
 fn match_exact(
     entry: &ExactSlot,
-    prompt: &[u32],
+    prompt: &[u128],
     limit: usize,
     drop: usize,
 ) -> Option<(usize, Option<u32>)> {
@@ -348,6 +359,10 @@ impl Kept {
 
     /// New pool rows `prompt` adds beyond any live shared prefix.
     pub fn admit_need(&mut self, prompt: &[u32], limit: usize, drop: usize) -> usize {
+        self.admit_key_need(&text_key(prompt), limit, drop)
+    }
+
+    pub(crate) fn admit_key_need(&mut self, prompt: &[u128], limit: usize, drop: usize) -> usize {
         if self.laned.is_none() {
             return 0;
         }
@@ -364,24 +379,27 @@ impl Kept {
 
     /// A slot for `prompt`, and at most `limit` kept rows.
     pub fn admit(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
-        self.admit_drop(prompt, limit, 0)
-    }
-
-    /// Adopts a free slot on exact-tail or boundary match.
-    pub fn admit_exact(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
-        self.admit_exact_snap(prompt, limit)
-            .map(|a| (a.slot, a.skip))
+        self.admit_drop(&text_key(prompt), limit, 0)
     }
 
     /// Like `admit_exact`, reporting snapshot ID and inherited checkpoints.
     pub fn admit_exact_snap(&mut self, prompt: &[u32], limit: usize) -> Option<ExactAdopt> {
-        self.admit_exact_drop(prompt, limit, 0)
+        self.admit_exact_drop(&text_key(prompt), limit, 0)
     }
 
     /// Exact or index admit, dropping `drop` rows for shifted MTP.
     pub fn admit_any(
         &mut self,
         prompt: &[u32],
+        limit: usize,
+        mode: (bool, usize),
+    ) -> Option<ExactAdopt> {
+        self.admit_key(&text_key(prompt), limit, mode)
+    }
+
+    pub(crate) fn admit_key(
+        &mut self,
+        prompt: &[u128],
         limit: usize,
         (exact, drop): (bool, usize),
     ) -> Option<ExactAdopt> {
@@ -393,15 +411,9 @@ impl Kept {
         }
     }
 
-    /// Admits for MTP. Shifted KV drops one row on `reuse`.
-    pub fn admit_mtp(&mut self, prompt: &[u32], reuse: bool, exact: bool) -> Option<ExactAdopt> {
-        let limit = usize::from(reuse) * prompt.len().saturating_sub(1);
-        self.admit_any(prompt, limit, (exact, usize::from(reuse)))
-    }
-
     fn admit_exact_drop(
         &mut self,
-        prompt: &[u32],
+        prompt: &[u128],
         limit: usize,
         drop: usize,
     ) -> Option<ExactAdopt> {
@@ -428,7 +440,7 @@ impl Kept {
                         .collect();
                     // Marks may keep the cut tail for its owner.
                     if cut {
-                        self.evicted = Some((slot, entry.tail));
+                        self.evicted = tail_text(entry.tail).map(|t| (slot, t));
                     }
                     return Some(ExactAdopt {
                         slot,
@@ -545,7 +557,7 @@ impl Kept {
 
     pub(crate) fn best_exact_dense(
         &self,
-        prompt: &[u32],
+        prompt: &[u128],
         limit: usize,
         drop: usize,
     ) -> Option<(usize, usize, Option<u32>)> {
@@ -566,7 +578,7 @@ impl Kept {
 
     pub(crate) fn best_exact_paged(
         &self,
-        prompt: &[u32],
+        prompt: &[u128],
         limit: usize,
         drop: usize,
     ) -> Option<(usize, usize, Option<u32>)> {
@@ -607,7 +619,10 @@ impl Kept {
     pub(crate) fn evict(&mut self, slot: u32) {
         if let Some(old) = self.take_tail(slot) {
             let _ = self.pool.release(old.run);
-            self.evicted = self.holds_evicted.then_some((slot, old.tail));
+            self.evicted = self
+                .holds_evicted
+                .then(|| tail_text(old.tail).map(|t| (slot, t)))
+                .flatten();
         }
     }
 
@@ -631,7 +646,7 @@ impl Kept {
         0
     }
 
-    fn admit_drop(&mut self, prompt: &[u32], limit: usize, drop: usize) -> Option<(u32, usize)> {
+    fn admit_drop(&mut self, prompt: &[u128], limit: usize, drop: usize) -> Option<(u32, usize)> {
         let hit = self.index.find(&self.pool, TAG, prompt, limit);
         let worst = self.context;
         let Some(laned) = &mut self.laned else {
@@ -939,45 +954,22 @@ impl Kept {
 
     /// Keeps a slot's rows under their tokens.
     pub fn finish(&mut self, slot: u32, history: Vec<u32>) {
+        self.finish_key(slot, text_key(&history));
+    }
+
+    /// Keeps rows under an in-memory match key.
+    pub fn finish_key(&mut self, slot: u32, history: Vec<u128>) {
         let rows = history.len();
         if let Some(run) = self.retain_slot(slot, rows) {
             self.index.keep(run, history, rows);
         }
     }
 
-    /// Keeps a slot's rows pinned for exact-tail adoption.
-    pub fn finish_exact(&mut self, slot: u32, history: Vec<u32>) {
-        self.finish_exact_prompt(slot, history, None, 0);
-    }
-
-    /// Keeps a slot's exact tail and optional prompt-boundary checkpoint.
-    pub fn finish_exact_prompt(
+    /// Keeps exact rows and checkpoints under an in-memory match key.
+    pub fn finish_exact_key(
         &mut self,
         slot: u32,
-        history: Vec<u32>,
-        prompt_len: Option<usize>,
-        written: usize,
-    ) {
-        let snaps = prompt_len.into_iter().map(|p| (p, 0)).collect();
-        self.finish_exact_snaps(slot, history, snaps, written);
-    }
-
-    /// Keeps a slot's exact tail and boundary state checkpoints.
-    pub fn finish_exact_snaps(
-        &mut self,
-        slot: u32,
-        history: Vec<u32>,
-        snaps: Vec<(usize, u32)>,
-        written: usize,
-    ) {
-        self.finish_exact_drop(slot, history, snaps, (0, written));
-    }
-
-    /// Like `finish_exact_snaps`, but the tail keys `drop` extra tokens.
-    pub fn finish_exact_drop(
-        &mut self,
-        slot: u32,
-        history: Vec<u32>,
+        history: Vec<u128>,
         snaps: Vec<(usize, u32)>,
         (drop, written): (usize, usize),
     ) {

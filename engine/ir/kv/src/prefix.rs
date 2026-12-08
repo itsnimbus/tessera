@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 struct Entry {
     run: RunId,
-    history: Vec<u32>,
+    history: Vec<u128>,
     usable: usize,
 }
 
@@ -114,22 +114,19 @@ pub struct Prefixes {
 }
 
 /// Fast 64-bit hash of one `grid`-token chunk.
-fn hash_chunk(tokens: &[u32]) -> u64 {
+fn hash_chunk(tokens: &[u128]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
-    let (pairs, rem) = tokens.as_chunks::<2>();
-    for &[a, b] in pairs {
-        h ^= u64::from(a) | (u64::from(b) << 32);
+    for &token in tokens {
+        h ^= token as u64;
         h = h.wrapping_mul(0x100000001b3);
-    }
-    if let [last] = rem {
-        h ^= u64::from(*last);
+        h ^= (token >> 64) as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
     h ^ (h >> 33)
 }
 
 /// Common chunk-aligned token count between `a` and `b`.
-fn common_chunks(a: &[u32], b: &[u32], step: usize) -> usize {
+fn common_chunks(a: &[u128], b: &[u128], step: usize) -> usize {
     let limit = (a.len().min(b.len()) / step) * step;
     if a[..limit] == b[..limit] {
         return limit;
@@ -166,7 +163,7 @@ impl Prefixes {
     }
 
     /// Records the tokens behind a retained run's `valid` rows.
-    pub fn keep(&mut self, run: RunId, history: Vec<u32>, valid: usize) {
+    pub fn keep(&mut self, run: RunId, history: Vec<u128>, valid: usize) {
         let step = self.grid.max(1);
         let usable = (history.len().min(valid) / step) * step;
         let idx = self.kept.len();
@@ -185,7 +182,7 @@ impl Prefixes {
         &mut self,
         pool: &Pool,
         tag: Tag,
-        prompt: &[u32],
+        prompt: &[u128],
         limit: usize,
     ) -> Option<(RunId, usize)> {
         if self.kept.is_empty() {
@@ -253,7 +250,7 @@ impl Prefixes {
     }
 
     /// Child of `nid` whose leading `step` tokens match `chunk`.
-    fn child(&self, nid: usize, off: usize, chunk: &[u32], step: usize) -> Option<usize> {
+    fn child(&self, nid: usize, off: usize, chunk: &[u128], step: usize) -> Option<usize> {
         let h = hash_chunk(chunk);
         self.nodes[nid].edges.find(h, |cid| {
             &self.kept[self.nodes[cid].owner].history[off..off + step] == chunk
